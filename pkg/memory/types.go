@@ -1,0 +1,390 @@
+package memory
+
+// ---------------------------------------------------------------------------
+// Domain Entities
+// ---------------------------------------------------------------------------
+
+// ScopeSummary aggregates active counts for a logical scope.
+type ScopeSummary struct {
+	Scope       string `json:"scope"`
+	MemoryCount int    `json:"memory_count"`
+	TargetCount int    `json:"target_count"`
+	SourceCount int    `json:"source_count"`
+}
+
+// RootEntry describes a registered filesystem root (scan_only, write_target, or read_write).
+type RootEntry struct {
+	RootID          string `json:"root_id"`
+	AbsPath         string `json:"abs_path"`
+	AccessMode      string `json:"access_mode"`      // scan_only | write_target | read_write
+	DefaultRole     string `json:"default_role"`     // skill | rule | knowledge | memory | domain | reference | custom
+	PromotionPolicy string `json:"promotion_policy"` // human_review | pr_only | auto | read_only
+	Origin          string `json:"origin"`           // config | presaturate | runtime
+	Status          string `json:"status"`           // active | disabled
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+// TargetSummary is a compact discovery card for an indexed host file/asset
+// (such as a skill, rule, domain doc, or knowledge note).
+type TargetSummary struct {
+	TargetID        string   `json:"target_id"`
+	RootID          string   `json:"root_id"`
+	RelPath         string   `json:"rel_path"`
+	AbsPath         string   `json:"abs_path,omitempty"`
+	Role            string   `json:"role"`
+	Scope           string   `json:"scope"`
+	Title           string   `json:"title"`
+	Summary         string   `json:"summary"`
+	Tags            []string `json:"tags,omitempty"`
+	ContentHash     string   `json:"content_hash,omitempty"`
+	PromotionPolicy string   `json:"promotion_policy"`
+	Status          string   `json:"status"` // active | missing | ignored
+	LastIndexedAt   string   `json:"last_indexed_at"`
+	UpdatedAt       string   `json:"updated_at"`
+	Score           float64  `json:"score,omitempty"`
+}
+
+// SourceEntry describes an externally-managed or agent-created table/dataset
+// registered in Sidera's source registry (e.g. a task-specific SQLite/CSV file
+// or an n8n Data Table). Sidera stores metadata ("户口"), not the external rows.
+type SourceEntry struct {
+	SourceID         string         `json:"source_id"`
+	Scope            string         `json:"scope"`
+	Kind             string         `json:"kind"`               // sqlite | n8n_table | csv | json | markdown_table | http_api | custom
+	Provider         string         `json:"provider"`           // e.g. agent | n8n | local | custom
+	Location         string         `json:"location"`           // path, table name, or URI
+	Description      string         `json:"description"`
+	WhenToUse        string         `json:"when_to_use"`
+	FieldSpec        map[string]any `json:"field_spec,omitempty"`
+	AccessHint       string         `json:"access_hint,omitempty"`
+	Meta             map[string]any `json:"meta,omitempty"`
+	Status           string         `json:"status"` // active | dormant | retired
+	CreatedAt        string         `json:"created_at"`
+	UpdatedAt        string         `json:"updated_at"`
+	LastReferencedAt string         `json:"last_referenced_at,omitempty"`
+	Score            float64        `json:"score,omitempty"`
+}
+
+// MemoryCard is the compact L1 or full L2 representation of a memory item.
+type MemoryCard struct {
+	ID            string         `json:"id"`
+	Scope         string         `json:"scope"`
+	SourceID      string         `json:"source_id,omitempty"`
+	MemoryType    string         `json:"memory_type"` // episodic | semantic | procedural_candidate
+	Title         string         `json:"title"`
+	Summary       string         `json:"summary"`
+	Tags          []string       `json:"tags,omitempty"`
+	Entities      []string       `json:"entities,omitempty"`
+	Payload       map[string]any `json:"payload,omitempty"`
+	Status        string         `json:"status"` // candidate | active | promoted | superseded | archived
+	Pinned        bool           `json:"pinned"`
+	Confidence    float64        `json:"confidence"`
+	HitCount      int            `json:"hit_count"`
+	OverrideCount int            `json:"override_count"`
+	ValidFrom     string         `json:"valid_from"`
+	ValidUntil    string         `json:"valid_until,omitempty"`
+	SupersededBy  string         `json:"superseded_by,omitempty"`
+	SourceRef     string         `json:"source_ref,omitempty"`
+	CreatedAt     string         `json:"created_at"`
+	UpdatedAt     string         `json:"updated_at"`
+	LastUsedAt    string         `json:"last_used_at"`
+	ExpiresAt     string         `json:"expires_at,omitempty"`
+	Score         float64        `json:"score,omitempty"`
+}
+
+// Proposal represents a pending or resolved governance proposal.
+type Proposal struct {
+	ProposalID     string         `json:"proposal_id"`
+	Kind           string         `json:"kind"` // promote_to_target | merge_memories | retire_source | flag_suspect | custom
+	Scope          string         `json:"scope"`
+	TargetRef      string         `json:"target_ref"`
+	Summary        string         `json:"summary"`
+	Rationale      string         `json:"rationale"`
+	Payload        map[string]any `json:"payload,omitempty"`
+	EvidenceIDs    []string       `json:"evidence_ids,omitempty"`
+	Status         string         `json:"status"` // pending | approved | rejected | applied
+	CreatedAt      string         `json:"created_at"`
+	ResolvedAt     string         `json:"resolved_at,omitempty"`
+	ResolvedBy     string         `json:"resolved_by,omitempty"`
+	ResolutionNote string         `json:"resolution_note,omitempty"`
+}
+
+// AuditEvent is an append-only mutation record for traceability and debugging.
+type AuditEvent struct {
+	EventID    string         `json:"event_id"`
+	EventType  string         `json:"event_type"`
+	EntityType string         `json:"entity_type"`
+	EntityID   string         `json:"entity_id"`
+	Actor      string         `json:"actor"`
+	Before     map[string]any `json:"before,omitempty"`
+	After      map[string]any `json:"after,omitempty"`
+	CreatedAt  string         `json:"created_at"`
+}
+
+// ---------------------------------------------------------------------------
+// 1. Catalog — L0 Atlas & Metadata Views (Read-Only)
+// ---------------------------------------------------------------------------
+
+type CatalogRequest struct {
+	View           string         `json:"view,omitempty" jsonschema:"View mode: l0 (default), roots, targets, sources, proposals, or audit"`
+	ScopePrefix    string         `json:"scope_prefix,omitempty" jsonschema:"Optional scope prefix filter (e.g. domain:finance)"`
+	Status         string         `json:"status,omitempty" jsonschema:"Optional status filter for proposals/sources/targets"`
+	EntityID       string         `json:"entity_id,omitempty" jsonschema:"Optional entity_id filter when view=audit"`
+	IncludeDormant bool           `json:"include_dormant,omitempty" jsonschema:"Include dormant sources or non-active roots"`
+	MaxTokens      int            `json:"max_tokens,omitempty" jsonschema:"Soft token budget for view=l0 (defaults to config catalog_max_tokens)"`
+	Limit          int            `json:"limit,omitempty" jsonschema:"Maximum items for list views"`
+	Options        map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+}
+
+type CatalogResponse struct {
+	View             string          `json:"view"`
+	Scopes           []ScopeSummary  `json:"scopes,omitempty"`
+	ScanRoots        []RootEntry     `json:"scan_roots,omitempty"`
+	WriteRoots       []RootEntry     `json:"write_roots,omitempty"`
+	Targets          []TargetSummary `json:"targets,omitempty"`
+	Sources          []SourceEntry   `json:"sources,omitempty"`
+	Proposals        []Proposal      `json:"proposals,omitempty"`
+	AuditEvents      []AuditEvent    `json:"audit_events,omitempty"`
+	PendingProposals int             `json:"pending_proposals"`
+	EstimatedTokens  int             `json:"estimated_tokens,omitempty"`
+	Truncated        bool            `json:"truncated,omitempty"`
+	Meta             map[string]any  `json:"meta,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// 2. Recall — Unified L1/L2 Retrieval (Memories + Targets + Sources)
+// ---------------------------------------------------------------------------
+
+type RecallRequest struct {
+	Scope           string         `json:"scope,omitempty" jsonschema:"Scope exact match or prefix filter"`
+	SourceID        string         `json:"source_id,omitempty" jsonschema:"Filter memories linked to a specific registered source_id"`
+	Query           string         `json:"query,omitempty" jsonschema:"Search query (supports English, CJK, and mixed terms)"`
+	IDs             []string       `json:"ids,omitempty" jsonschema:"Direct L2 fetch of specific memory IDs"`
+	Include         []string       `json:"include,omitempty" jsonschema:"Layers to search: memories, targets, sources (defaults to all three for queries)"`
+	MemoryTypes     []string       `json:"memory_types,omitempty" jsonschema:"Filter memory_type: episodic, semantic, procedural_candidate"`
+	Tags            []string       `json:"tags,omitempty" jsonschema:"Require at least one matching tag"`
+	IncludePayload  bool           `json:"include_payload,omitempty" jsonschema:"Include full payload_jsonb in returned MemoryCards"`
+	IncludeArchived bool           `json:"include_archived,omitempty" jsonschema:"Include archived memories"`
+	AsOf            string         `json:"as_of,omitempty" jsonschema:"RFC3339 bi-temporal timestamp to query historical truth"`
+	Limit           int            `json:"limit,omitempty" jsonschema:"Maximum results per layer (defaults to config default_recall_limit)"`
+	Options         map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+}
+
+type RecallResponse struct {
+	Memories []MemoryCard    `json:"memories,omitempty"`
+	Targets  []TargetSummary `json:"targets,omitempty"`
+	Sources  []SourceEntry   `json:"sources,omitempty"`
+	Total    int             `json:"total"`
+	Meta     map[string]any  `json:"meta,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// 3. Record — 4-Way Memory Admission & Lifecycle State Mutations
+// ---------------------------------------------------------------------------
+
+// RecordItem is a single memory write/mutation entry (used directly in
+// RecordRequest and non-recursively inside RecordRequest.Batch).
+type RecordItem struct {
+	Mode             string         `json:"mode,omitempty" jsonschema:"auto_check (default) or force"`
+	Op               string         `json:"op,omitempty" jsonschema:"Optional state op: override, pin, unpin, archive, restore"`
+	Decision         string         `json:"decision,omitempty" jsonschema:"Explicit 4-way admission: ADD, REINFORCE, SUPERSEDE, NOOP"`
+	TargetID         string         `json:"target_id,omitempty" jsonschema:"Existing memory ID for REINFORCE, SUPERSEDE, or state op"`
+	OverrideTargetID string         `json:"override_target_id,omitempty" jsonschema:"Optional existing memory ID whose override_count should increment"`
+	Scope            string         `json:"scope,omitempty" jsonschema:"Logical scope (e.g. domain:shopping, project:sidera)"`
+	SourceID         string         `json:"source_id,omitempty" jsonschema:"Optional registered source_id associated with this memory"`
+	MemoryType       string         `json:"memory_type,omitempty" jsonschema:"episodic (default), semantic, or procedural_candidate"`
+	Title            string         `json:"title,omitempty" jsonschema:"Short searchable title"`
+	Summary          string         `json:"summary,omitempty" jsonschema:"Concise summary of the lesson, fact, or preference"`
+	Tags             []string       `json:"tags,omitempty" jsonschema:"Searchable tags"`
+	Entities         []string       `json:"entities,omitempty" jsonschema:"Key entity names"`
+	Payload          map[string]any `json:"payload,omitempty" jsonschema:"Flexible JSONB structured metadata"`
+	Status           string         `json:"status,omitempty" jsonschema:"Initial status on ADD: active (default) or candidate"`
+	Pinned           *bool          `json:"pinned,omitempty" jsonschema:"Pin memory to exempt it from decay and stale warnings"`
+	Confidence       *float64       `json:"confidence,omitempty" jsonschema:"Confidence score in [0.0, 1.0] (default 0.7)"`
+	SourceRef        string         `json:"source_ref,omitempty" jsonschema:"Provenance reference (e.g. session ID, n8n workflow, file path)"`
+	ExpiresAt        string         `json:"expires_at,omitempty" jsonschema:"Optional RFC3339 explicit expiration time"`
+	Reason           string         `json:"reason,omitempty" jsonschema:"Optional reason for override, archive, or NOOP"`
+	Actor            string         `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
+}
+
+type RecordRequest struct {
+	RecordItem
+	Batch   []RecordItem   `json:"batch,omitempty" jsonschema:"Optional batch of memory records processed sequentially"`
+	Options map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+}
+
+// RecordResult is the non-recursive per-item outcome inside RecordResponse.Results.
+type RecordResult struct {
+	Status     string         `json:"status"` // applied | needs_decision | noop
+	Action     string         `json:"action,omitempty"`
+	MemoryID   string         `json:"memory_id,omitempty"`
+	Memory     *MemoryCard    `json:"memory,omitempty"`
+	Candidates []MemoryCard   `json:"candidates,omitempty"`
+	Meta       map[string]any `json:"meta,omitempty"`
+}
+
+type RecordResponse struct {
+	Status     string         `json:"status"` // applied | needs_decision | noop | batch_complete
+	Action     string         `json:"action,omitempty"`
+	MemoryID   string         `json:"memory_id,omitempty"`
+	Memory     *MemoryCard    `json:"memory,omitempty"`
+	Candidates []MemoryCard   `json:"candidates,omitempty"`
+	Results    []RecordResult `json:"results,omitempty"`
+	Meta       map[string]any `json:"meta,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// 4. Discover — World Mapping, Presaturate, Drift, & External Source Registry
+// ---------------------------------------------------------------------------
+
+// RootSpec defines a directory root to register for scanning or writing.
+type RootSpec struct {
+	RootID          string `json:"root_id,omitempty" jsonschema:"Optional stable ID; derived from directory name if omitted"`
+	Path            string `json:"path" jsonschema:"Absolute or ~-prefixed path to the directory"`
+	AccessMode      string `json:"access_mode,omitempty" jsonschema:"scan_only (default), write_target, or read_write"`
+	DefaultRole     string `json:"default_role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference (default), or custom"`
+	PromotionPolicy string `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, or read_only"`
+}
+
+// SourceSpec registers or updates an external/self-managed table or dataset.
+type SourceSpec struct {
+	SourceID    string         `json:"source_id" jsonschema:"Unique identifier (e.g. clothes_sizing or n8n_email_triage)"`
+	Scope       string         `json:"scope" jsonschema:"Logical scope (e.g. task:shopping, domain:email)"`
+	Kind        string         `json:"kind" jsonschema:"sqlite, n8n_table, csv, json, markdown_table, http_api, or custom"`
+	Provider    string         `json:"provider,omitempty" jsonschema:"Owner/creator (e.g. agent, n8n, skill, local)"`
+	Location    string         `json:"location" jsonschema:"Path, external table name, or URI where the data lives"`
+	Description string         `json:"description" jsonschema:"What data is stored in this table/source"`
+	WhenToUse   string         `json:"when_to_use" jsonschema:"Clear trigger guidance telling future agents when to consult this source"`
+	FieldSpec   map[string]any `json:"field_spec,omitempty" jsonschema:"Column or field schema description"`
+	AccessHint  string         `json:"access_hint,omitempty" jsonschema:"How an agent should read/write this source (CLI, SQL, MCP tool, HTTP)"`
+	Meta        map[string]any `json:"meta,omitempty" jsonschema:"Additional provider metadata"`
+}
+
+// FilePreview represents an indexed file that lacked frontmatter/summary and
+// can be enriched by the host agent via Discover(upsert_target).
+type FilePreview struct {
+	RootID  string `json:"root_id"`
+	RelPath string `json:"rel_path"`
+	Title   string `json:"title"`
+	Snippet string `json:"snippet"`
+}
+
+// DriftItem captures a detected filesystem change against stored target hashes.
+type DriftItem struct {
+	TargetID string `json:"target_id,omitempty"`
+	RootID   string `json:"root_id"`
+	RelPath  string `json:"rel_path"`
+	Kind     string `json:"kind"` // modified | missing | untracked
+	OldHash  string `json:"old_hash,omitempty"`
+	NewHash  string `json:"new_hash,omitempty"`
+}
+
+type DiscoverRequest struct {
+	Mode            string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, check_drift, mark_missing, register_source, update_source, mark_source_dormant, or retire_source"`
+	Root            *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
+	RootPaths       []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
+	AccessMode      string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
+	RootID          string         `json:"root_id,omitempty" jsonschema:"Target root_id for upsert_target, check_drift, or mark_missing"`
+	RelPath         string         `json:"rel_path,omitempty" jsonschema:"Relative file path inside root_id"`
+	Role            string         `json:"role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference, or custom"`
+	Scope           string         `json:"scope,omitempty" jsonschema:"Logical scope for indexed target"`
+	Title           string         `json:"title,omitempty" jsonschema:"Human-readable title"`
+	Summary         string         `json:"summary,omitempty" jsonschema:"Concise summary of the target file"`
+	Tags            []string       `json:"tags,omitempty" jsonschema:"Tags for target search"`
+	PromotionPolicy string         `json:"promotion_policy,omitempty" jsonschema:"Override promotion_policy for this target"`
+	Source          *SourceSpec    `json:"source,omitempty" jsonschema:"External/self-managed table definition for register_source/update_source"`
+	SourceID        string         `json:"source_id,omitempty" jsonschema:"Source ID for mark_source_dormant or retire_source"`
+	Force           bool           `json:"force,omitempty" jsonschema:"Bypass reuse-first duplicate guard on register_source"`
+	MaxDepth        int            `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth for presaturate/check_drift (default 5)"`
+	IgnoreGlobs     []string       `json:"ignore_globs,omitempty" jsonschema:"Additional glob patterns to ignore"`
+	Actor           string         `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
+	Options         map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+}
+
+type DiscoverResponse struct {
+	Status           string          `json:"status"` // ok | duplicate_detected
+	Root             *RootEntry      `json:"root,omitempty"`
+	Source           *SourceEntry    `json:"source,omitempty"`
+	ExistingSources  []SourceEntry   `json:"existing_sources,omitempty"`
+	IndexedCount     int             `json:"indexed_count"`
+	DriftedCount     int             `json:"drifted_count"`
+	Targets          []TargetSummary `json:"targets,omitempty"`
+	Unresolved       []FilePreview   `json:"unresolved,omitempty"`
+	Drift            []DriftItem     `json:"drift,omitempty"`
+	Meta             map[string]any  `json:"meta,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// 5. Reflect — Read-Only Diagnostic Worklist & Proposal Drafting
+// ---------------------------------------------------------------------------
+
+// DuplicatePair surfaces two active memories in the same scope with high overlap.
+type DuplicatePair struct {
+	Scope      string     `json:"scope"`
+	Similarity float64    `json:"similarity"`
+	First      MemoryCard `json:"first"`
+	Second     MemoryCard `json:"second"`
+}
+
+// PromotionCluster groups high-hit, low-override memories ready for distillation
+// into a write_root skill, rule, or knowledge document.
+type PromotionCluster struct {
+	Scope            string       `json:"scope"`
+	Memories         []MemoryCard `json:"memories"`
+	SuggestedTargets []TargetSummary `json:"suggested_targets,omitempty"`
+}
+
+// ProposalDraft is submitted via Reflect(mode="propose") by a Maintenance
+// Conversation Session or agent to queue a governed change for human Resolve.
+type ProposalDraft struct {
+	Kind        string         `json:"kind" jsonschema:"promote_to_target, merge_memories, retire_source, flag_suspect, or custom"`
+	Scope       string         `json:"scope" jsonschema:"Logical scope"`
+	TargetRef   string         `json:"target_ref" jsonschema:"Target identifier (e.g. root_id:rel_path, source_id, or memory_id)"`
+	Summary     string         `json:"summary" jsonschema:"One-line description of proposed change"`
+	Rationale   string         `json:"rationale" jsonschema:"Why this change improves memory quality"`
+	Payload     map[string]any `json:"payload,omitempty" jsonschema:"Structured change payload (e.g. content/append_text, keep_id/archive_ids)"`
+	EvidenceIDs []string       `json:"evidence_ids,omitempty" jsonschema:"Supporting memory IDs"`
+}
+
+type ReflectRequest struct {
+	Mode     string         `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only) or propose (queue a pending proposal)"`
+	Scope    string         `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
+	Tasks    []string       `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift (defaults to all)"`
+	Proposal *ProposalDraft `json:"proposal,omitempty" jsonschema:"Proposal draft when mode=propose"`
+	Actor    string         `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
+	Options  map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+}
+
+type ReflectResponse struct {
+	Mode                string             `json:"mode"`
+	StaleMemories       []MemoryCard       `json:"stale_memories,omitempty"`
+	DuplicatePairs      []DuplicatePair    `json:"duplicate_pairs,omitempty"`
+	OverrideSuspects    []MemoryCard       `json:"override_suspects,omitempty"`
+	PromotionCandidates []PromotionCluster `json:"promotion_candidates,omitempty"`
+	DormantSources      []SourceEntry      `json:"dormant_sources,omitempty"`
+	FileDrift           []DriftItem        `json:"file_drift,omitempty"`
+	Proposal            *Proposal          `json:"proposal,omitempty"`
+	Meta                map[string]any     `json:"meta,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// 6. Resolve — Privileged Human / Admin Approval Gate
+// ---------------------------------------------------------------------------
+
+type ResolveRequest struct {
+	ProposalID string         `json:"proposal_id" jsonschema:"ID of the pending proposal to resolve"`
+	Decision   string         `json:"decision" jsonschema:"approve or reject"`
+	ApplyWrite bool           `json:"apply_write,omitempty" jsonschema:"For promote_to_target: write payload directly into the confined write_root file"`
+	Reason     string         `json:"reason,omitempty" jsonschema:"Optional resolution note"`
+	Actor      string         `json:"actor,omitempty" jsonschema:"Approver identity (e.g. human, admin)"`
+	Options    map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+}
+
+type ResolveResponse struct {
+	Status          string         `json:"status"` // applied | approved | rejected
+	Proposal        *Proposal      `json:"proposal,omitempty"`
+	WrittenPath     string         `json:"written_path,omitempty"`
+	AffectedIDs     []string       `json:"affected_ids,omitempty"`
+	Meta            map[string]any `json:"meta,omitempty"`
+}

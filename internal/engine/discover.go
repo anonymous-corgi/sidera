@@ -1,0 +1,981 @@
+package engine
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
+	"gopkg.in/yaml.v3"
+)
+
+const maxIndexedFileBytes = 256 * 1024
+
+var (
+	slugRegex       = regexp.MustCompile(`[^a-z0-9_-]+`)
+	skipDirNames    = map[string]bool{".git": true, ".hg": true, ".svn": true, ".venv": true, "node_modules": true, "vendor": true, "dist": true, "build": true, "__pycache__": true, "target": true, ".idea": true, ".vscode": true}
+	skipFileNames   = map[string]bool{"go.sum": true, "package-lock.json": true, "yarn.lock": true, "pnpm-lock.yaml": true, "Cargo.lock": true, "poetry.lock": true}
+	indexableExts   = map[string]bool{".md": true, ".mdx": true, ".txt": true, ".rst": true, ".yaml": true, ".yml": true, ".toml": true, ".json": true}
+	validAccessMode = map[string]bool{"scan_only": true, "write_target": true, "read_write": true}
+	validRoles      = map[string]bool{"skill": true, "rule": true, "knowledge": true, "memory": true, "domain": true, "reference": true, "custom": true}
+	validPolicies   = map[string]bool{"human_review": true, "pr_only": true, "auto": true, "read_only": true}
+	validSourceKind = map[string]bool{"sqlite": true, "n8n_table": true, "csv": true, "json": true, "markdown_table": true, "http_api": true, "custom": true}
+)
+
+// Discover implements memory.Engine.Discover: root registration (scan_roots vs
+// write_roots), blank-slate presaturate, incremental target indexing, drift
+// detection, and Path-B external/self-managed table registration.
+func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	switch mode {
+	case "register_root":
+		if req.Root == nil {
+			return memory.DiscoverResponse{}, fmt.Errorf("root spec is required for mode=register_root")
+		}
+		root, err := e.registerRoot(ctx, *req.Root, "runtime", req.Actor)
+		if err != nil {
+			return memory.DiscoverResponse{}, err
+		}
+		return memory.DiscoverResponse{Status: "ok", Root: &root}, nil
+	case "presaturate":
+		return e.discoverPresaturate(ctx, req)
+	case "upsert_target":
+		return e.discoverUpsertTarget(ctx, req)
+	case "check_drift":
+		return e.discoverCheckDrift(ctx, req)
+	case "mark_missing":
+		return e.discoverMarkMissing(ctx, req)
+	case "register_source":
+		return e.discoverRegisterSource(ctx, req)
+	case "update_source":
+		return e.discoverUpdateSource(ctx, req)
+	case "mark_source_dormant":
+		return e.discoverSetSourceStatus(ctx, req.SourceID, "dormant", req.Actor)
+	case "retire_source":
+		return e.discoverSetSourceStatus(ctx, req.SourceID, "retired", req.Actor)
+	default:
+		return memory.DiscoverResponse{}, fmt.Errorf("unsupported discover mode %q", req.Mode)
+	}
+}
+
+func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, origin, actor string) (memory.RootEntry, error) {
+	if strings.TrimSpace(spec.Path) == "" {
+		return memory.RootEntry{}, fmt.Errorf("root path is required")
+	}
+	absPath, err := resolveRootPath(spec.Path)
+	if err != nil {
+		return memory.RootEntry{}, err
+	}
+
+	accessMode := spec.AccessMode
+	if accessMode == "" {
+		accessMode = "scan_only"
+	}
+	if !validAccessMode[accessMode] {
+		return memory.RootEntry{}, fmt.Errorf("invalid access_mode %q", accessMode)
+	}
+
+	role := spec.DefaultRole
+	if role == "" {
+		role = "reference"
+	}
+	if !validRoles[role] {
+		return memory.RootEntry{}, fmt.Errorf("invalid default_role %q", role)
+	}
+
+	policy := spec.PromotionPolicy
+	if policy == "" {
+		if accessMode == "scan_only" {
+			policy = "read_only"
+		} else {
+			policy = "human_review"
+		}
+	}
+	if !validPolicies[policy] {
+		return memory.RootEntry{}, fmt.Errorf("invalid promotion_policy %q", policy)
+	}
+
+	// Reuse existing root_id if abs_path is already registered.
+	var existingID string
+	_ = e.handles.RO.QueryRowContext(ctx, `SELECT root_id FROM knowledge_roots WHERE abs_path = ?`, absPath).Scan(&existingID)
+
+	rootID := spec.RootID
+	if existingID != "" {
+		rootID = existingID
+	} else if rootID == "" {
+		rootID = deriveRootID(absPath)
+	}
+
+	nowStr := e.nowRFC3339()
+	_, err = e.handles.RW.ExecContext(ctx, `
+		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, origin, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+		ON CONFLICT(abs_path) DO UPDATE SET
+			access_mode = excluded.access_mode,
+			default_role = excluded.default_role,
+			promotion_policy = excluded.promotion_policy,
+			status = 'active',
+			updated_at = excluded.updated_at`,
+		rootID, absPath, accessMode, role, policy, origin, nowStr, nowStr,
+	)
+	if err != nil {
+		return memory.RootEntry{}, fmt.Errorf("upsert knowledge_root: %w", err)
+	}
+
+	_ = e.logAudit(ctx, e.handles.RW, "root.register", "root", rootID, actor, nil, map[string]any{
+		"abs_path":    absPath,
+		"access_mode": accessMode,
+		"origin":      origin,
+	})
+
+	return e.getRootByID(ctx, rootID)
+}
+
+func (e *CoreEngine) getRootByID(ctx context.Context, rootID string) (memory.RootEntry, error) {
+	var r memory.RootEntry
+	err := e.handles.RO.QueryRowContext(ctx, `
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, origin, status, created_at, updated_at
+		FROM knowledge_roots WHERE root_id = ?`, rootID).Scan(
+		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if err != nil {
+		return r, fmt.Errorf("load root %q: %w", rootID, err)
+	}
+	return r, nil
+}
+
+func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	var roots []memory.RootEntry
+	if len(req.RootPaths) > 0 {
+		mode := req.AccessMode
+		if mode == "" {
+			mode = "scan_only"
+		}
+		for _, p := range req.RootPaths {
+			r, err := e.registerRoot(ctx, memory.RootSpec{
+				Path:        p,
+				AccessMode:  mode,
+				DefaultRole: req.Role,
+			}, "presaturate", req.Actor)
+			if err != nil {
+				return memory.DiscoverResponse{}, err
+			}
+			roots = append(roots, r)
+		}
+	} else {
+		scanRoots, writeRoots, err := e.listRoots(ctx, false)
+		if err != nil {
+			return memory.DiscoverResponse{}, err
+		}
+		roots = append(roots, scanRoots...)
+		for _, wr := range writeRoots {
+			if wr.AccessMode == "read_write" || wr.AccessMode == "write_target" {
+				roots = append(roots, wr)
+			}
+		}
+	}
+
+	maxDepth := req.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = 5
+	}
+
+	var resp memory.DiscoverResponse
+	resp.Status = "ok"
+
+	for _, root := range roots {
+		info, err := os.Stat(root.AbsPath)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+
+		err = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if path == root.AbsPath {
+				return nil
+			}
+			rel, err := filepath.Rel(root.AbsPath, path)
+			if err != nil {
+				return nil
+			}
+			depth := strings.Count(filepath.ToSlash(rel), "/") + 1
+
+			if d.IsDir() {
+				if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > maxDepth {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if depth > maxDepth {
+				return nil
+			}
+			if skipFileNames[d.Name()] || strings.HasPrefix(d.Name(), ".") {
+				return nil
+			}
+			for _, pat := range req.IgnoreGlobs {
+				if ok, _ := filepath.Match(pat, d.Name()); ok {
+					return nil
+				}
+				if ok, _ := filepath.Match(pat, filepath.ToSlash(rel)); ok {
+					return nil
+				}
+			}
+
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if !indexableExts[ext] {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil || fi.Size() > maxIndexedFileBytes || !fi.Mode().IsRegular() {
+				return nil
+			}
+
+			// Enforce symlink confinement.
+			confined, err := confinedPath(root.AbsPath, rel, false)
+			if err != nil {
+				return nil
+			}
+
+			meta, hashHex, err := extractFileMetadata(confined, rel, root.DefaultRole)
+			if err != nil {
+				return nil
+			}
+
+			scope := meta.Scope
+			if scope == "" {
+				scope = deriveScope(root.RootID, rel)
+			}
+			role := meta.Role
+			if !validRoles[role] {
+				role = root.DefaultRole
+			}
+
+			target, err := e.upsertTargetRow(ctx, root, filepath.ToSlash(rel), role, scope, meta.Title, meta.Summary, meta.Tags, hashHex, root.PromotionPolicy)
+			if err != nil {
+				return err
+			}
+			resp.IndexedCount++
+			resp.Targets = append(resp.Targets, target)
+			if meta.Unresolved {
+				resp.Unresolved = append(resp.Unresolved, memory.FilePreview{
+					RootID:  root.RootID,
+					RelPath: filepath.ToSlash(rel),
+					Title:   meta.Title,
+					Snippet: meta.Snippet,
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			return resp, fmt.Errorf("presaturate %q: %w", root.AbsPath, err)
+		}
+	}
+	return resp, nil
+}
+
+func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if req.RootID == "" || req.RelPath == "" {
+		return memory.DiscoverResponse{}, fmt.Errorf("root_id and rel_path are required for upsert_target")
+	}
+	root, err := e.getRootByID(ctx, req.RootID)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+
+	confined, err := confinedPath(root.AbsPath, req.RelPath, false)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+
+	meta, hashHex, err := extractFileMetadata(confined, req.RelPath, root.DefaultRole)
+	if err != nil {
+		return memory.DiscoverResponse{}, fmt.Errorf("read target %q: %w", req.RelPath, err)
+	}
+
+	role := req.Role
+	if role == "" {
+		role = meta.Role
+	}
+	if !validRoles[role] {
+		return memory.DiscoverResponse{}, fmt.Errorf("invalid role %q", role)
+	}
+	scope := req.Scope
+	if scope == "" {
+		scope = meta.Scope
+	}
+	if scope == "" {
+		scope = deriveScope(root.RootID, req.RelPath)
+	}
+	title := req.Title
+	if title == "" {
+		title = meta.Title
+	}
+	summary := req.Summary
+	if summary == "" {
+		summary = meta.Summary
+	}
+	tags := req.Tags
+	if len(tags) == 0 {
+		tags = meta.Tags
+	}
+	policy := req.PromotionPolicy
+	if policy == "" {
+		policy = root.PromotionPolicy
+	}
+	if !validPolicies[policy] {
+		return memory.DiscoverResponse{}, fmt.Errorf("invalid promotion_policy %q", policy)
+	}
+
+	target, err := e.upsertTargetRow(ctx, root, filepath.ToSlash(filepath.Clean(req.RelPath)), role, scope, title, summary, tags, hashHex, policy)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "target.upsert", "target", target.TargetID, req.Actor, nil, map[string]any{
+		"root_id":  target.RootID,
+		"rel_path": target.RelPath,
+		"role":     target.Role,
+		"scope":    target.Scope,
+	})
+	return memory.DiscoverResponse{
+		Status:       "ok",
+		IndexedCount: 1,
+		Targets:      []memory.TargetSummary{target},
+	}, nil
+}
+
+func (e *CoreEngine) upsertTargetRow(
+	ctx context.Context,
+	root memory.RootEntry,
+	relPath, role, scope, title, summary string,
+	tags []string,
+	contentHash, policy string,
+) (memory.TargetSummary, error) {
+	nowStr := e.nowRFC3339()
+	var existingID string
+	_ = e.handles.RO.QueryRowContext(ctx, `SELECT target_id FROM knowledge_targets WHERE root_id = ? AND rel_path = ?`, root.RootID, relPath).Scan(&existingID)
+	targetID := existingID
+	if targetID == "" {
+		targetID = e.newID("tgt")
+	}
+
+	_, err := e.handles.RW.ExecContext(ctx, `
+		INSERT INTO knowledge_targets (
+			target_id, root_id, rel_path, role, scope, title, summary,
+			tags_json, content_hash, promotion_policy, status, last_indexed_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+		ON CONFLICT(root_id, rel_path) DO UPDATE SET
+			role = excluded.role,
+			scope = excluded.scope,
+			title = excluded.title,
+			summary = excluded.summary,
+			tags_json = excluded.tags_json,
+			content_hash = excluded.content_hash,
+			promotion_policy = excluded.promotion_policy,
+			status = 'active',
+			last_indexed_at = excluded.last_indexed_at,
+			updated_at = excluded.updated_at`,
+		targetID, root.RootID, relPath, role, scope, title, summary,
+		marshalJSONString(tags, "[]"), contentHash, policy, nowStr, nowStr,
+	)
+	if err != nil {
+		return memory.TargetSummary{}, fmt.Errorf("upsert knowledge_target: %w", err)
+	}
+
+	return memory.TargetSummary{
+		TargetID:        targetID,
+		RootID:          root.RootID,
+		RelPath:         relPath,
+		AbsPath:         filepath.Join(root.AbsPath, relPath),
+		Role:            role,
+		Scope:           scope,
+		Title:           title,
+		Summary:         summary,
+		Tags:            tags,
+		ContentHash:     contentHash,
+		PromotionPolicy: policy,
+		Status:          "active",
+		LastIndexedAt:   nowStr,
+		UpdatedAt:       nowStr,
+	}, nil
+}
+
+func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	drift, err := e.computeDrift(ctx, req.RootID, req.Scope, true)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	return memory.DiscoverResponse{
+		Status:       "ok",
+		DriftedCount: len(drift),
+		Drift:        drift,
+	}, nil
+}
+
+// computeDrift compares stored target hashes against disk. When markMissing is
+// false, it is strictly read-only (used by Reflect).
+func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix string, markMissing bool) ([]memory.DriftItem, error) {
+	query := `
+		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.scope, t.content_hash
+		FROM knowledge_targets t
+		JOIN knowledge_roots r ON r.root_id = t.root_id
+		WHERE t.status = 'active'`
+	var args []any
+	if rootID != "" {
+		query += ` AND t.root_id = ?`
+		args = append(args, rootID)
+	}
+
+	rows, err := e.handles.RO.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		targetID, rootID, relPath, rootAbs, scope, hash string
+	}
+	var targets []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.scope, &r.hash); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if scopePrefixMatch(r.scope, scopePrefix) {
+			targets = append(targets, r)
+		}
+	}
+	rows.Close()
+
+	var drift []memory.DriftItem
+	nowStr := e.nowRFC3339()
+	for _, t := range targets {
+		confined, err := confinedPath(t.rootAbs, t.relPath, false)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				drift = append(drift, memory.DriftItem{
+					TargetID: t.targetID,
+					RootID:   t.rootID,
+					RelPath:  t.relPath,
+					Kind:     "missing",
+					OldHash:  t.hash,
+				})
+				if markMissing {
+					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
+				}
+			}
+			continue
+		}
+		data, err := os.ReadFile(confined)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				drift = append(drift, memory.DriftItem{
+					TargetID: t.targetID,
+					RootID:   t.rootID,
+					RelPath:  t.relPath,
+					Kind:     "missing",
+					OldHash:  t.hash,
+				})
+				if markMissing {
+					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
+				}
+			}
+			continue
+		}
+		sum := sha256.Sum256(data)
+		newHash := hex.EncodeToString(sum[:])
+		if newHash != t.hash {
+			drift = append(drift, memory.DriftItem{
+				TargetID: t.targetID,
+				RootID:   t.rootID,
+				RelPath:  t.relPath,
+				Kind:     "modified",
+				OldHash:  t.hash,
+				NewHash:  newHash,
+			})
+		}
+	}
+	return drift, nil
+}
+
+func (e *CoreEngine) discoverMarkMissing(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if req.RootID == "" || req.RelPath == "" {
+		return memory.DiscoverResponse{}, fmt.Errorf("root_id and rel_path are required for mark_missing")
+	}
+	res, err := e.handles.RW.ExecContext(ctx, `
+		UPDATE knowledge_targets SET status = 'missing', updated_at = ?
+		WHERE root_id = ? AND rel_path = ?`,
+		e.nowRFC3339(), req.RootID, filepath.ToSlash(filepath.Clean(req.RelPath)),
+	)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	n, _ := res.RowsAffected()
+	return memory.DiscoverResponse{Status: "ok", DriftedCount: int(n)}, nil
+}
+
+// Path B: Register external / self-managed task tables with reuse-first check.
+func (e *CoreEngine) discoverRegisterSource(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if req.Source == nil {
+		return memory.DiscoverResponse{}, fmt.Errorf("source spec is required for register_source")
+	}
+	s := *req.Source
+	if err := validateSourceSpec(&s); err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+
+	if !req.Force {
+		existing, err := e.findDuplicateSources(ctx, s.SourceID, s.Scope, s.Location)
+		if err != nil {
+			return memory.DiscoverResponse{}, err
+		}
+		if len(existing) > 0 {
+			return memory.DiscoverResponse{
+				Status:          "duplicate_detected",
+				ExistingSources: existing,
+				Meta: map[string]any{
+					"hint": "An active source with matching source_id or (scope, location) already exists. Reuse it, call update_source, or pass force=true.",
+				},
+			}, nil
+		}
+	}
+
+	nowStr := e.nowRFC3339()
+	_, err := e.handles.RW.ExecContext(ctx, `
+		INSERT INTO source_registry (
+			source_id, scope, kind, provider, location, description, when_to_use,
+			field_spec_json, access_hint, meta_json, status, created_at, updated_at, last_referenced_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+		ON CONFLICT(source_id) DO UPDATE SET
+			scope = excluded.scope,
+			kind = excluded.kind,
+			provider = excluded.provider,
+			location = excluded.location,
+			description = excluded.description,
+			when_to_use = excluded.when_to_use,
+			field_spec_json = excluded.field_spec_json,
+			access_hint = excluded.access_hint,
+			meta_json = excluded.meta_json,
+			status = 'active',
+			updated_at = excluded.updated_at`,
+		s.SourceID, s.Scope, s.Kind, s.Provider, s.Location, s.Description, s.WhenToUse,
+		marshalJSONString(s.FieldSpec, "{}"), s.AccessHint, marshalJSONString(s.Meta, "{}"),
+		nowStr, nowStr, nowStr,
+	)
+	if err != nil {
+		return memory.DiscoverResponse{}, fmt.Errorf("register source: %w", err)
+	}
+
+	_ = e.logAudit(ctx, e.handles.RW, "source.register", "source", s.SourceID, req.Actor, nil, map[string]any{
+		"scope":    s.Scope,
+		"kind":     s.Kind,
+		"location": s.Location,
+	})
+
+	entry, err := e.getSourceByID(ctx, s.SourceID)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	return memory.DiscoverResponse{Status: "ok", Source: &entry}, nil
+}
+
+func (e *CoreEngine) upsertConfigSource(ctx context.Context, s memory.SourceSpec) error {
+	if err := validateSourceSpec(&s); err != nil {
+		return err
+	}
+	nowStr := e.nowRFC3339()
+	_, err := e.handles.RW.ExecContext(ctx, `
+		INSERT INTO source_registry (
+			source_id, scope, kind, provider, location, description, when_to_use,
+			field_spec_json, access_hint, meta_json, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+		ON CONFLICT(source_id) DO UPDATE SET
+			scope = excluded.scope,
+			kind = excluded.kind,
+			provider = excluded.provider,
+			location = excluded.location,
+			description = excluded.description,
+			when_to_use = excluded.when_to_use,
+			field_spec_json = excluded.field_spec_json,
+			access_hint = excluded.access_hint,
+			meta_json = excluded.meta_json,
+			updated_at = excluded.updated_at`,
+		s.SourceID, s.Scope, s.Kind, s.Provider, s.Location, s.Description, s.WhenToUse,
+		marshalJSONString(s.FieldSpec, "{}"), s.AccessHint, marshalJSONString(s.Meta, "{}"),
+		nowStr, nowStr,
+	)
+	return err
+}
+
+func (e *CoreEngine) discoverUpdateSource(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if req.Source == nil {
+		return memory.DiscoverResponse{}, fmt.Errorf("source spec is required for update_source")
+	}
+	s := *req.Source
+	if err := validateSourceSpec(&s); err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	before, err := e.getSourceByID(ctx, s.SourceID)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	nowStr := e.nowRFC3339()
+	_, err = e.handles.RW.ExecContext(ctx, `
+		UPDATE source_registry
+		SET scope = ?, kind = ?, provider = ?, location = ?, description = ?, when_to_use = ?,
+		    field_spec_json = ?, access_hint = ?, meta_json = ?, updated_at = ?
+		WHERE source_id = ?`,
+		s.Scope, s.Kind, s.Provider, s.Location, s.Description, s.WhenToUse,
+		marshalJSONString(s.FieldSpec, "{}"), s.AccessHint, marshalJSONString(s.Meta, "{}"), nowStr, s.SourceID,
+	)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "source.update", "source", s.SourceID, req.Actor, before, s)
+	after, err := e.getSourceByID(ctx, s.SourceID)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	return memory.DiscoverResponse{Status: "ok", Source: &after}, nil
+}
+
+func (e *CoreEngine) discoverSetSourceStatus(ctx context.Context, sourceID, status, actor string) (memory.DiscoverResponse, error) {
+	if sourceID == "" {
+		return memory.DiscoverResponse{}, fmt.Errorf("source_id is required")
+	}
+	before, err := e.getSourceByID(ctx, sourceID)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	_, err = e.handles.RW.ExecContext(ctx, `UPDATE source_registry SET status = ?, updated_at = ? WHERE source_id = ?`, status, e.nowRFC3339(), sourceID)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "source."+status, "source", sourceID, actor, map[string]any{"status": before.Status}, map[string]any{"status": status})
+	after, err := e.getSourceByID(ctx, sourceID)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	return memory.DiscoverResponse{Status: "ok", Source: &after}, nil
+}
+
+func (e *CoreEngine) findDuplicateSources(ctx context.Context, sourceID, scope, location string) ([]memory.SourceEntry, error) {
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT source_id, scope, kind, provider, location, description, when_to_use,
+		       field_spec_json, access_hint, meta_json, status, created_at, updated_at, COALESCE(last_referenced_at, '')
+		FROM source_registry
+		WHERE status = 'active' AND (source_id = ? OR (scope = ? AND location = ?))`,
+		sourceID, scope, location,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []memory.SourceEntry
+	for rows.Next() {
+		var s memory.SourceEntry
+		var fieldJSON, metaJSON string
+		if err := rows.Scan(
+			&s.SourceID, &s.Scope, &s.Kind, &s.Provider, &s.Location, &s.Description, &s.WhenToUse,
+			&fieldJSON, &s.AccessHint, &metaJSON, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.LastReferencedAt,
+		); err != nil {
+			return nil, err
+		}
+		s.FieldSpec = unmarshalMap(fieldJSON)
+		s.Meta = unmarshalMap(metaJSON)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (e *CoreEngine) getSourceByID(ctx context.Context, sourceID string) (memory.SourceEntry, error) {
+	var s memory.SourceEntry
+	var fieldJSON, metaJSON string
+	err := e.handles.RO.QueryRowContext(ctx, `
+		SELECT source_id, scope, kind, provider, location, description, when_to_use,
+		       field_spec_json, access_hint, meta_json, status, created_at, updated_at, COALESCE(last_referenced_at, '')
+		FROM source_registry WHERE source_id = ?`, sourceID).Scan(
+		&s.SourceID, &s.Scope, &s.Kind, &s.Provider, &s.Location, &s.Description, &s.WhenToUse,
+		&fieldJSON, &s.AccessHint, &metaJSON, &s.Status, &s.CreatedAt, &s.UpdatedAt, &s.LastReferencedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return s, fmt.Errorf("source %q not found", sourceID)
+		}
+		return s, err
+	}
+	s.FieldSpec = unmarshalMap(fieldJSON)
+	s.Meta = unmarshalMap(metaJSON)
+	return s, nil
+}
+
+func validateSourceSpec(s *memory.SourceSpec) error {
+	if strings.TrimSpace(s.SourceID) == "" {
+		return fmt.Errorf("source_id is required")
+	}
+	if strings.TrimSpace(s.Scope) == "" {
+		return fmt.Errorf("scope is required")
+	}
+	if s.Kind == "" {
+		s.Kind = "custom"
+	}
+	if !validSourceKind[s.Kind] {
+		return fmt.Errorf("invalid source kind %q", s.Kind)
+	}
+	if s.Provider == "" {
+		s.Provider = "agent"
+	}
+	if strings.TrimSpace(s.Location) == "" {
+		return fmt.Errorf("location is required")
+	}
+	if strings.TrimSpace(s.Description) == "" {
+		return fmt.Errorf("description is required")
+	}
+	if strings.TrimSpace(s.WhenToUse) == "" {
+		s.WhenToUse = s.Description
+	}
+	return nil
+}
+
+// resolveRootPath expands ~, resolves to absolute path, and resolves symlinks
+// on the path (or on its existing parent if not created yet).
+func resolveRootPath(raw string) (string, error) {
+	abs, err := config.ExpandPath(raw)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(real), nil
+	}
+	// Resolve existing ancestor if directory doesn't exist yet.
+	parent := filepath.Dir(abs)
+	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Clean(filepath.Join(realParent, filepath.Base(abs))), nil
+	}
+	return abs, nil
+}
+
+// confinedPath resolves relPath under rootAbs and guarantees no path traversal
+// or symlink escape outside rootAbs.
+func confinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return "", fmt.Errorf("empty rel_path")
+	}
+	if filepath.IsAbs(relPath) {
+		return "", fmt.Errorf("rel_path %q must be relative", relPath)
+	}
+	cleaned := filepath.Clean(relPath)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path traversal rejected: %q", relPath)
+	}
+
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		if allowMissing && errors.Is(err, os.ErrNotExist) {
+			rootReal = filepath.Clean(rootAbs)
+		} else {
+			return "", fmt.Errorf("resolve root %q: %w", rootAbs, err)
+		}
+	}
+	rootReal = filepath.Clean(rootReal)
+
+	joined := filepath.Join(rootReal, cleaned)
+
+	targetReal, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		if !allowMissing || !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		// Walk up to the nearest existing ancestor and verify it stays inside rootReal.
+		cur := filepath.Dir(joined)
+		var tail []string
+		tail = append(tail, filepath.Base(joined))
+		for {
+			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				parts := append([]string{resolved}, reverseStrings(tail)...)
+				targetReal = filepath.Clean(filepath.Join(parts...))
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return "", fmt.Errorf("cannot resolve ancestor for %q", relPath)
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+		}
+	}
+
+	relCheck, err := filepath.Rel(rootReal, targetReal)
+	if err != nil {
+		return "", fmt.Errorf("path confinement check failed: %w", err)
+	}
+	if relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path %q escapes root %q via symlink or traversal", relPath, rootAbs)
+	}
+	return targetReal, nil
+}
+
+func reverseStrings(in []string) []string {
+	out := make([]string, len(in))
+	for i := range in {
+		out[i] = in[len(in)-1-i]
+	}
+	return out
+}
+
+func deriveRootID(absPath string) string {
+	base := strings.ToLower(filepath.Base(absPath))
+	slug := slugRegex.ReplaceAllString(base, "-")
+	slug = strings.Trim(slug, "-_")
+	if slug == "" {
+		slug = "root"
+	}
+	sum := sha256.Sum256([]byte(absPath))
+	return fmt.Sprintf("%s-%s", slug, hex.EncodeToString(sum[:3]))
+}
+
+func deriveScope(rootID, relPath string) string {
+	slash := filepath.ToSlash(filepath.Clean(relPath))
+	dir := filepath.Dir(slash)
+	if dir == "." || dir == "" {
+		return "root:" + rootID
+	}
+	top := strings.Split(dir, "/")[0]
+	return "root:" + rootID + ":" + strings.ToLower(slugRegex.ReplaceAllString(top, "-"))
+}
+
+type parsedFileMeta struct {
+	Title      string
+	Summary    string
+	Tags       []string
+	Role       string
+	Scope      string
+	Snippet    string
+	Unresolved bool
+}
+
+func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, string, error) {
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return parsedFileMeta{}, "", err
+	}
+	sum := sha256.Sum256(data)
+	hashHex := hex.EncodeToString(sum[:])
+
+	meta := parsedFileMeta{
+		Role: inferGenericRole(relPath, defaultRole),
+	}
+
+	body := string(data)
+	hasFrontmatterSummary := false
+
+	// Parse optional YAML frontmatter (`--- ... ---`).
+	if strings.HasPrefix(body, "---\n") || strings.HasPrefix(body, "---\r\n") {
+		rest := strings.TrimPrefix(body, "---\r\n")
+		rest = strings.TrimPrefix(rest, "---\n")
+		if idx := strings.Index(rest, "\n---"); idx >= 0 {
+			fmRaw := rest[:idx]
+			body = rest[idx+4:]
+			var fm struct {
+				Title       string   `yaml:"title"`
+				Name        string   `yaml:"name"`
+				Description string   `yaml:"description"`
+				Summary     string   `yaml:"summary"`
+				Role        string   `yaml:"role"`
+				Scope       string   `yaml:"scope"`
+				Tags        []string `yaml:"tags"`
+			}
+			if err := yaml.Unmarshal([]byte(fmRaw), &fm); err == nil {
+				if fm.Title != "" {
+					meta.Title = fm.Title
+				} else if fm.Name != "" {
+					meta.Title = fm.Name
+				}
+				if fm.Summary != "" {
+					meta.Summary = fm.Summary
+					hasFrontmatterSummary = true
+				} else if fm.Description != "" {
+					meta.Summary = fm.Description
+					hasFrontmatterSummary = true
+				}
+				if validRoles[strings.ToLower(fm.Role)] {
+					meta.Role = strings.ToLower(fm.Role)
+				}
+				if fm.Scope != "" {
+					meta.Scope = fm.Scope
+				}
+				meta.Tags = fm.Tags
+			}
+		}
+	}
+
+	// Scan lines for heading and preview snippet.
+	sc := bufio.NewScanner(strings.NewReader(body))
+	var previewLines []string
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "```") {
+			continue
+		}
+		if meta.Title == "" && strings.HasPrefix(line, "#") {
+			meta.Title = strings.TrimSpace(strings.TrimLeft(line, "#"))
+			continue
+		}
+		if !strings.HasPrefix(line, "#") {
+			previewLines = append(previewLines, line)
+			if len(previewLines) >= 2 {
+				break
+			}
+		}
+	}
+
+	if meta.Title == "" {
+		meta.Title = strings.TrimSuffix(filepath.Base(relPath), filepath.Ext(relPath))
+	}
+	meta.Snippet = truncateRunes(strings.Join(previewLines, " "), 200)
+	if meta.Summary == "" {
+		if meta.Snippet != "" {
+			meta.Summary = meta.Snippet
+		} else {
+			meta.Summary = meta.Title
+		}
+	}
+	if !hasFrontmatterSummary {
+		meta.Unresolved = true
+	}
+	return meta, hashHex, nil
+}
+
+// inferGenericRole uses only open-source standard filenames (zero personal paths).
+func inferGenericRole(relPath, defaultRole string) string {
+	base := strings.ToUpper(filepath.Base(relPath))
+	switch base {
+	case "SKILL.MD", "CLAUDE.MD", "AGENTS.MD":
+		return "skill"
+	case "README.MD":
+		return "knowledge"
+	default:
+		if validRoles[defaultRole] {
+			return defaultRole
+		}
+		return "reference"
+	}
+}
+
+func truncateRunes(s string, maxLen int) string {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen-1]) + "…"
+}

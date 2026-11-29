@@ -1,0 +1,189 @@
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/db"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
+	"github.com/oklog/ulid/v2"
+)
+
+// CoreEngine is the concrete SQLite-backed implementation of memory.Engine.
+type CoreEngine struct {
+	cfg     config.Config
+	handles *db.Handles
+	nowFn   func() time.Time
+
+	ulidMu      sync.Mutex
+	ulidEntropy *ulid.MonotonicEntropy
+}
+
+var _ memory.Engine = (*CoreEngine)(nil)
+
+// Open initializes Sidera's SQLite store, applies idempotent migrations, and
+// syncs any roots or external sources declared in cfg.
+func Open(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
+	dbPath, err := config.ExpandPath(cfg.Database.Path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	handles, err := db.Open(ctx, dbPath, cfg.Search.EnableTrigram)
+	if err != nil {
+		return nil, err
+	}
+
+	eng := &CoreEngine{
+		cfg:         cfg,
+		handles:     handles,
+		nowFn:       func() time.Time { return time.Now().UTC() },
+		ulidEntropy: ulid.Monotonic(rand.Reader, 0),
+	}
+
+	if err := eng.syncConfigSeeds(ctx); err != nil {
+		_ = handles.Close()
+		return nil, fmt.Errorf("sync config seeds: %w", err)
+	}
+	return eng, nil
+}
+
+// SetClock overrides the clock used for timestamps (intended for tests).
+func (e *CoreEngine) SetClock(fn func() time.Time) {
+	if fn != nil {
+		e.nowFn = fn
+	}
+}
+
+// Config returns a copy of the loaded configuration.
+func (e *CoreEngine) Config() config.Config {
+	return e.cfg
+}
+
+// Doctor reports SQLite health and feature availability.
+func (e *CoreEngine) Doctor(ctx context.Context) (db.DoctorResult, error) {
+	return e.handles.Doctor(ctx)
+}
+
+// Close releases underlying SQLite connection pools.
+func (e *CoreEngine) Close() error {
+	if e.handles == nil {
+		return nil
+	}
+	return e.handles.Close()
+}
+
+func (e *CoreEngine) now() time.Time {
+	return e.nowFn().UTC()
+}
+
+func (e *CoreEngine) nowRFC3339() string {
+	return e.now().Format(time.RFC3339)
+}
+
+func (e *CoreEngine) newID(prefix string) string {
+	e.ulidMu.Lock()
+	id := ulid.MustNew(ulid.Timestamp(e.now()), e.ulidEntropy).String()
+	e.ulidMu.Unlock()
+	if prefix == "" {
+		return id
+	}
+	return prefix + "_" + id
+}
+
+func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
+	for _, r := range e.cfg.ScanRoots {
+		mode := r.AccessMode
+		if mode == "" {
+			mode = "scan_only"
+		}
+		if _, err := e.registerRoot(ctx, memory.RootSpec{
+			RootID:          r.ID,
+			Path:            r.Path,
+			AccessMode:      mode,
+			DefaultRole:     r.DefaultRole,
+			PromotionPolicy: r.PromotionPolicy,
+		}, "config", "config"); err != nil {
+			return fmt.Errorf("register scan_root %q: %w", r.Path, err)
+		}
+	}
+
+	for _, r := range e.cfg.WriteRoots {
+		mode := r.AccessMode
+		if mode == "" {
+			mode = "read_write"
+		}
+		if _, err := e.registerRoot(ctx, memory.RootSpec{
+			RootID:          r.ID,
+			Path:            r.Path,
+			AccessMode:      mode,
+			DefaultRole:     r.DefaultRole,
+			PromotionPolicy: r.PromotionPolicy,
+		}, "config", "config"); err != nil {
+			return fmt.Errorf("register write_root %q: %w", r.Path, err)
+		}
+	}
+
+	for _, s := range e.cfg.ExternalSources {
+		spec := memory.SourceSpec{
+			SourceID:    s.SourceID,
+			Scope:       s.Scope,
+			Kind:        s.Kind,
+			Provider:    s.Provider,
+			Location:    s.Location,
+			Description: s.Description,
+			WhenToUse:   s.WhenToUse,
+			FieldSpec:   s.FieldSpec,
+			AccessHint:  s.AccessHint,
+			Meta:        s.Meta,
+		}
+		if err := e.upsertConfigSource(ctx, spec); err != nil {
+			return fmt.Errorf("register external_source %q: %w", s.SourceID, err)
+		}
+	}
+	return nil
+}
+
+func marshalJSONString(v any, fallback string) string {
+	if v == nil {
+		return fallback
+	}
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return fallback
+	}
+	return string(b)
+}
+
+func unmarshalStringSlice(raw string) []string {
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func unmarshalMap(raw string) map[string]any {
+	if raw == "" || raw == "{}" || raw == "null" {
+		return nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func defaultActor(actor string) string {
+	if actor == "" {
+		return "agent"
+	}
+	return actor
+}

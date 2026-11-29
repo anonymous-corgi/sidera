@@ -1,0 +1,29 @@
+# Blank-slate Sidera configuration.
+# Zero host paths are assumed. Bootstrap any directory on Day 1 via:
+#   sidera discover --presaturate /path/to/your/workspace
+version: 1
+
+database:
+  path: ~/.local/share/sidera/memory.db
+
+server:
+  http_listen: "127.0.0.1:8765"
+  auth_token_env: "SIDERA_HTTP_TOKEN"
+  admin_token_env: "SIDERA_ADMIN_TOKEN"
+
+search:
+  enable_trigram: true          # Recommended for CJK + English mixed recall
+  catalog_max_tokens: 500
+  default_recall_limit: 8
+
+lifecycle:
+  episodic_ttl_days: 60
+  candidate_ttl_days: 30
+  decay_lambda: 0.015
+  promotion_hit_threshold: 3
+  source_dormant_days: 180
+  override_suspect_threshold: 2
+
+scan_roots: []
+write_roots: []
+external_sources: []

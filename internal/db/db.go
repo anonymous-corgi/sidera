@@ -1,0 +1,148 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+// Handles holds the write-serialized RW connection pool and a separate
+// read-only (PRAGMA query_only=ON) connection pool against the same WAL DB.
+type Handles struct {
+	Path string
+	RW   *sql.DB
+	RO   *sql.DB
+}
+
+// Open initializes the SQLite database file, runs idempotent migrations, and
+// returns both RW and RO pools.
+func Open(ctx context.Context, dbPath string, enableTrigram bool) (*Handles, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create db directory: %w", err)
+	}
+
+	rwDSN := buildDSN(absPath, false)
+	rw, err := sql.Open("sqlite", rwDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open rw sqlite: %w", err)
+	}
+	// Serialize writes in-process to prevent SQLITE_BUSY under concurrent goroutines.
+	rw.SetMaxOpenConns(1)
+	rw.SetMaxIdleConns(1)
+
+	if err := rw.PingContext(ctx); err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("ping rw sqlite: %w", err)
+	}
+
+	if err := Migrate(ctx, rw, enableTrigram); err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("migrate sqlite: %w", err)
+	}
+
+	roDSN := buildDSN(absPath, true)
+	ro, err := sql.Open("sqlite", roDSN)
+	if err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("open ro sqlite: %w", err)
+	}
+	ro.SetMaxOpenConns(4)
+	ro.SetMaxIdleConns(2)
+
+	if err := ro.PingContext(ctx); err != nil {
+		_ = ro.Close()
+		_ = rw.Close()
+		return nil, fmt.Errorf("ping ro sqlite: %w", err)
+	}
+
+	return &Handles{
+		Path: absPath,
+		RW:   rw,
+		RO:   ro,
+	}, nil
+}
+
+// Close closes both database pools.
+func (h *Handles) Close() error {
+	var firstErr error
+	if h.RO != nil {
+		if err := h.RO.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if h.RW != nil {
+		if err := h.RW.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// DoctorResult summarizes SQLite health and feature availability.
+type DoctorResult struct {
+	SQLiteVersion string `json:"sqlite_version"`
+	JournalMode   string `json:"journal_mode"`
+	JSONBSupport  bool   `json:"jsonb_support"`
+	FTS5Support   bool   `json:"fts5_support"`
+	TrigramReady  bool   `json:"trigram_ready"`
+	IntegrityOK   bool   `json:"integrity_ok"`
+}
+
+// Doctor verifies SQLite version, WAL mode, JSONB, FTS5, and quick integrity.
+func (h *Handles) Doctor(ctx context.Context) (DoctorResult, error) {
+	var res DoctorResult
+	if err := h.RO.QueryRowContext(ctx, `SELECT sqlite_version()`).Scan(&res.SQLiteVersion); err != nil {
+		return res, err
+	}
+	_ = h.RW.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&res.JournalMode)
+
+	var jsonOut string
+	if err := h.RO.QueryRowContext(ctx, `SELECT json(jsonb('{"ok":true}'))`).Scan(&jsonOut); err == nil && jsonOut != "" {
+		res.JSONBSupport = true
+	}
+
+	var ftsCount int
+	if err := h.RO.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts'`).Scan(&ftsCount); err == nil && ftsCount == 1 {
+		res.FTS5Support = true
+	}
+
+	var trigramCount int
+	if err := h.RO.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'`).Scan(&trigramCount); err == nil && trigramCount == 1 {
+		res.TrigramReady = true
+	}
+
+	var integrity string
+	if err := h.RO.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&integrity); err == nil && integrity == "ok" {
+		res.IntegrityOK = true
+	}
+	return res, nil
+}
+
+func buildDSN(absPath string, readOnly bool) string {
+	u := url.URL{
+		Scheme: "file",
+		Path:   filepath.ToSlash(absPath),
+	}
+	q := url.Values{}
+	if readOnly {
+		q.Add("mode", "ro")
+		q.Add("_pragma", "query_only(ON)")
+		q.Add("_pragma", "busy_timeout(3000)")
+	} else {
+		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "busy_timeout(5000)")
+		q.Add("_pragma", "foreign_keys(ON)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}

@@ -1,0 +1,72 @@
+# Example Sidera configuration demonstrating:
+#   1. Read-only scan_roots (existing repos / vaults Sidera indexes but never modifies)
+#   2. Writable write_roots (designated destinations for promoted skills/knowledge)
+#   3. Federated external_sources (e.g. n8n Data Tables or agent-created local tables)
+version: 1
+
+database:
+  path: ~/.local/share/sidera/memory.db
+
+server:
+  http_listen: "127.0.0.1:8765"
+  auth_token_env: "SIDERA_HTTP_TOKEN"
+  admin_token_env: "SIDERA_ADMIN_TOKEN"
+
+search:
+  enable_trigram: true
+  catalog_max_tokens: 500
+  default_recall_limit: 8
+
+lifecycle:
+  episodic_ttl_days: 60
+  candidate_ttl_days: 30
+  decay_lambda: 0.015
+  promotion_hit_threshold: 3
+  source_dormant_days: 180
+  override_suspect_threshold: 2
+
+scan_roots:
+  - id: obsidian-vault
+    path: ~/Documents/Notes
+    access_mode: scan_only
+    default_role: reference
+    promotion_policy: read_only
+
+  - id: active-repo
+    path: ~/projects/my-app
+    access_mode: scan_only
+    default_role: knowledge
+    promotion_policy: read_only
+
+write_roots:
+  - id: shared-rules
+    path: ~/workspace/knowledge/rules
+    access_mode: read_write
+    default_role: rule
+    promotion_policy: human_review
+
+  - id: shared-skills
+    path: ~/workspace/knowledge/skills
+    access_mode: read_write
+    default_role: skill
+    promotion_policy: human_review
+
+  - id: task-tables
+    path: ~/workspace/knowledge/tables
+    access_mode: write_target
+    default_role: memory
+    promotion_policy: auto
+
+external_sources:
+  - source_id: n8n_email_triage
+    scope: domain:email
+    kind: n8n_table
+    provider: n8n
+    location: email_triage_log
+    description: "Automated email triage logs and unsubscribe candidates"
+    when_to_use: "Check recent email routing outcomes or pending unsubscribe rules"
+    field_spec:
+      sender_domain: string
+      category: string
+      action_taken: string
+    access_hint: "Query via n8n MCP tool get_data_table_rows or n8n workflow"
