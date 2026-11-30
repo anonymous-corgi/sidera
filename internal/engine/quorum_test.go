@@ -771,3 +771,430 @@ risk_classes:
 		}
 	}
 }
+
+func TestProposalMarkdownFenceAndHeadingRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "root")
+	evoDir := filepath.Join(tmp, "evo")
+	db1 := filepath.Join(tmp, "initial.db")
+	db2 := filepath.Join(tmp, "rebuilt.db")
+	_ = os.MkdirAll(filepath.Join(rootDir, "skills", "demo"), 0o755)
+
+	policyMD := `---
+rolling_window_days: 30
+objection_timeout_days: 14
+risk_classes:
+  pitfall:
+    quorum: 2
+    require_verified: 1
+---
+# Policy
+`
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte(policyMD), 0o644)
+
+	origSkill := strings.Join([]string{
+		"# Demo Skill",
+		"",
+		"## Problem",
+		"Example snippet:",
+		"```bash",
+		"echo hello",
+		"```",
+		"",
+		"## Patch",
+		"Nested fence example:",
+		"````markdown",
+		"```",
+		"nested",
+		"```",
+		"````",
+		"",
+		"## Discussion",
+		"- Keep instructions clear.",
+		"",
+	}, "\n")
+	skillPath := filepath.Join(rootDir, "skills", "demo", "SKILL.md")
+	_ = os.WriteFile(skillPath, []byte(origSkill), 0o644)
+
+	// Unified diff whose context lines contain triple/quadruple code fences and
+	// "## Problem" / "## Patch" / "## Discussion" headings.
+	trickyPatch := strings.Join([]string{
+		"--- a/skills/demo/SKILL.md",
+		"+++ b/skills/demo/SKILL.md",
+		"@@ -5,14 +5,16 @@",
+		" ```bash",
+		" echo hello",
+		" ```",
+		"+Note after triple fence.",
+		" ",
+		" ## Patch",
+		" Nested fence example:",
+		" ````markdown",
+		" ```",
+		" nested",
+		" ```",
+		" ````",
+		" ",
+		" ## Discussion",
+		" - Keep instructions clear.",
+		"+- Verified after heading and nested fences.",
+		"",
+	}, "\n")
+
+	makeCfg := func(dbPath string, live bool) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = dbPath
+		cfg.Lifecycle.QuorumLiveApply = live
+		cfg.ProposalStore.Dir = evoDir
+		cfg.WriteRoots = []config.RootConfig{{
+			ID:              "mutable",
+			Path:            rootDir,
+			AccessMode:      "read_write",
+			PromotionPolicy: "quorum",
+			PolicyFile:      "policy.md",
+		}}
+		return cfg
+	}
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	eng1, err := engine.Open(ctx, makeCfg(db1, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng1.SetClock(func() time.Time { return now })
+
+	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-fence-roundtrip",
+			ChangeKind: "modify",
+			RiskClass:  "pitfall",
+			Scope:      "skill:demo",
+			TargetRef:  "mutable:skills/demo/SKILL.md",
+			BaseSHA:    shaHex(origSkill),
+			Signature:  "preserve code fences and headings through markdown sync",
+			Rationale:  "Ensure SKILL.md patches containing fences survive DB rebuild.",
+			Patch:      trickyPatch,
+		},
+	}); err != nil {
+		t.Fatalf("propose trickyPatch: %v", err)
+	}
+
+	// Verify proposal Markdown used a 5-backtick fence because the patch contains a 4-backtick run.
+	propMD, err := os.ReadFile(filepath.Join(evoDir, "proposals", "P-fence-roundtrip.md"))
+	if err != nil {
+		t.Fatalf("read proposal markdown: %v", err)
+	}
+	if !strings.Contains(string(propMD), "`````diff\n") || !strings.Contains(string(propMD), "\n`````\n") {
+		t.Fatalf("expected 5-backtick fence in proposal markdown, got:\n%s", string(propMD))
+	}
+
+	// Record 2 independent sessions reaching quorum (1 verified, 1 hit).
+	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "evidence",
+		Evidence: &memory.EvidenceInput{
+			ProposalID: "P-fence-roundtrip",
+			Kind:       "verified",
+			PatchRev:   1,
+			RootConvID: "conv-1",
+			TaskID:     "task-1",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "evidence",
+		Evidence: &memory.EvidenceInput{
+			ProposalID: "P-fence-roundtrip",
+			Kind:       "hit",
+			PatchRev:   1,
+			RootConvID: "conv-2",
+			TaskID:     "task-2",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify evidence counter_patch uses dynamic fencing when it contains ```.
+	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-counter-fence",
+			ChangeKind: "modify",
+			RiskClass:  "pitfall",
+			Scope:      "skill:demo",
+			TargetRef:  "mutable:skills/demo/SKILL.md",
+			BaseSHA:    shaHex(origSkill),
+			Summary:    "counter patch fence check",
+			Patch:      "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -5,3 +5,4 @@\n ```bash\n echo hello\n ```\n+alt\n",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "evidence",
+		Evidence: &memory.EvidenceInput{
+			ProposalID:    "P-counter-fence",
+			Kind:          "objection",
+			PatchRev:      1,
+			RootConvID:    "conv-obj",
+			TaskID:        "task-obj",
+			ObjectionType: "wrong",
+			Note:          "Counter proposal with fence.",
+			CounterPatch:  "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -5,3 +5,4 @@\n ```bash\n echo hello\n ```\n+better\n",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evMD, err := os.ReadFile(filepath.Join(evoDir, "evidence", "P-counter-fence", "conv-obj--task-obj--objection.md"))
+	if err != nil {
+		t.Fatalf("read objection evidence markdown: %v", err)
+	}
+	if !strings.Contains(string(evMD), "````diff\n") {
+		t.Fatalf("expected 4-backtick fence in evidence counter_patch, got:\n%s", string(evMD))
+	}
+	_ = eng1.Close()
+
+	// Also write a legacy 3-backtick proposal directly on disk containing " ``` " and " ## Discussion"
+	// context lines to verify backwards-compatible column-0 parsing.
+	legacyPatch := "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -15,4 +15,5 @@\n ````\n \n ## Discussion\n - Keep instructions clear.\n+- Legacy 3-tick proposal survived.\n"
+	legacyMD := strings.Join([]string{
+		"---",
+		"id: P-legacy-3ticks",
+		"kind: modify",
+		"risk_class: pitfall",
+		"scope: skill:demo",
+		"target_ref: mutable:skills/demo/SKILL.md",
+		"target_path: skills/demo/SKILL.md",
+		"base_sha: " + shaHex(origSkill),
+		"patch_rev: 1",
+		"signature: legacy 3-backtick fence test",
+		"status: pending",
+		"created: 2026-11-29T12:00:00Z",
+		"---",
+		"",
+		"## Problem",
+		"",
+		"Legacy file written with fixed 3-backtick fences.",
+		"",
+		"## Patch (rev 1)",
+		"",
+		"```diff",
+		strings.TrimRight(legacyPatch, "\n"),
+		"```",
+		"",
+		"## Discussion",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(evoDir, "proposals", "P-legacy-3ticks.md"), []byte(legacyMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebuild from Markdown ONLY into a brand-new SQLite database.
+	eng2, err := engine.Open(ctx, makeCfg(db2, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng2.SetClock(func() time.Time { return now })
+	defer eng2.Close()
+
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatalf("sync_proposals into fresh DB: %v", err)
+	}
+
+	cat, err := eng2.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]memory.Proposal, len(cat.Proposals))
+	for _, p := range cat.Proposals {
+		byID[p.ProposalID] = p
+	}
+	gotPatch, _ := byID["P-fence-roundtrip"].Payload["patch"].(string)
+	if gotPatch != trickyPatch {
+		t.Fatalf("re-synced patch mismatch!\n--- got ---\n%q\n--- want ---\n%q", gotPatch, trickyPatch)
+	}
+	gotLegacy, _ := byID["P-legacy-3ticks"].Payload["patch"].(string)
+	if gotLegacy != legacyPatch {
+		t.Fatalf("re-synced legacy 3-tick patch mismatch!\n--- got ---\n%q\n--- want ---\n%q", gotLegacy, legacyPatch)
+	}
+
+	// Dry-run and live settle on rebuilt DB must apply the complete patch cleanly!
+	dryRes, err := eng2.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDry := false
+	for _, o := range dryRes.Outcomes {
+		if o.ProposalID == "P-fence-roundtrip" {
+			foundDry = true
+			if o.Status != "would_apply" || o.DiffLines != 2 {
+				t.Fatalf("expected would_apply with 2 diff lines, got %+v", o)
+			}
+		}
+	}
+	if !foundDry {
+		t.Fatalf("P-fence-roundtrip missing from dry-run outcomes: %+v", dryRes.Outcomes)
+	}
+
+	liveRes, err := eng2.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundApplied := false
+	for _, o := range liveRes.Outcomes {
+		if o.ProposalID == "P-fence-roundtrip" {
+			foundApplied = true
+			if o.Status != "applied" {
+				t.Fatalf("expected applied, got %+v", o)
+			}
+		}
+	}
+	if !foundApplied {
+		t.Fatalf("P-fence-roundtrip missing from live outcomes: %+v", liveRes.Outcomes)
+	}
+
+	updatedBytes, err := os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := string(updatedBytes)
+	if !strings.Contains(updated, "Note after triple fence.") || !strings.Contains(updated, "- Verified after heading and nested fences.") {
+		t.Fatalf("applied SKILL.md missing expected added lines:\n%s", updated)
+	}
+}
+
+func TestTruncatedUnifiedDiffRejected(t *testing.T) {
+	cases := []struct {
+		name  string
+		patch string
+	}{
+		{
+			name: "truncated before addition",
+			patch: strings.Join([]string{
+				"--- a/SKILL.md",
+				"+++ b/SKILL.md",
+				"@@ -1,3 +1,4 @@",
+				" # Skill",
+				" ```bash",
+				"",
+			}, "\n"),
+		},
+		{
+			name: "truncated after deletion (partial-delete hazard)",
+			patch: strings.Join([]string{
+				"--- a/SKILL.md",
+				"+++ b/SKILL.md",
+				"@@ -1,3 +1,3 @@",
+				" # Skill",
+				"-old line",
+				"",
+			}, "\n"),
+		},
+		{
+			name: "multi-hunk first hunk truncated before second hunk",
+			patch: strings.Join([]string{
+				"--- a/SKILL.md",
+				"+++ b/SKILL.md",
+				"@@ -1,3 +1,4 @@",
+				" # Skill",
+				"@@ -10,2 +11,3 @@",
+				" line10",
+				"+line10b",
+				" line11",
+				"",
+			}, "\n"),
+		},
+		{
+			name: "zero-change context-only hunk",
+			patch: strings.Join([]string{
+				"--- a/SKILL.md",
+				"+++ b/SKILL.md",
+				"@@ -1,2 +1,2 @@",
+				" # Skill",
+				" same line",
+				"",
+			}, "\n"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if pd, err := engine.ParseUnifiedDiff(tc.patch); err == nil {
+				t.Fatalf("expected error for %s, but parsed cleanly: %+v", tc.name, pd)
+			}
+		})
+	}
+
+	// Verify a truncated proposal synced from Markdown surfaces as lint_failed in curator.
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "root")
+	evoDir := filepath.Join(tmp, "evo")
+	_ = os.MkdirAll(rootDir, 0o755)
+	_ = os.MkdirAll(filepath.Join(evoDir, "proposals"), 0o755)
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  pitfall:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "SKILL.md"), []byte("# Skill\nold line\nend\n"), 0o644)
+
+	truncatedMD := strings.Join([]string{
+		"---",
+		"id: P-truncated",
+		"kind: modify",
+		"risk_class: pitfall",
+		"scope: skill:demo",
+		"target_ref: mutable:SKILL.md",
+		"target_path: SKILL.md",
+		"patch_rev: 1",
+		"status: pending",
+		"created: 2026-11-29T12:00:00Z",
+		"---",
+		"",
+		"## Problem",
+		"",
+		"Corrupted truncated diff.",
+		"",
+		"## Patch (rev 1)",
+		"",
+		"```diff",
+		"--- a/SKILL.md",
+		"+++ b/SKILL.md",
+		"@@ -1,3 +1,3 @@",
+		" # Skill",
+		"-old line",
+		"```",
+		"",
+		"## Discussion",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(evoDir, "proposals", "P-truncated.md"), []byte(truncatedMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
+	cfg.ProposalStore.Dir = evoDir
+	cfg.WriteRoots = []config.RootConfig{{
+		ID:              "mutable",
+		Path:            rootDir,
+		AccessMode:      "read_write",
+		PromotionPolicy: "quorum",
+		PolicyFile:      "policy.md",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "lint_failed" {
+		t.Fatalf("expected truncated patch to fail lint, got: %+v", res.Outcomes)
+	}
+}

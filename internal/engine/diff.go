@@ -50,6 +50,21 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 	pd := &ParsedDiff{}
 	var curHunk *DiffHunk
 	var lastOp byte
+	var hunkIdx int
+
+	finalizeHunk := func(h *DiffHunk) error {
+		if h == nil {
+			return nil
+		}
+		hunkIdx++
+		oldSeen, newSeen := hunkLineCounts(*h)
+		if oldSeen != h.OldCount || newSeen != h.NewCount {
+			return fmt.Errorf("hunk %d line count mismatch: header expects -%d/+%d, got -%d/+%d",
+				hunkIdx, h.OldCount, h.NewCount, oldSeen, newSeen)
+		}
+		pd.Hunks = append(pd.Hunks, *h)
+		return nil
+	}
 
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
@@ -71,8 +86,8 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 		}
 
 		if m := hunkHeaderRe.FindStringSubmatch(line); m != nil {
-			if curHunk != nil {
-				pd.Hunks = append(pd.Hunks, *curHunk)
+			if err := finalizeHunk(curHunk); err != nil {
+				return nil, err
 			}
 			oldStart, _ := strconv.Atoi(m[1])
 			oldCount := 1
@@ -113,7 +128,11 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 		}
 
 		if len(line) == 0 {
-			// Treat blank line inside hunk as an empty context line (tolerant of LLM diffs).
+			// Ignore trailing blank lines after a hunk is already complete.
+			if hunkComplete(*curHunk) {
+				continue
+			}
+			// Treat blank line inside an incomplete hunk as an empty context line (tolerant of LLM diffs).
 			curHunk.Lines = append(curHunk.Lines, DiffLine{Op: ' ', Text: ""})
 			lastOp = ' '
 			continue
@@ -130,7 +149,9 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 		default:
 			// Ignore trailing non-hunk prose if all expected hunk lines were already consumed.
 			if hunkComplete(*curHunk) {
-				pd.Hunks = append(pd.Hunks, *curHunk)
+				if err := finalizeHunk(curHunk); err != nil {
+					return nil, err
+				}
 				curHunk = nil
 				continue
 			}
@@ -138,18 +159,20 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 		}
 	}
 
-	if curHunk != nil {
-		pd.Hunks = append(pd.Hunks, *curHunk)
+	if err := finalizeHunk(curHunk); err != nil {
+		return nil, err
 	}
 
 	if len(pd.Hunks) == 0 && !pd.IsDelete {
 		return nil, fmt.Errorf("unified diff contains no @@ hunks")
 	}
+	if pd.DiffLines == 0 && !pd.IsAdd && !pd.IsDelete {
+		return nil, fmt.Errorf("unified diff contains no additions or deletions")
+	}
 	return pd, nil
 }
 
-func hunkComplete(h DiffHunk) bool {
-	var oldSeen, newSeen int
+func hunkLineCounts(h DiffHunk) (oldSeen, newSeen int) {
 	for _, l := range h.Lines {
 		if l.Op == ' ' || l.Op == '-' {
 			oldSeen++
@@ -158,6 +181,11 @@ func hunkComplete(h DiffHunk) bool {
 			newSeen++
 		}
 	}
+	return oldSeen, newSeen
+}
+
+func hunkComplete(h DiffHunk) bool {
+	oldSeen, newSeen := hunkLineCounts(h)
 	return oldSeen >= h.OldCount && newSeen >= h.NewCount
 }
 

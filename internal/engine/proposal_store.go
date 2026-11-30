@@ -156,9 +156,11 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 
 	b.WriteString(fmt.Sprintf("## Patch (rev %d)\n\n", max(p.PatchRev, 1)))
 	if patch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(patch) != "" {
-		b.WriteString("```diff\n")
-		b.WriteString(strings.TrimRight(patch, "\n"))
-		b.WriteString("\n```\n\n")
+		patchBody := strings.TrimRight(patch, "\n")
+		fence := fenceForBlock(patchBody)
+		b.WriteString(fence + "diff\n")
+		b.WriteString(patchBody)
+		b.WriteString("\n" + fence + "\n\n")
 	} else {
 		b.WriteString("_(no patch body)_\n\n")
 	}
@@ -212,9 +214,11 @@ func (e *CoreEngine) writeEvidenceMarkdown(ev memory.ProposalEvidence, counterPa
 		b.WriteString("\n")
 	}
 	if strings.TrimSpace(counterPatch) != "" {
-		b.WriteString("\n```diff\n")
-		b.WriteString(strings.TrimRight(counterPatch, "\n"))
-		b.WriteString("\n```\n")
+		patchBody := strings.TrimRight(counterPatch, "\n")
+		fence := fenceForBlock(patchBody)
+		b.WriteString("\n" + fence + "diff\n")
+		b.WriteString(patchBody)
+		b.WriteString("\n" + fence + "\n")
 	}
 
 	fileName := fmt.Sprintf("%s--%s--%s.md",
@@ -700,24 +704,110 @@ func splitMarkdownFrontmatter(s string) (fm, body string) {
 	return rest[:idx], after
 }
 
+// fenceForBlock returns a backtick fence string strictly longer than any
+// consecutive run of backticks inside content (minimum 3 backticks).
+func fenceForBlock(content string) string {
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(content); i++ {
+		if content[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
+}
+
+// parseOpeningFence matches a CommonMark fenced code block opener strictly at
+// column 0 (>=3 consecutive '`' or '~'). Requiring column 0 guarantees unified
+// diff body lines (which start with ' ', '+', '-', or '@') cannot open or close
+// fences even when reading legacy 3-backtick proposal files.
+func parseOpeningFence(line string) (char byte, length int, ok bool) {
+	if len(line) < 3 {
+		return 0, 0, false
+	}
+	ch := line[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(line) && line[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if ch == '`' && strings.ContainsRune(line[n:], '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+// isClosingFence matches a CommonMark closing fence strictly at column 0:
+// at least minLen repetitions of char followed only by optional spaces/tabs.
+func isClosingFence(line string, char byte, minLen int) bool {
+	if len(line) < minLen || line[0] != char {
+		return false
+	}
+	n := 0
+	for n < len(line) && line[n] == char {
+		n++
+	}
+	if n < minLen {
+		return false
+	}
+	return strings.Trim(line[n:], " \t") == ""
+}
+
+func isColumn0SectionHeading(line, heading string) bool {
+	if len(line) < len(heading) {
+		return false
+	}
+	if !strings.EqualFold(line[:len(heading)], heading) {
+		return false
+	}
+	if len(line) == len(heading) {
+		return true
+	}
+	switch line[len(heading)] {
+	case ' ', '\t', '(', ':':
+		return true
+	default:
+		return false
+	}
+}
+
 func parseProposalBodySections(body string) (problem, patchSec, discussion string) {
 	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
 	cur := "problem"
+	inFence := false
+	var fenceChar byte
+	var fenceLen int
 	var probLines, patchLines, discLines []string
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		lower := strings.ToLower(trimmed)
-		if strings.HasPrefix(lower, "## problem") {
-			cur = "problem"
-			continue
-		}
-		if strings.HasPrefix(lower, "## patch") {
-			cur = "patch"
-			continue
-		}
-		if strings.HasPrefix(lower, "## discussion") {
-			cur = "discussion"
-			continue
+		if inFence {
+			if isClosingFence(line, fenceChar, fenceLen) {
+				inFence = false
+			}
+		} else {
+			if ch, n, ok := parseOpeningFence(line); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+			} else if isColumn0SectionHeading(line, "## problem") {
+				cur = "problem"
+				continue
+			} else if isColumn0SectionHeading(line, "## patch") {
+				cur = "patch"
+				continue
+			} else if isColumn0SectionHeading(line, "## discussion") {
+				cur = "discussion"
+				continue
+			}
 		}
 		switch cur {
 		case "problem":
@@ -729,23 +819,26 @@ func parseProposalBodySections(body string) (problem, patchSec, discussion strin
 		}
 	}
 	return strings.TrimSpace(strings.Join(probLines, "\n")),
-		strings.TrimSpace(strings.Join(patchLines, "\n")),
+		strings.Trim(strings.Join(patchLines, "\n"), "\n"),
 		strings.TrimSpace(strings.Join(discLines, "\n"))
 }
 
 func extractFirstFencedBlock(sec string) string {
 	lines := strings.Split(strings.ReplaceAll(sec, "\r\n", "\n"), "\n")
 	inFence := false
+	var fenceChar byte
+	var fenceLen int
 	var block []string
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
 		if !inFence {
-			if strings.HasPrefix(trimmed, "```") {
+			if ch, n, ok := parseOpeningFence(line); ok {
 				inFence = true
+				fenceChar = ch
+				fenceLen = n
 			}
 			continue
 		}
-		if strings.HasPrefix(trimmed, "```") {
+		if isClosingFence(line, fenceChar, fenceLen) {
 			break
 		}
 		block = append(block, line)

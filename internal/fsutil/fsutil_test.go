@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -62,5 +63,62 @@ func TestEnsureDirFallsBackTo0700OnEINVAL(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("expected dir created: %v", err)
+	}
+}
+
+func TestEnsureDirDoesNotRetryOnEPERMOrEACCES(t *testing.T) {
+	origMkdir := mkdirAllFunc
+	defer func() { mkdirAllFunc = origMkdir }()
+
+	for _, deniedErr := range []error{syscall.EPERM, syscall.EACCES} {
+		attempts := 0
+		mkdirAllFunc = func(path string, _ os.FileMode) error {
+			attempts++
+			return &os.PathError{Op: "mkdir", Path: path, Err: deniedErr}
+		}
+
+		err := EnsureDir(filepath.Join(t.TempDir(), "denied"), 0o755)
+		if !errors.Is(err, deniedErr) {
+			t.Fatalf("expected %v, got %v", deniedErr, err)
+		}
+		if attempts != 1 {
+			t.Fatalf("expected EnsureDir not to retry on %v, got %d attempts", deniedErr, attempts)
+		}
+	}
+}
+
+func TestAtomicWriteFileSyncBehavior(t *testing.T) {
+	origSync := syncFileFunc
+	defer func() { syncFileFunc = origSync }()
+
+	// 1. Tolerates EINVAL from fsync on filesystems that disallow sync.
+	syncCalls := 0
+	syncFileFunc = func(_ *os.File) error {
+		syncCalls++
+		return &os.PathError{Op: "sync", Path: "tmp", Err: syscall.EINVAL}
+	}
+	dest := filepath.Join(t.TempDir(), "file.md")
+	if err := AtomicWriteFile(dest, []byte("hello"), 0o644); err != nil {
+		t.Fatalf("expected sync EINVAL to be tolerated, got: %v", err)
+	}
+	if syncCalls != 1 {
+		t.Fatalf("expected 1 sync call, got %d", syncCalls)
+	}
+
+	// 2. Propagates real I/O errors from fsync and removes temp file.
+	dir := t.TempDir()
+	syncFileFunc = func(_ *os.File) error {
+		return &os.PathError{Op: "sync", Path: "tmp", Err: syscall.EIO}
+	}
+	err := AtomicWriteFile(filepath.Join(dir, "fail.md"), []byte("hello"), 0o644)
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("expected EIO from sync, got: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no leftover temp files after sync EIO, found %d", len(entries))
 	}
 }
