@@ -11,6 +11,13 @@ import (
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
+const proposalSelectCols = `
+	proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
+	base_sha, patch_rev, signature, summary, rationale, payload_json,
+	evidence_ids_json, discussion_json, snapshot_id, status,
+	created_at, COALESCE(last_evidence_at, ''), COALESCE(resolved_at, ''),
+	COALESCE(resolved_by, ''), COALESCE(resolution_note, '')`
+
 // Catalog implements memory.Engine.Catalog (strictly read-only).
 func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (memory.CatalogResponse, error) {
 	view := req.View
@@ -64,6 +71,13 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		}
 		resp.Proposals = proposals
 		return resp, nil
+	case "evidence":
+		ev, err := e.listProposalEvidence(ctx, req.EntityID, limit)
+		if err != nil {
+			return resp, err
+		}
+		resp.Evidence = ev
+		return resp, nil
 	case "audit":
 		events, err := e.listAuditEvents(ctx, req.EntityID, limit)
 		if err != nil {
@@ -72,7 +86,7 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		resp.AuditEvents = events
 		return resp, nil
 	default:
-		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, roots, targets, sources, proposals, or audit)", view)
+		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, roots, targets, sources, proposals, evidence, or audit)", view)
 	}
 }
 
@@ -105,8 +119,6 @@ func (e *CoreEngine) catalogL0(ctx context.Context, req memory.CatalogRequest, r
 		maxTokens = e.cfg.Search.CatalogMaxTokens
 	}
 
-	// Enforce soft token budget (~4 chars per token) by progressively trimming
-	// Targets, then Sources, then Scopes, keeping Roots and counts intact.
 	estimate := func(r memory.CatalogResponse) int {
 		b, _ := json.Marshal(r)
 		return (len(b) + 3) / 4
@@ -133,12 +145,12 @@ func (e *CoreEngine) catalogL0(ctx context.Context, req memory.CatalogRequest, r
 
 func (e *CoreEngine) countPendingProposals(ctx context.Context) (int, error) {
 	var n int
-	err := e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM proposals WHERE status = 'pending'`).Scan(&n)
+	err := e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM proposals WHERE status IN ('pending', 'contested')`).Scan(&n)
 	return n, err
 }
 
 func (e *CoreEngine) listRoots(ctx context.Context, includeDisabled bool) (scanRoots, writeRoots []memory.RootEntry, err error) {
-	query := `SELECT root_id, abs_path, access_mode, default_role, promotion_policy, origin, status, created_at, updated_at FROM knowledge_roots`
+	query := `SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at FROM knowledge_roots`
 	if !includeDisabled {
 		query += ` WHERE status = 'active'`
 	}
@@ -152,7 +164,7 @@ func (e *CoreEngine) listRoots(ctx context.Context, includeDisabled bool) (scanR
 
 	for rows.Next() {
 		var r memory.RootEntry
-		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, nil, err
 		}
 		if r.AccessMode == "scan_only" {
@@ -178,7 +190,6 @@ func (e *CoreEngine) aggregateScopes(ctx context.Context, prefix string) ([]memo
 		return entry
 	}
 
-	// Memories
 	if rows, err := e.handles.RO.QueryContext(ctx, `SELECT scope, count(*) FROM memories WHERE status IN ('active', 'candidate') GROUP BY scope`); err == nil {
 		for rows.Next() {
 			var s string
@@ -194,7 +205,6 @@ func (e *CoreEngine) aggregateScopes(ctx context.Context, prefix string) ([]memo
 		return nil, err
 	}
 
-	// Targets
 	if rows, err := e.handles.RO.QueryContext(ctx, `SELECT scope, count(*) FROM knowledge_targets WHERE status = 'active' GROUP BY scope`); err == nil {
 		for rows.Next() {
 			var s string
@@ -210,7 +220,6 @@ func (e *CoreEngine) aggregateScopes(ctx context.Context, prefix string) ([]memo
 		return nil, err
 	}
 
-	// Sources
 	if rows, err := e.handles.RO.QueryContext(ctx, `SELECT scope, count(*) FROM source_registry WHERE status = 'active' GROUP BY scope`); err == nil {
 		for rows.Next() {
 			var s string
@@ -331,11 +340,7 @@ func (e *CoreEngine) listSources(ctx context.Context, scopePrefix, status string
 }
 
 func (e *CoreEngine) listProposals(ctx context.Context, scopePrefix, status string, limit int) ([]memory.Proposal, error) {
-	query := `
-		SELECT proposal_id, kind, scope, target_ref, summary, rationale, payload_json, evidence_ids_json,
-		       status, created_at, COALESCE(resolved_at, ''), COALESCE(resolved_by, ''), COALESCE(resolution_note, '')
-		FROM proposals
-		WHERE 1=1`
+	query := `SELECT ` + proposalSelectCols + ` FROM proposals WHERE 1=1`
 	var args []any
 	if status != "" {
 		query += ` AND status = ?`
@@ -366,20 +371,57 @@ func (e *CoreEngine) listProposals(ctx context.Context, scopePrefix, status stri
 	return out, rows.Err()
 }
 
+func (e *CoreEngine) listProposalEvidence(ctx context.Context, proposalID string, limit int) ([]memory.ProposalEvidence, error) {
+	query := `
+		SELECT evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
+		       task_type, identity, objection_type, note, source_file, created_at
+		FROM proposal_evidence
+		WHERE 1=1`
+	var args []any
+	if proposalID != "" {
+		query += ` AND proposal_id = ?`
+		args = append(args, proposalID)
+	}
+	query += ` ORDER BY created_at ASC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := e.handles.RO.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []memory.ProposalEvidence
+	for rows.Next() {
+		var ev memory.ProposalEvidence
+		if err := rows.Scan(
+			&ev.EvidenceID, &ev.ProposalID, &ev.Kind, &ev.PatchRev, &ev.RootConvID, &ev.TaskID,
+			&ev.TaskType, &ev.Identity, &ev.ObjectionType, &ev.Note, &ev.SourceFile, &ev.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
 func scanProposal(scanner interface {
 	Scan(dest ...any) error
 }) (memory.Proposal, error) {
 	var p memory.Proposal
-	var payloadJSON, evidenceJSON string
+	var payloadJSON, evidenceJSON, discussionJSON string
 	err := scanner.Scan(
-		&p.ProposalID, &p.Kind, &p.Scope, &p.TargetRef, &p.Summary, &p.Rationale,
-		&payloadJSON, &evidenceJSON, &p.Status, &p.CreatedAt, &p.ResolvedAt, &p.ResolvedBy, &p.ResolutionNote,
+		&p.ProposalID, &p.Kind, &p.ChangeKind, &p.RiskClass, &p.Scope, &p.TargetRef, &p.TargetPath,
+		&p.BaseSHA, &p.PatchRev, &p.Signature, &p.Summary, &p.Rationale, &payloadJSON,
+		&evidenceJSON, &discussionJSON, &p.SnapshotID, &p.Status,
+		&p.CreatedAt, &p.LastEvidenceAt, &p.ResolvedAt, &p.ResolvedBy, &p.ResolutionNote,
 	)
 	if err != nil {
 		return p, err
 	}
 	p.Payload = unmarshalMap(payloadJSON)
 	p.EvidenceIDs = unmarshalStringSlice(evidenceJSON)
+	p.Discussion = unmarshalDiscussion(discussionJSON)
 	return p, nil
 }
 

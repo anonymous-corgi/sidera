@@ -26,14 +26,18 @@ type CoreEngine struct {
 
 var _ memory.Engine = (*CoreEngine)(nil)
 
-// Open initializes Sidera's SQLite store, applies idempotent migrations, and
-// syncs any roots or external sources declared in cfg.
+// Open initializes Sidera's SQLite store (enforcing local-disk safety unless
+// AllowNetworkFS is set), applies idempotent migrations, and syncs any roots
+// or external sources declared in cfg.
 func Open(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
 	dbPath, err := config.ExpandPath(cfg.Database.Path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve database path: %w", err)
 	}
-	handles, err := db.Open(ctx, dbPath, cfg.Search.EnableTrigram)
+	handles, err := db.OpenWithOptions(ctx, dbPath, db.OpenOptions{
+		EnableTrigram:  cfg.Search.EnableTrigram,
+		AllowNetworkFS: cfg.Database.AllowNetworkFS,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +111,7 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			AccessMode:      mode,
 			DefaultRole:     r.DefaultRole,
 			PromotionPolicy: r.PromotionPolicy,
+			PolicyFile:      r.PolicyFile,
 		}, "config", "config"); err != nil {
 			return fmt.Errorf("register scan_root %q: %w", r.Path, err)
 		}
@@ -123,6 +128,7 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			AccessMode:      mode,
 			DefaultRole:     r.DefaultRole,
 			PromotionPolicy: r.PromotionPolicy,
+			PolicyFile:      r.PolicyFile,
 		}, "config", "config"); err != nil {
 			return fmt.Errorf("register write_root %q: %w", r.Path, err)
 		}
@@ -175,6 +181,17 @@ func unmarshalMap(raw string) map[string]any {
 		return nil
 	}
 	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func unmarshalDiscussion(raw string) []memory.DiscussionNote {
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var out []memory.DiscussionNote
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return nil
 	}

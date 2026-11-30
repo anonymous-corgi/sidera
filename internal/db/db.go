@@ -11,6 +11,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// OpenOptions configures database initialization and safety guards.
+type OpenOptions struct {
+	EnableTrigram  bool
+	AllowNetworkFS bool
+}
+
 // Handles holds the write-serialized RW connection pool and a separate
 // read-only (PRAGMA query_only=ON) connection pool against the same WAL DB.
 type Handles struct {
@@ -19,12 +25,25 @@ type Handles struct {
 	RO   *sql.DB
 }
 
-// Open initializes the SQLite database file, runs idempotent migrations, and
-// returns both RW and RO pools.
+// Open initializes the SQLite database file with default safety guards.
 func Open(ctx context.Context, dbPath string, enableTrigram bool) (*Handles, error) {
+	return OpenWithOptions(ctx, dbPath, OpenOptions{
+		EnableTrigram:  enableTrigram,
+		AllowNetworkFS: false,
+	})
+}
+
+// OpenWithOptions initializes the SQLite database file, runs idempotent
+// migrations, and returns both RW and RO pools.
+func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Handles, error) {
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	if !opts.AllowNetworkFS {
+		if err := CheckLocalDisk(absPath); err != nil {
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create db directory: %w", err)
@@ -44,7 +63,7 @@ func Open(ctx context.Context, dbPath string, enableTrigram bool) (*Handles, err
 		return nil, fmt.Errorf("ping rw sqlite: %w", err)
 	}
 
-	if err := Migrate(ctx, rw, enableTrigram); err != nil {
+	if err := Migrate(ctx, rw, opts.EnableTrigram); err != nil {
 		_ = rw.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
@@ -94,10 +113,11 @@ type DoctorResult struct {
 	JSONBSupport  bool   `json:"jsonb_support"`
 	FTS5Support   bool   `json:"fts5_support"`
 	TrigramReady  bool   `json:"trigram_ready"`
+	LocalDiskOK   bool   `json:"local_disk_ok"`
 	IntegrityOK   bool   `json:"integrity_ok"`
 }
 
-// Doctor verifies SQLite version, WAL mode, JSONB, FTS5, and quick integrity.
+// Doctor verifies SQLite version, WAL mode, JSONB, FTS5, local disk, and quick integrity.
 func (h *Handles) Doctor(ctx context.Context) (DoctorResult, error) {
 	var res DoctorResult
 	if err := h.RO.QueryRowContext(ctx, `SELECT sqlite_version()`).Scan(&res.SQLiteVersion); err != nil {
@@ -119,6 +139,9 @@ func (h *Handles) Doctor(ctx context.Context) (DoctorResult, error) {
 	if err := h.RO.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'`).Scan(&trigramCount); err == nil && trigramCount == 1 {
 		res.TrigramReady = true
 	}
+
+	isNet, _ := IsNetworkFS(filepath.Dir(h.Path))
+	res.LocalDiskOK = !isNet
 
 	var integrity string
 	if err := h.RO.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&integrity); err == nil && integrity == "ok" {

@@ -17,12 +17,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
-// NewRootCmd constructs the Sidera Cobra CLI tree.
+// NewRootCmd constructs the Sidera Cobra CLI tree (thin wrappers over pkg/memory.Engine).
 func NewRootCmd() *cobra.Command {
 	var cfgPath string
 	var dbOverride string
+	var allowNetworkFS bool
 
 	openEngine := func(ctx context.Context) (*engine.CoreEngine, config.Config, error) {
 		cfg, err := config.Load(cfgPath)
@@ -31,6 +32,9 @@ func NewRootCmd() *cobra.Command {
 		}
 		if dbOverride != "" {
 			cfg.Database.Path = dbOverride
+		}
+		if allowNetworkFS {
+			cfg.Database.AllowNetworkFS = true
 		}
 		eng, err := engine.Open(ctx, cfg)
 		if err != nil {
@@ -46,6 +50,7 @@ func NewRootCmd() *cobra.Command {
 	}
 	rootCmd.PersistentFlags().StringVarP(&cfgPath, "config", "c", "", "Path to memory.yaml (defaults to SIDERA_CONFIG or ./memory.yaml)")
 	rootCmd.PersistentFlags().StringVar(&dbOverride, "db", "", "Override SQLite database path (or set SIDERA_DB)")
+	rootCmd.PersistentFlags().BoolVar(&allowNetworkFS, "allow-network-fs", false, "Override local-disk safety guard for SQLite WAL (not recommended)")
 
 	// -----------------------------------------------------------------------
 	// init
@@ -68,6 +73,9 @@ func NewRootCmd() *cobra.Command {
 			if dbOverride != "" {
 				cfg.Database.Path = dbOverride
 			}
+			if allowNetworkFS {
+				cfg.Database.AllowNetworkFS = true
+			}
 			if _, err := os.Stat(targetCfg); err == nil && !initForce {
 				fmt.Fprintf(cmd.OutOrStdout(), "Config %s already exists (use --force to overwrite); initializing database...\n", targetCfg)
 				loaded, lerr := config.Load(targetCfg)
@@ -77,6 +85,9 @@ func NewRootCmd() *cobra.Command {
 				cfg = loaded
 				if dbOverride != "" {
 					cfg.Database.Path = dbOverride
+				}
+				if allowNetworkFS {
+					cfg.Database.AllowNetworkFS = true
 				}
 			} else {
 				if err := config.WriteYAML(targetCfg, cfg); err != nil {
@@ -123,7 +134,7 @@ func NewRootCmd() *cobra.Command {
 			})
 		},
 	}
-	mcpCmd.Flags().BoolVar(&disableResolve, "disable-resolve", false, "Do not expose sidera_resolve over MCP (enforce CLI/admin-only approval)")
+	mcpCmd.Flags().BoolVar(&disableResolve, "disable-resolve", false, "Do not expose sidera_resolve over MCP (restrict approval to guardian/CLI/admin)")
 	rootCmd.AddCommand(mcpCmd)
 
 	// -----------------------------------------------------------------------
@@ -170,7 +181,7 @@ func NewRootCmd() *cobra.Command {
 	var catLimit int
 	catalogCmd := &cobra.Command{
 		Use:   "catalog",
-		Short: "Inspect Sidera's L0 atlas, roots, targets, sources, proposals, or audit log",
+		Short: "Inspect Sidera's L0 atlas, roots, targets, sources, proposals, evidence, or audit log",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
@@ -192,10 +203,10 @@ func NewRootCmd() *cobra.Command {
 			return printJSON(cmd, resp)
 		},
 	}
-	catalogCmd.Flags().StringVar(&catView, "view", "l0", "View: l0, roots, targets, sources, proposals, audit")
+	catalogCmd.Flags().StringVar(&catView, "view", "l0", "View: l0, roots, targets, sources, proposals, evidence, audit")
 	catalogCmd.Flags().StringVar(&catScope, "scope", "", "Filter by scope prefix")
 	catalogCmd.Flags().StringVar(&catStatus, "status", "", "Filter by status")
-	catalogCmd.Flags().StringVar(&catEntity, "entity-id", "", "Filter audit log by entity_id")
+	catalogCmd.Flags().StringVar(&catEntity, "entity-id", "", "Filter audit log by entity_id or evidence by proposal_id")
 	catalogCmd.Flags().BoolVar(&catDormant, "include-dormant", false, "Include dormant sources/disabled roots")
 	catalogCmd.Flags().IntVar(&catLimit, "limit", 0, "Maximum items to return")
 	rootCmd.AddCommand(catalogCmd)
@@ -322,12 +333,12 @@ func NewRootCmd() *cobra.Command {
 	// discover
 	// -----------------------------------------------------------------------
 	var discPresat []string
-	var discAccessMode, discRole, discRootID, discScope string
-	var discCheckDrift bool
+	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discPromoPolicy, discPolicyFile string
+	var discCheckDrift, discUntracked, discSyncProposals bool
 	var discMaxDepth int
 	discoverCmd := &cobra.Command{
 		Use:   "discover",
-		Short: "Presaturate roots, check filesystem drift, or register roots/sources",
+		Short: "Presaturate roots, check filesystem drift, sync Markdown proposals, or register roots",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
@@ -337,11 +348,28 @@ func NewRootCmd() *cobra.Command {
 
 			var req memory.DiscoverRequest
 			req.Actor = "cli"
-			if discCheckDrift {
+			switch {
+			case discSyncProposals:
+				req.Mode = "sync_proposals"
+				req.ProposalStoreDir = discPropDir
+			case discRegRootPath != "":
+				req.Mode = "register_root"
+				req.Root = &memory.RootSpec{
+					RootID:          discRootID,
+					Path:            discRegRootPath,
+					AccessMode:      discAccessMode,
+					DefaultRole:     discRole,
+					PromotionPolicy: discPromoPolicy,
+					PolicyFile:      discPolicyFile,
+				}
+			case discCheckDrift:
 				req.Mode = "check_drift"
 				req.RootID = discRootID
 				req.Scope = discScope
-			} else {
+				req.IncludeUntracked = discUntracked
+				req.ManifestPath = discManifest
+				req.MaxDepth = discMaxDepth
+			default:
 				req.Mode = "presaturate"
 				req.RootPaths = discPresat
 				req.AccessMode = discAccessMode
@@ -357,22 +385,29 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	discoverCmd.Flags().StringSliceVar(&discPresat, "presaturate", nil, "Directory path(s) to presaturate (empty scans all registered roots)")
-	discoverCmd.Flags().StringVar(&discAccessMode, "access-mode", "scan_only", "Access mode for newly registered roots: scan_only, write_target, read_write")
+	discoverCmd.Flags().StringVar(&discRegRootPath, "register-root", "", "Register a directory root without scanning")
+	discoverCmd.Flags().StringVar(&discAccessMode, "access-mode", "scan_only", "Access mode: scan_only, write_target, read_write")
 	discoverCmd.Flags().StringVar(&discRole, "role", "reference", "Default role for newly registered roots")
+	discoverCmd.Flags().StringVar(&discPromoPolicy, "promotion-policy", "", "Promotion policy: human_review, pr_only, auto, read_only, quorum")
+	discoverCmd.Flags().StringVar(&discPolicyFile, "policy-file", "", "Declarative policy file path (YAML or Markdown frontmatter) for quorum roots")
 	discoverCmd.Flags().BoolVar(&discCheckDrift, "check-drift", false, "Check SHA-256 drift on indexed targets")
-	discoverCmd.Flags().StringVar(&discRootID, "root-id", "", "Filter drift check by root_id")
+	discoverCmd.Flags().BoolVar(&discUntracked, "untracked", false, "Include untracked files during --check-drift")
+	discoverCmd.Flags().StringVar(&discManifest, "manifest", "", "Optional manifest.json output path during --check-drift")
+	discoverCmd.Flags().BoolVar(&discSyncProposals, "sync-proposals", false, "Rebuild local SQLite proposals & evidence from proposal_store Markdown files")
+	discoverCmd.Flags().StringVar(&discPropDir, "proposal-store-dir", "", "Override proposal_store directory for --sync-proposals")
+	discoverCmd.Flags().StringVar(&discRootID, "root-id", "", "Root ID for --register-root or --check-drift")
 	discoverCmd.Flags().StringVar(&discScope, "scope", "", "Filter drift check by scope")
 	discoverCmd.Flags().IntVar(&discMaxDepth, "max-depth", 5, "Max recursion depth")
 	rootCmd.AddCommand(discoverCmd)
 
 	// -----------------------------------------------------------------------
-	// reflect
+	// reflect (+ subcommands: propose, evidence)
 	// -----------------------------------------------------------------------
 	var refScope string
 	var refTasks []string
 	reflectCmd := &cobra.Command{
 		Use:   "reflect",
-		Short: "Run read-only diagnostic worklist for a Maintenance Conversation Session",
+		Short: "Run read-only diagnostic worklist, submit proposals, or record typed session evidence",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
@@ -394,25 +429,157 @@ func NewRootCmd() *cobra.Command {
 	}
 	reflectCmd.Flags().StringVar(&refScope, "scope", "", "Scope prefix filter")
 	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift")
+
+	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode string
+	var propEvidenceIDs []string
+	reflectProposeCmd := &cobra.Command{
+		Use:   "propose",
+		Short: "Create, reinforce, or supersede a proposal via 4-way admission",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			var patchText string
+			if propPatchFile != "" {
+				b, err := os.ReadFile(propPatchFile)
+				if err != nil {
+					return fmt.Errorf("read --patch-file: %w", err)
+				}
+				patchText = string(b)
+			}
+
+			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
+				Mode:  "propose",
+				Actor: "cli",
+				Proposal: &memory.ProposalDraft{
+					ProposalID:       propID,
+					Mode:             propMode,
+					Decision:         propDecision,
+					TargetProposalID: propTargetPropID,
+					Kind:             propKind,
+					ChangeKind:       propChangeKind,
+					RiskClass:        propRisk,
+					Scope:            propScope,
+					TargetRef:        propTargetRef,
+					TargetPath:       propTargetPath,
+					BaseSHA:          propBaseSHA,
+					Signature:        propSig,
+					Summary:          propSummary,
+					Rationale:        propRationale,
+					Patch:            patchText,
+					EvidenceIDs:      propEvidenceIDs,
+				},
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	reflectProposeCmd.Flags().StringVar(&propID, "id", "", "Optional caller-chosen proposal ID")
+	reflectProposeCmd.Flags().StringVar(&propMode, "mode", "auto_check", "auto_check or force")
+	reflectProposeCmd.Flags().StringVar(&propDecision, "decision", "", "Explicit decision: ADD, REINFORCE, SUPERSEDE, NOOP")
+	reflectProposeCmd.Flags().StringVar(&propTargetPropID, "target-proposal-id", "", "Existing proposal ID for REINFORCE/SUPERSEDE")
+	reflectProposeCmd.Flags().StringVar(&propKind, "kind", "", "Proposal kind: file_patch, promote_to_target, merge_memories, retire_source, flag_suspect, custom")
+	reflectProposeCmd.Flags().StringVar(&propChangeKind, "change-kind", "", "File change kind: add, modify, delete")
+	reflectProposeCmd.Flags().StringVar(&propRisk, "risk-class", "", "Quorum risk class (from policy_file)")
+	reflectProposeCmd.Flags().StringVar(&propScope, "scope", "", "Logical scope")
+	reflectProposeCmd.Flags().StringVar(&propTargetRef, "target-ref", "", "Target ref (<root_id>:<rel_path> or entity ID)")
+	reflectProposeCmd.Flags().StringVar(&propTargetPath, "target-path", "", "Relative target file path")
+	reflectProposeCmd.Flags().StringVar(&propBaseSHA, "base-sha", "", "Target file SHA-256 at patch creation")
+	reflectProposeCmd.Flags().StringVar(&propSig, "signature", "", "Dedup signature")
+	reflectProposeCmd.Flags().StringVar(&propSummary, "summary", "", "One-line proposal summary")
+	reflectProposeCmd.Flags().StringVar(&propRationale, "rationale", "", "Problem statement and rationale")
+	reflectProposeCmd.Flags().StringVar(&propPatchFile, "patch-file", "", "Path to unified diff file")
+	reflectProposeCmd.Flags().StringSliceVar(&propEvidenceIDs, "evidence-id", nil, "Supporting memory IDs")
+	reflectCmd.AddCommand(reflectProposeCmd)
+
+	var evPropID, evKind, evRootConv, evTaskID, evTaskType, evIdentity, evObjType, evNote, evCounterPatchFile string
+	var evPatchRev int
+	reflectEvidenceCmd := &cobra.Command{
+		Use:   "evidence",
+		Short: "Record independent per-session typed evidence (hit, verified, failed, objection)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			var counterPatch string
+			if evCounterPatchFile != "" {
+				b, err := os.ReadFile(evCounterPatchFile)
+				if err != nil {
+					return fmt.Errorf("read --counter-patch-file: %w", err)
+				}
+				counterPatch = string(b)
+			}
+
+			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
+				Mode:  "evidence",
+				Actor: "cli",
+				Evidence: &memory.EvidenceInput{
+					ProposalID:    evPropID,
+					Kind:          evKind,
+					PatchRev:      evPatchRev,
+					RootConvID:    evRootConv,
+					TaskID:        evTaskID,
+					TaskType:      evTaskType,
+					Identity:      evIdentity,
+					ObjectionType: evObjType,
+					Note:          evNote,
+					CounterPatch:  counterPatch,
+				},
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	reflectEvidenceCmd.Flags().StringVar(&evPropID, "proposal-id", "", "Proposal ID")
+	reflectEvidenceCmd.Flags().StringVar(&evKind, "kind", "", "Evidence kind: hit, verified, failed, objection")
+	reflectEvidenceCmd.Flags().IntVar(&evPatchRev, "patch-rev", 0, "Target patch_rev (defaults to current)")
+	reflectEvidenceCmd.Flags().StringVar(&evRootConv, "root-conv-id", "", "Root conversation ID for vote independence")
+	reflectEvidenceCmd.Flags().StringVar(&evTaskID, "task-id", "", "Task ID for vote independence")
+	reflectEvidenceCmd.Flags().StringVar(&evTaskType, "task-type", "", "Task type")
+	reflectEvidenceCmd.Flags().StringVar(&evIdentity, "identity", "", "Agent or user identity")
+	reflectEvidenceCmd.Flags().StringVar(&evObjType, "objection-type", "", "Objection type: wrong, narrower, conflicts, outdated")
+	reflectEvidenceCmd.Flags().StringVar(&evNote, "note", "", "Free-text reasoning or links")
+	reflectEvidenceCmd.Flags().StringVar(&evCounterPatchFile, "counter-patch-file", "", "Optional path to counter unified diff")
+	reflectCmd.AddCommand(reflectEvidenceCmd)
+
 	rootCmd.AddCommand(reflectCmd)
 
 	// -----------------------------------------------------------------------
 	// resolve
 	// -----------------------------------------------------------------------
-	var resApprove, resReject, resApplyWrite bool
-	var resReason string
+	var resApprove, resReject, resRevert, resApplyWrite bool
+	var resReason, resActor string
 	resolveCmd := &cobra.Command{
 		Use:   "resolve <proposal-id>",
-		Short: "Approve or reject a pending governance proposal",
+		Short: "Approve, reject, or revert a governance proposal",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			selected := 0
 			decision := ""
-			if resApprove && !resReject {
+			if resApprove {
+				selected++
 				decision = "approve"
-			} else if resReject && !resApprove {
+			}
+			if resReject {
+				selected++
 				decision = "reject"
-			} else {
-				return fmt.Errorf("specify exactly one of --approve or --reject")
+			}
+			if resRevert {
+				selected++
+				decision = "revert"
+			}
+			if selected != 1 {
+				return fmt.Errorf("specify exactly one of --approve, --reject, or --revert")
 			}
 
 			eng, _, err := openEngine(cmd.Context())
@@ -422,11 +589,12 @@ func NewRootCmd() *cobra.Command {
 			defer eng.Close()
 
 			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
+				Mode:       "single",
 				ProposalID: args[0],
 				Decision:   decision,
 				ApplyWrite: resApplyWrite,
 				Reason:     resReason,
-				Actor:      "human-cli",
+				Actor:      resActor,
 			})
 			if err != nil {
 				return err
@@ -436,16 +604,89 @@ func NewRootCmd() *cobra.Command {
 	}
 	resolveCmd.Flags().BoolVar(&resApprove, "approve", false, "Approve the proposal")
 	resolveCmd.Flags().BoolVar(&resReject, "reject", false, "Reject the proposal")
-	resolveCmd.Flags().BoolVar(&resApplyWrite, "apply-write", false, "Write approved promote_to_target content directly to the confined write_root file")
-	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution note")
+	resolveCmd.Flags().BoolVar(&resRevert, "revert", false, "Revert an applied proposal using its pre-write snapshot")
+	resolveCmd.Flags().BoolVar(&resApplyWrite, "apply-write", false, "Write approved promote_to_target/file_patch content directly to the confined write_root file")
+	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution or revert note")
+	resolveCmd.Flags().StringVar(&resActor, "actor", "cli", "Resolver identity")
 	rootCmd.AddCommand(resolveCmd)
+
+	// -----------------------------------------------------------------------
+	// curator run (thin CLI alias over Resolve(mode="settle_quorum"))
+	// -----------------------------------------------------------------------
+	curatorCmd := &cobra.Command{
+		Use:   "curator",
+		Short: "Deterministic quorum settlement commands (thin wrapper over Resolve)",
+	}
+	var curDryRun, curSkipSync bool
+	var curScope, curRootID string
+	curatorRunCmd := &cobra.Command{
+		Use:   "run",
+		Short: "Evaluate and settle open proposals for quorum roots (use --dry-run for shadow mode)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
+				Mode:     "settle_quorum",
+				Scope:    curScope,
+				RootID:   curRootID,
+				DryRun:   curDryRun,
+				SkipSync: curSkipSync,
+				Actor:    "curator-cli",
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	curatorRunCmd.Flags().BoolVar(&curDryRun, "dry-run", false, "Evaluate votes, lint, cooldowns, and patches without writing files")
+	curatorRunCmd.Flags().StringVar(&curScope, "scope", "", "Filter proposals by scope prefix")
+	curatorRunCmd.Flags().StringVar(&curRootID, "root-id", "", "Filter to a specific quorum root_id")
+	curatorRunCmd.Flags().BoolVar(&curSkipSync, "skip-sync", false, "Skip automatic Markdown proposal_store sync before settlement")
+	curatorCmd.AddCommand(curatorRunCmd)
+	rootCmd.AddCommand(curatorCmd)
+
+	// -----------------------------------------------------------------------
+	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))
+	// -----------------------------------------------------------------------
+	var revReason string
+	revertCmd := &cobra.Command{
+		Use:   "revert <proposal-id>",
+		Short: "One-step rollback of an applied proposal using its pre-write snapshot",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
+				Mode:       "single",
+				ProposalID: args[0],
+				Decision:   "revert",
+				Reason:     revReason,
+				Actor:      "cli",
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	revertCmd.Flags().StringVar(&revReason, "reason", "", "Reason for reverting")
+	rootCmd.AddCommand(revertCmd)
 
 	// -----------------------------------------------------------------------
 	// doctor
 	// -----------------------------------------------------------------------
 	doctorCmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "Verify SQLite WAL, JSONB, FTS5/trigram, and database integrity",
+		Short: "Verify SQLite WAL, local disk safety, JSONB, FTS5/trigram, and database integrity",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {

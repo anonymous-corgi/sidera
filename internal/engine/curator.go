@@ -1,0 +1,358 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/anonymous-corgi/sidera/pkg/memory"
+)
+
+// resolveSettleQuorum implements Resolve(mode="settle_quorum", dry_run) — the
+// deterministic quorum evaluator backing `sidera curator run [--dry-run]`.
+func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+	// 1. Sync Markdown proposal_store into local SQLite unless skipped.
+	if !req.SkipSync {
+		if _, _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals: %w", err)
+		}
+	}
+
+	// 2. Load active quorum roots.
+	_, writeRoots, err := e.listRoots(ctx, false)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	quorumRoots := make(map[string]memory.RootEntry)
+	policies := make(map[string]QuorumPolicy)
+	for _, r := range writeRoots {
+		if r.PromotionPolicy != "quorum" {
+			continue
+		}
+		if req.RootID != "" && r.RootID != req.RootID {
+			continue
+		}
+		pol, err := LoadQuorumPolicy(r.AbsPath, r.PolicyFile)
+		if err != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("load quorum policy for root %q: %w", r.RootID, err)
+		}
+		quorumRoots[r.RootID] = r
+		policies[r.RootID] = pol
+	}
+
+	// 3. Load open proposals (pending or contested).
+	rows, err := e.handles.RO.QueryContext(ctx,
+		`SELECT `+proposalSelectCols+` FROM proposals WHERE status IN ('pending', 'contested') ORDER BY created_at ASC`)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	var openProps []memory.Proposal
+	for rows.Next() {
+		p, err := scanProposal(rows)
+		if err != nil {
+			rows.Close()
+			return memory.ResolveResponse{}, err
+		}
+		if scopePrefixMatch(p.Scope, req.Scope) {
+			openProps = append(openProps, p)
+		}
+	}
+	rows.Close()
+
+	actor := req.Actor
+	if actor == "" {
+		actor = "curator"
+	}
+
+	var outcomes []memory.CuratorOutcome
+	var affected []string
+
+	for _, prop := range openProps {
+		rootID, relPath, ok := splitTargetRef(prop)
+		if !ok {
+			continue
+		}
+		root, isQuorum := quorumRoots[rootID]
+		if !isQuorum {
+			continue
+		}
+		pol := policies[rootID]
+		outcome, appliedID := e.evaluateQuorumProposal(ctx, root, pol, prop, relPath, req.DryRun, actor)
+		outcomes = append(outcomes, outcome)
+		if appliedID != "" {
+			affected = append(affected, appliedID)
+		}
+	}
+
+	status := "settled"
+	if req.DryRun {
+		status = "dry_run"
+	}
+	return memory.ResolveResponse{
+		Status:      status,
+		DryRun:      req.DryRun,
+		Outcomes:    outcomes,
+		AffectedIDs: affected,
+	}, nil
+}
+
+func (e *CoreEngine) evaluateQuorumProposal(
+	ctx context.Context,
+	root memory.RootEntry,
+	pol QuorumPolicy,
+	prop memory.Proposal,
+	relPath string,
+	dryRun bool,
+	actor string,
+) (memory.CuratorOutcome, string) {
+	out := memory.CuratorOutcome{
+		ProposalID: prop.ProposalID,
+		TargetRef:  prop.TargetRef,
+		TargetPath: relPath,
+		RiskClass:  prop.RiskClass,
+		PatchRev:   prop.PatchRev,
+	}
+
+	// 1. Resolve effective risk class & path protection rules.
+	rule, err := pol.ResolveRule(relPath, prop.RiskClass)
+	if err != nil {
+		out.Status = "skipped"
+		out.Reason = err.Error()
+		return out, ""
+	}
+	out.RiskClass = rule.RiskClass
+	out.RequiredQuorum = rule.Quorum
+	out.RequiredVerified = rule.RequireVerified
+
+	if rule.Protected || rule.HumanOnly {
+		out.Status = "human_required"
+		out.Hints = []string{"needs_human"}
+		if rule.Protected {
+			out.Reason = fmt.Sprintf("path %q is protected by policy; human approval required", relPath)
+		} else {
+			out.Reason = fmt.Sprintf("risk_class %q is human_only", rule.RiskClass)
+		}
+		return out, ""
+	}
+
+	// 2. Parse unified diff & run deterministic linter.
+	rawPatch, _ := stringField(prop.Payload, "patch")
+	var pd *ParsedDiff
+	if strings.TrimSpace(rawPatch) != "" {
+		parsed, perr := ParseUnifiedDiff(rawPatch)
+		if perr != nil {
+			out.Status = "lint_failed"
+			out.LintIssues = []string{fmt.Sprintf("invalid_diff: %v", perr)}
+			out.Reason = "patch could not be parsed as unified diff"
+			return out, ""
+		}
+		pd = parsed
+		out.DiffLines = pd.DiffLines
+	} else if prop.ChangeKind == "delete" {
+		pd = &ParsedDiff{IsDelete: true}
+	} else {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{"missing_patch: no unified diff found in proposal"}
+		out.Reason = "proposal has no unified diff patch"
+		return out, ""
+	}
+
+	if issues := LintPatch(pd, rawPatch, rule.MaxDiffLines); len(issues) > 0 {
+		out.Status = "lint_failed"
+		out.LintIssues = issues
+		out.Reason = fmt.Sprintf("failed %d lint check(s)", len(issues))
+		return out, ""
+	}
+
+	// 3. Cooldown check against recent applied snapshots on the same target path.
+	if rule.CooldownDays > 0 {
+		if inCooldown, lastApplied := e.targetInCooldown(ctx, root.RootID, relPath, rule.CooldownDays); inCooldown {
+			out.Status = "cooldown"
+			out.Reason = fmt.Sprintf("target %q was modified at %s (within %d-day cooldown)", relPath, lastApplied, rule.CooldownDays)
+			return out, ""
+		}
+	}
+
+	// 4. Load evidence, check active objections, and tally independent votes.
+	evidence, err := e.listProposalEvidence(ctx, prop.ProposalID, 500)
+	if err != nil {
+		out.Status = "skipped"
+		out.Reason = fmt.Sprintf("load evidence: %v", err)
+		return out, ""
+	}
+
+	now := e.now()
+	windowCutoff := now.AddDate(0, 0, -pol.RollingWindowDays)
+	objCutoff := now.AddDate(0, 0, -pol.ObjectionTimeoutDays)
+
+	hintSet := make(map[string]bool)
+	var activeObjections int
+	positiveKeys := make(map[string]bool)
+	verifiedCurKeys := make(map[string]bool)
+	failedKeys := make(map[string]bool)
+
+	for _, ev := range evidence {
+		evTime, terr := time.Parse(time.RFC3339, ev.CreatedAt)
+		if terr == nil && evTime.Before(windowCutoff) {
+			continue
+		}
+		voteKey := ev.RootConvID + "::" + ev.TaskID
+
+		switch ev.Kind {
+		case "hit":
+			positiveKeys[voteKey] = true
+		case "verified":
+			positiveKeys[voteKey] = true
+			if ev.PatchRev == prop.PatchRev {
+				verifiedCurKeys[voteKey] = true
+			}
+		case "failed":
+			failedKeys[voteKey] = true
+		case "objection":
+			if ev.PatchRev == prop.PatchRev && (terr != nil || !evTime.Before(objCutoff)) {
+				activeObjections++
+				hintSet[objectionHint(ev.ObjectionType)] = true
+			}
+		}
+	}
+
+	out.FailedVotes = len(failedKeys)
+	out.NetVotes = len(positiveKeys) - len(failedKeys)
+	out.VerifiedCurrentRev = len(verifiedCurKeys)
+
+	if activeObjections > 0 {
+		hints := sortedKeys(hintSet)
+		out.Status = "contested"
+		out.Hints = hints
+		out.Reason = fmt.Sprintf("%d active objection(s) on patch_rev %d", activeObjections, prop.PatchRev)
+		if !dryRun && prop.Status != "contested" {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET status = 'contested' WHERE proposal_id = ?`, prop.ProposalID)
+		}
+		return out, ""
+	}
+
+	if out.NetVotes < rule.Quorum || out.VerifiedCurrentRev < rule.RequireVerified {
+		out.Status = "not_yet"
+		out.Reason = fmt.Sprintf("net_votes=%d/%d, verified_current_rev=%d/%d",
+			out.NetVotes, rule.Quorum, out.VerifiedCurrentRev, rule.RequireVerified)
+		return out, ""
+	}
+
+	// 5. Verify path confinement and unified diff applicability (exact or 3-way context offset).
+	confined, err := confinedPath(root.AbsPath, relPath, true)
+	if err != nil {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{fmt.Sprintf("path_confinement: %v", err)}
+		out.Reason = err.Error()
+		return out, ""
+	}
+
+	curBytes, rerr := os.ReadFile(confined)
+	existed := rerr == nil
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		out.Status = "skipped"
+		out.Reason = fmt.Sprintf("read target file: %v", rerr)
+		return out, ""
+	}
+
+	newBytes, isDelete, usedFuzzy, aerr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA)
+	if aerr != nil {
+		if errors.Is(aerr, ErrNeedsRebase) {
+			out.Status = "contested"
+			out.Hints = []string{"needs_rebase"}
+			out.Reason = aerr.Error()
+			if !dryRun && prop.Status != "contested" {
+				_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET status = 'contested' WHERE proposal_id = ?`, prop.ProposalID)
+			}
+			return out, ""
+		}
+		out.Status = "skipped"
+		out.Reason = aerr.Error()
+		return out, ""
+	}
+
+	// 6. Dry-run vs live-apply gate.
+	if dryRun {
+		out.Status = "would_apply"
+		if usedFuzzy {
+			out.Reason = "quorum met; patch applies cleanly via 3-way context offset (dry-run)"
+		} else {
+			out.Reason = "quorum met; patch applies cleanly (dry-run)"
+		}
+		return out, ""
+	}
+
+	if !e.cfg.Lifecycle.QuorumLiveApply {
+		out.Status = "blocked_by_config"
+		out.Reason = "quorum met, but lifecycle.quorum_live_apply is false (enable explicitly in memory.yaml for live writes)"
+		return out, ""
+	}
+
+	// 7. Live apply with pre-write snapshot + atomic write + target re-index + audit.
+	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, actor)
+	if err != nil {
+		out.Status = "skipped"
+		out.Reason = fmt.Sprintf("apply failed: %v", err)
+		return out, ""
+	}
+
+	out.Status = "applied"
+	out.WrittenPath = confined
+	out.SnapshotID = snapID
+	if usedFuzzy {
+		out.Reason = "applied via 3-way context offset with pre-write snapshot"
+	} else {
+		out.Reason = "applied cleanly with pre-write snapshot"
+	}
+	return out, prop.ProposalID
+}
+
+func (e *CoreEngine) targetInCooldown(ctx context.Context, rootID, relPath string, cooldownDays int) (bool, string) {
+	cutoff := e.now().AddDate(0, 0, -cooldownDays).Format(time.RFC3339)
+	var latest string
+	_ = e.handles.RO.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(s.created_at), '')
+		FROM file_snapshots s
+		JOIN proposals p ON p.proposal_id = s.proposal_id
+		WHERE s.root_id = ? AND s.rel_path = ? AND p.status = 'applied' AND s.created_at > ?`,
+		rootID, relPath, cutoff,
+	).Scan(&latest)
+	return latest != "", latest
+}
+
+func splitTargetRef(prop memory.Proposal) (rootID, relPath string, ok bool) {
+	parts := strings.SplitN(prop.TargetRef, ":", 2)
+	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+		return parts[0], filepath.ToSlash(strings.TrimPrefix(parts[1], "./")), true
+	}
+	return "", "", false
+}
+
+func objectionHint(objectionType string) string {
+	switch strings.ToLower(strings.TrimSpace(objectionType)) {
+	case "narrower":
+		return "needs_scope_merge"
+	case "conflicts":
+		return "needs_judge"
+	case "wrong":
+		return "needs_ab_test"
+	case "outdated":
+		return "needs_rebase"
+	default:
+		return "needs_judge"
+	}
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

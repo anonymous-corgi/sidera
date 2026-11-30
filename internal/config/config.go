@@ -10,20 +10,22 @@ import (
 )
 
 // Config represents Sidera's declarative memory.yaml configuration.
-// Zero personal paths are hardcoded in defaults.
+// Zero personal or organization-specific paths are hardcoded in defaults.
 type Config struct {
 	Version         int                  `yaml:"version"`
 	Database        DatabaseConfig       `yaml:"database"`
 	Server          ServerConfig         `yaml:"server"`
 	Search          SearchConfig         `yaml:"search"`
 	Lifecycle       LifecycleConfig      `yaml:"lifecycle"`
+	ProposalStore   ProposalStoreConfig  `yaml:"proposal_store"`
 	ScanRoots       []RootConfig         `yaml:"scan_roots"`
 	WriteRoots      []RootConfig         `yaml:"write_roots"`
 	ExternalSources []ExternalSourceConf `yaml:"external_sources"`
 }
 
 type DatabaseConfig struct {
-	Path string `yaml:"path"`
+	Path           string `yaml:"path"`
+	AllowNetworkFS bool   `yaml:"allow_network_fs,omitempty"`
 }
 
 type ServerConfig struct {
@@ -39,20 +41,35 @@ type SearchConfig struct {
 }
 
 type LifecycleConfig struct {
-	EpisodicTTLDays        int     `yaml:"episodic_ttl_days"`
-	CandidateTTLDays       int     `yaml:"candidate_ttl_days"`
-	DecayLambda            float64 `yaml:"decay_lambda"`
-	PromotionHitThreshold  int     `yaml:"promotion_hit_threshold"`
-	SourceDormantDays      int     `yaml:"source_dormant_days"`
-	OverrideSuspectThresh  int     `yaml:"override_suspect_threshold"`
+	EpisodicTTLDays       int     `yaml:"episodic_ttl_days"`
+	CandidateTTLDays      int     `yaml:"candidate_ttl_days"`
+	DecayLambda           float64 `yaml:"decay_lambda"`
+	PromotionHitThreshold int     `yaml:"promotion_hit_threshold"`
+	SourceDormantDays     int     `yaml:"source_dormant_days"`
+	OverrideSuspectThresh int     `yaml:"override_suspect_threshold"`
+	// QuorumLiveApply gates live file writes during Resolve(mode="settle_quorum").
+	// Off by default so initial deployments run dry-run shadow passes safely.
+	QuorumLiveApply bool `yaml:"quorum_live_apply"`
+}
+
+// ProposalStoreConfig optionally designates a Markdown directory (e.g. on a
+// synced or shared volume) as the source of truth for proposals, per-session
+// evidence files, and pre-write snapshots, keeping local SQLite rebuildable.
+type ProposalStoreConfig struct {
+	Dir             string `yaml:"dir,omitempty"`
+	ProposalsSubdir string `yaml:"proposals_subdir,omitempty"` // default: "proposals"
+	EvidenceSubdir  string `yaml:"evidence_subdir,omitempty"`  // default: "evidence"
+	SnapshotsSubdir string `yaml:"snapshots_subdir,omitempty"` // default: "snapshots"
+	ManifestPath    string `yaml:"manifest_path,omitempty"`    // optional default manifest.json output
 }
 
 type RootConfig struct {
 	ID              string `yaml:"id"`
 	Path            string `yaml:"path"`
-	AccessMode      string `yaml:"access_mode,omitempty"` // defaults to scan_only in scan_roots, write_target in write_roots
+	AccessMode      string `yaml:"access_mode,omitempty"`
 	DefaultRole     string `yaml:"default_role,omitempty"`
-	PromotionPolicy string `yaml:"promotion_policy,omitempty"`
+	PromotionPolicy string `yaml:"promotion_policy,omitempty"` // human_review | pr_only | auto | read_only | quorum
+	PolicyFile      string `yaml:"policy_file,omitempty"`      // relative or absolute YAML/Markdown-frontmatter policy file (used by quorum)
 }
 
 type ExternalSourceConf struct {
@@ -73,7 +90,8 @@ func Default() Config {
 	return Config{
 		Version: 1,
 		Database: DatabaseConfig{
-			Path: "~/.local/share/sidera/memory.db",
+			Path:           "~/.local/share/sidera/memory.db",
+			AllowNetworkFS: false,
 		},
 		Server: ServerConfig{
 			HTTPListen:    "127.0.0.1:8765",
@@ -92,6 +110,12 @@ func Default() Config {
 			PromotionHitThreshold: 3,
 			SourceDormantDays:     180,
 			OverrideSuspectThresh: 2,
+			QuorumLiveApply:       false,
+		},
+		ProposalStore: ProposalStoreConfig{
+			ProposalsSubdir: "proposals",
+			EvidenceSubdir:  "evidence",
+			SnapshotsSubdir: "snapshots",
 		},
 		ScanRoots:       []RootConfig{},
 		WriteRoots:      []RootConfig{},
@@ -100,7 +124,7 @@ func Default() Config {
 }
 
 // Load reads memory.yaml if present, falling back to Default(), and applies
-// environment variable overrides (SIDERA_CONFIG, SIDERA_DB).
+// environment variable overrides (SIDERA_CONFIG, SIDERA_DB, SIDERA_ALLOW_NETWORK_FS).
 func Load(path string) (Config, error) {
 	cfg := Default()
 	if path == "" {
@@ -128,6 +152,9 @@ func Load(path string) (Config, error) {
 
 	if envDB := os.Getenv("SIDERA_DB"); envDB != "" {
 		cfg.Database.Path = envDB
+	}
+	if strings.EqualFold(os.Getenv("SIDERA_ALLOW_NETWORK_FS"), "true") || os.Getenv("SIDERA_ALLOW_NETWORK_FS") == "1" {
+		cfg.Database.AllowNetworkFS = true
 	}
 
 	normalize(&cfg)
@@ -174,6 +201,15 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Lifecycle.OverrideSuspectThresh <= 0 {
 		cfg.Lifecycle.OverrideSuspectThresh = def.Lifecycle.OverrideSuspectThresh
+	}
+	if cfg.ProposalStore.ProposalsSubdir == "" {
+		cfg.ProposalStore.ProposalsSubdir = def.ProposalStore.ProposalsSubdir
+	}
+	if cfg.ProposalStore.EvidenceSubdir == "" {
+		cfg.ProposalStore.EvidenceSubdir = def.ProposalStore.EvidenceSubdir
+	}
+	if cfg.ProposalStore.SnapshotsSubdir == "" {
+		cfg.ProposalStore.SnapshotsSubdir = def.ProposalStore.SnapshotsSubdir
 	}
 	for i := range cfg.ScanRoots {
 		if cfg.ScanRoots[i].AccessMode == "" {

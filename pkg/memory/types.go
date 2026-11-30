@@ -16,11 +16,12 @@ type ScopeSummary struct {
 type RootEntry struct {
 	RootID          string `json:"root_id"`
 	AbsPath         string `json:"abs_path"`
-	AccessMode      string `json:"access_mode"`      // scan_only | write_target | read_write
-	DefaultRole     string `json:"default_role"`     // skill | rule | knowledge | memory | domain | reference | custom
-	PromotionPolicy string `json:"promotion_policy"` // human_review | pr_only | auto | read_only
-	Origin          string `json:"origin"`           // config | presaturate | runtime
-	Status          string `json:"status"`           // active | disabled
+	AccessMode      string `json:"access_mode"`           // scan_only | write_target | read_write
+	DefaultRole     string `json:"default_role"`          // skill | rule | knowledge | memory | domain | reference | custom
+	PromotionPolicy string `json:"promotion_policy"`      // human_review | pr_only | auto | read_only | quorum
+	PolicyFile      string `json:"policy_file,omitempty"` // optional declarative policy file (YAML or Markdown frontmatter)
+	Origin          string `json:"origin"`                // config | presaturate | runtime
+	Status          string `json:"status"`                // active | disabled
 	CreatedAt       string `json:"created_at"`
 	UpdatedAt       string `json:"updated_at"`
 }
@@ -51,9 +52,9 @@ type TargetSummary struct {
 type SourceEntry struct {
 	SourceID         string         `json:"source_id"`
 	Scope            string         `json:"scope"`
-	Kind             string         `json:"kind"`               // sqlite | n8n_table | csv | json | markdown_table | http_api | custom
-	Provider         string         `json:"provider"`           // e.g. agent | n8n | local | custom
-	Location         string         `json:"location"`           // path, table name, or URI
+	Kind             string         `json:"kind"`     // sqlite | n8n_table | csv | json | markdown_table | http_api | custom
+	Provider         string         `json:"provider"` // e.g. agent | n8n | local | custom
+	Location         string         `json:"location"` // path, table name, or URI
 	Description      string         `json:"description"`
 	WhenToUse        string         `json:"when_to_use"`
 	FieldSpec        map[string]any `json:"field_spec,omitempty"`
@@ -93,21 +94,54 @@ type MemoryCard struct {
 	Score         float64        `json:"score,omitempty"`
 }
 
-// Proposal represents a pending or resolved governance proposal.
+// DiscussionNote records revision or curator comments attached to a proposal.
+type DiscussionNote struct {
+	Timestamp string `json:"timestamp"`
+	Actor     string `json:"actor"`
+	Kind      string `json:"kind,omitempty"`
+	Body      string `json:"body"`
+}
+
+// Proposal represents a pending, contested, approved, applied, rejected, or reverted governance proposal.
 type Proposal struct {
-	ProposalID     string         `json:"proposal_id"`
-	Kind           string         `json:"kind"` // promote_to_target | merge_memories | retire_source | flag_suspect | custom
-	Scope          string         `json:"scope"`
-	TargetRef      string         `json:"target_ref"`
-	Summary        string         `json:"summary"`
-	Rationale      string         `json:"rationale"`
-	Payload        map[string]any `json:"payload,omitempty"`
-	EvidenceIDs    []string       `json:"evidence_ids,omitempty"`
-	Status         string         `json:"status"` // pending | approved | rejected | applied
-	CreatedAt      string         `json:"created_at"`
-	ResolvedAt     string         `json:"resolved_at,omitempty"`
-	ResolvedBy     string         `json:"resolved_by,omitempty"`
-	ResolutionNote string         `json:"resolution_note,omitempty"`
+	ProposalID     string           `json:"proposal_id"`
+	Kind           string           `json:"kind"`                  // promote_to_target | merge_memories | retire_source | flag_suspect | file_patch | custom
+	ChangeKind     string           `json:"change_kind,omitempty"` // add | modify | delete
+	RiskClass      string           `json:"risk_class,omitempty"`
+	Scope          string           `json:"scope"`
+	TargetRef      string           `json:"target_ref"`
+	TargetPath     string           `json:"target_path,omitempty"`
+	BaseSHA        string           `json:"base_sha,omitempty"`
+	PatchRev       int              `json:"patch_rev"`
+	Signature      string           `json:"signature,omitempty"`
+	Summary        string           `json:"summary"`
+	Rationale      string           `json:"rationale"`
+	Payload        map[string]any   `json:"payload,omitempty"`
+	EvidenceIDs    []string         `json:"evidence_ids,omitempty"`
+	Discussion     []DiscussionNote `json:"discussion,omitempty"`
+	SnapshotID     string           `json:"snapshot_id,omitempty"`
+	Status         string           `json:"status"` // pending | approved | rejected | applied | contested | reverted
+	CreatedAt      string           `json:"created_at"`
+	LastEvidenceAt string           `json:"last_evidence_at,omitempty"`
+	ResolvedAt     string           `json:"resolved_at,omitempty"`
+	ResolvedBy     string           `json:"resolved_by,omitempty"`
+	ResolutionNote string           `json:"resolution_note,omitempty"`
+}
+
+// ProposalEvidence is an independent per-session typed vote/signal on a proposal.
+type ProposalEvidence struct {
+	EvidenceID    string `json:"evidence_id"`
+	ProposalID    string `json:"proposal_id"`
+	Kind          string `json:"kind"` // hit | verified | failed | objection
+	PatchRev      int    `json:"patch_rev"`
+	RootConvID    string `json:"root_conv_id"`
+	TaskID        string `json:"task_id"`
+	TaskType      string `json:"task_type,omitempty"`
+	Identity      string `json:"identity,omitempty"`
+	ObjectionType string `json:"objection_type,omitempty"` // wrong | narrower | conflicts | outdated
+	Note          string `json:"note,omitempty"`
+	SourceFile    string `json:"source_file,omitempty"`
+	CreatedAt     string `json:"created_at"`
 }
 
 // AuditEvent is an append-only mutation record for traceability and debugging.
@@ -127,10 +161,10 @@ type AuditEvent struct {
 // ---------------------------------------------------------------------------
 
 type CatalogRequest struct {
-	View           string         `json:"view,omitempty" jsonschema:"View mode: l0 (default), roots, targets, sources, proposals, or audit"`
+	View           string         `json:"view,omitempty" jsonschema:"View mode: l0 (default), roots, targets, sources, proposals, evidence, or audit"`
 	ScopePrefix    string         `json:"scope_prefix,omitempty" jsonschema:"Optional scope prefix filter (e.g. domain:finance)"`
 	Status         string         `json:"status,omitempty" jsonschema:"Optional status filter for proposals/sources/targets"`
-	EntityID       string         `json:"entity_id,omitempty" jsonschema:"Optional entity_id filter when view=audit"`
+	EntityID       string         `json:"entity_id,omitempty" jsonschema:"Optional entity_id (for audit) or proposal_id (for evidence)"`
 	IncludeDormant bool           `json:"include_dormant,omitempty" jsonschema:"Include dormant sources or non-active roots"`
 	MaxTokens      int            `json:"max_tokens,omitempty" jsonschema:"Soft token budget for view=l0 (defaults to config catalog_max_tokens)"`
 	Limit          int            `json:"limit,omitempty" jsonschema:"Maximum items for list views"`
@@ -138,18 +172,19 @@ type CatalogRequest struct {
 }
 
 type CatalogResponse struct {
-	View             string          `json:"view"`
-	Scopes           []ScopeSummary  `json:"scopes,omitempty"`
-	ScanRoots        []RootEntry     `json:"scan_roots,omitempty"`
-	WriteRoots       []RootEntry     `json:"write_roots,omitempty"`
-	Targets          []TargetSummary `json:"targets,omitempty"`
-	Sources          []SourceEntry   `json:"sources,omitempty"`
-	Proposals        []Proposal      `json:"proposals,omitempty"`
-	AuditEvents      []AuditEvent    `json:"audit_events,omitempty"`
-	PendingProposals int             `json:"pending_proposals"`
-	EstimatedTokens  int             `json:"estimated_tokens,omitempty"`
-	Truncated        bool            `json:"truncated,omitempty"`
-	Meta             map[string]any  `json:"meta,omitempty"`
+	View             string             `json:"view"`
+	Scopes           []ScopeSummary     `json:"scopes,omitempty"`
+	ScanRoots        []RootEntry        `json:"scan_roots,omitempty"`
+	WriteRoots       []RootEntry        `json:"write_roots,omitempty"`
+	Targets          []TargetSummary    `json:"targets,omitempty"`
+	Sources          []SourceEntry      `json:"sources,omitempty"`
+	Proposals        []Proposal         `json:"proposals,omitempty"`
+	Evidence         []ProposalEvidence `json:"evidence,omitempty"`
+	AuditEvents      []AuditEvent       `json:"audit_events,omitempty"`
+	PendingProposals int                `json:"pending_proposals"`
+	EstimatedTokens  int                `json:"estimated_tokens,omitempty"`
+	Truncated        bool               `json:"truncated,omitempty"`
+	Meta             map[string]any     `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +270,7 @@ type RecordResponse struct {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Discover — World Mapping, Presaturate, Drift, & External Source Registry
+// 4. Discover — World Mapping, Presaturate, Drift, Proposal Sync, & Sources
 // ---------------------------------------------------------------------------
 
 // RootSpec defines a directory root to register for scanning or writing.
@@ -244,7 +279,8 @@ type RootSpec struct {
 	Path            string `json:"path" jsonschema:"Absolute or ~-prefixed path to the directory"`
 	AccessMode      string `json:"access_mode,omitempty" jsonschema:"scan_only (default), write_target, or read_write"`
 	DefaultRole     string `json:"default_role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference (default), or custom"`
-	PromotionPolicy string `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, or read_only"`
+	PromotionPolicy string `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, read_only, or quorum"`
+	PolicyFile      string `json:"policy_file,omitempty" jsonschema:"Optional path to declarative policy file (YAML or Markdown frontmatter) for quorum roots"`
 }
 
 // SourceSpec registers or updates an external/self-managed table or dataset.
@@ -281,42 +317,48 @@ type DriftItem struct {
 }
 
 type DiscoverRequest struct {
-	Mode            string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, check_drift, mark_missing, register_source, update_source, mark_source_dormant, or retire_source"`
-	Root            *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
-	RootPaths       []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
-	AccessMode      string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
-	RootID          string         `json:"root_id,omitempty" jsonschema:"Target root_id for upsert_target, check_drift, or mark_missing"`
-	RelPath         string         `json:"rel_path,omitempty" jsonschema:"Relative file path inside root_id"`
-	Role            string         `json:"role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference, or custom"`
-	Scope           string         `json:"scope,omitempty" jsonschema:"Logical scope for indexed target"`
-	Title           string         `json:"title,omitempty" jsonschema:"Human-readable title"`
-	Summary         string         `json:"summary,omitempty" jsonschema:"Concise summary of the target file"`
-	Tags            []string       `json:"tags,omitempty" jsonschema:"Tags for target search"`
-	PromotionPolicy string         `json:"promotion_policy,omitempty" jsonschema:"Override promotion_policy for this target"`
-	Source          *SourceSpec    `json:"source,omitempty" jsonschema:"External/self-managed table definition for register_source/update_source"`
-	SourceID        string         `json:"source_id,omitempty" jsonschema:"Source ID for mark_source_dormant or retire_source"`
-	Force           bool           `json:"force,omitempty" jsonschema:"Bypass reuse-first duplicate guard on register_source"`
-	MaxDepth        int            `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth for presaturate/check_drift (default 5)"`
-	IgnoreGlobs     []string       `json:"ignore_globs,omitempty" jsonschema:"Additional glob patterns to ignore"`
-	Actor           string         `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
-	Options         map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+	Mode             string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
+	Root             *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
+	RootPaths        []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
+	AccessMode       string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
+	RootID           string         `json:"root_id,omitempty" jsonschema:"Target root_id for upsert_target, check_drift, or mark_missing"`
+	RelPath          string         `json:"rel_path,omitempty" jsonschema:"Relative file path inside root_id"`
+	Role             string         `json:"role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference, or custom"`
+	Scope            string         `json:"scope,omitempty" jsonschema:"Logical scope for indexed target"`
+	Title            string         `json:"title,omitempty" jsonschema:"Human-readable title"`
+	Summary          string         `json:"summary,omitempty" jsonschema:"Concise summary of the target file"`
+	Tags             []string       `json:"tags,omitempty" jsonschema:"Tags for target search"`
+	PromotionPolicy  string         `json:"promotion_policy,omitempty" jsonschema:"Override promotion_policy for this target"`
+	Source           *SourceSpec    `json:"source,omitempty" jsonschema:"External/self-managed table definition for register_source/update_source"`
+	SourceID         string         `json:"source_id,omitempty" jsonschema:"Source ID for mark_source_dormant or retire_source"`
+	Force            bool           `json:"force,omitempty" jsonschema:"Bypass reuse-first duplicate guard on register_source"`
+	IncludeUntracked bool           `json:"include_untracked,omitempty" jsonschema:"Report untracked indexable files during check_drift"`
+	ManifestPath     string         `json:"manifest_path,omitempty" jsonschema:"Optional path to write deterministic manifest.json during check_drift"`
+	ProposalStoreDir string         `json:"proposal_store_dir,omitempty" jsonschema:"Optional override directory for mode=sync_proposals"`
+	MaxDepth         int            `json:"max_depth,omitempty" jsonschema:"Maximum recursion depth for presaturate/check_drift (default 5)"`
+	IgnoreGlobs      []string       `json:"ignore_globs,omitempty" jsonschema:"Additional glob patterns to ignore"`
+	Actor            string         `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
+	Options          map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 
 type DiscoverResponse struct {
-	Status           string          `json:"status"` // ok | duplicate_detected
-	Root             *RootEntry      `json:"root,omitempty"`
-	Source           *SourceEntry    `json:"source,omitempty"`
-	ExistingSources  []SourceEntry   `json:"existing_sources,omitempty"`
-	IndexedCount     int             `json:"indexed_count"`
-	DriftedCount     int             `json:"drifted_count"`
-	Targets          []TargetSummary `json:"targets,omitempty"`
-	Unresolved       []FilePreview   `json:"unresolved,omitempty"`
-	Drift            []DriftItem     `json:"drift,omitempty"`
-	Meta             map[string]any  `json:"meta,omitempty"`
+	Status          string          `json:"status"` // ok | duplicate_detected
+	Root            *RootEntry      `json:"root,omitempty"`
+	Source          *SourceEntry    `json:"source,omitempty"`
+	ExistingSources []SourceEntry   `json:"existing_sources,omitempty"`
+	IndexedCount    int             `json:"indexed_count"`
+	DriftedCount    int             `json:"drifted_count"`
+	SyncedProposals int             `json:"synced_proposals,omitempty"`
+	SyncedEvidence  int             `json:"synced_evidence,omitempty"`
+	ManifestPath    string          `json:"manifest_path,omitempty"`
+	Targets         []TargetSummary `json:"targets,omitempty"`
+	Unresolved      []FilePreview   `json:"unresolved,omitempty"`
+	Drift           []DriftItem     `json:"drift,omitempty"`
+	Meta            map[string]any  `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
-// 5. Reflect — Read-Only Diagnostic Worklist & Proposal Drafting
+// 5. Reflect — Diagnostic Worklist, Proposal 4-Way Admission, & Typed Evidence
 // ---------------------------------------------------------------------------
 
 // DuplicatePair surfaces two active memories in the same scope with high overlap.
@@ -330,34 +372,62 @@ type DuplicatePair struct {
 // PromotionCluster groups high-hit, low-override memories ready for distillation
 // into a write_root skill, rule, or knowledge document.
 type PromotionCluster struct {
-	Scope            string       `json:"scope"`
-	Memories         []MemoryCard `json:"memories"`
+	Scope            string          `json:"scope"`
+	Memories         []MemoryCard    `json:"memories"`
 	SuggestedTargets []TargetSummary `json:"suggested_targets,omitempty"`
 }
 
-// ProposalDraft is submitted via Reflect(mode="propose") by a Maintenance
-// Conversation Session or agent to queue a governed change for human Resolve.
+// ProposalDraft is submitted via Reflect(mode="propose") using proposal-level
+// 4-way admission (ADD, REINFORCE, SUPERSEDE, NOOP).
 type ProposalDraft struct {
-	Kind        string         `json:"kind" jsonschema:"promote_to_target, merge_memories, retire_source, flag_suspect, or custom"`
-	Scope       string         `json:"scope" jsonschema:"Logical scope"`
-	TargetRef   string         `json:"target_ref" jsonschema:"Target identifier (e.g. root_id:rel_path, source_id, or memory_id)"`
-	Summary     string         `json:"summary" jsonschema:"One-line description of proposed change"`
-	Rationale   string         `json:"rationale" jsonschema:"Why this change improves memory quality"`
-	Payload     map[string]any `json:"payload,omitempty" jsonschema:"Structured change payload (e.g. content/append_text, keep_id/archive_ids)"`
-	EvidenceIDs []string       `json:"evidence_ids,omitempty" jsonschema:"Supporting memory IDs"`
+	ProposalID       string         `json:"proposal_id,omitempty" jsonschema:"Optional caller-chosen ID (e.g. P-20261129-my-fix)"`
+	Mode             string         `json:"mode,omitempty" jsonschema:"auto_check (default) or force"`
+	Decision         string         `json:"decision,omitempty" jsonschema:"Optional explicit 4-way admission: ADD, REINFORCE, SUPERSEDE, NOOP"`
+	TargetProposalID string         `json:"target_proposal_id,omitempty" jsonschema:"Existing proposal_id for REINFORCE or SUPERSEDE"`
+	Kind             string         `json:"kind,omitempty" jsonschema:"promote_to_target, file_patch, merge_memories, retire_source, flag_suspect, or custom"`
+	ChangeKind       string         `json:"change_kind,omitempty" jsonschema:"File patch kind: add, modify, or delete"`
+	RiskClass        string         `json:"risk_class,omitempty" jsonschema:"Policy risk class (e.g. fact_fix, pitfall, skill, delete, role)"`
+	Scope            string         `json:"scope" jsonschema:"Logical scope"`
+	TargetRef        string         `json:"target_ref" jsonschema:"Target identifier (e.g. root_id:rel_path, source_id, or memory_id)"`
+	TargetPath       string         `json:"target_path,omitempty" jsonschema:"Relative target file path (derived from target_ref if omitted)"`
+	BaseSHA          string         `json:"base_sha,omitempty" jsonschema:"SHA-256 of target file when patch was drafted"`
+	Signature        string         `json:"signature,omitempty" jsonschema:"Short dedup signature describing the problem/pattern"`
+	Summary          string         `json:"summary" jsonschema:"One-line description of proposed change"`
+	Rationale        string         `json:"rationale,omitempty" jsonschema:"Problem statement and why this change improves capability"`
+	Patch            string         `json:"patch,omitempty" jsonschema:"Unified diff patch (git diff format: --- / +++ / @@)"`
+	Payload          map[string]any `json:"payload,omitempty" jsonschema:"Structured change payload (e.g. content/append_text, keep_id/supersede_ids)"`
+	EvidenceIDs      []string       `json:"evidence_ids,omitempty" jsonschema:"Supporting memory IDs"`
+	Evidence         *EvidenceInput `json:"evidence,omitempty" jsonschema:"Optional initial/reinforcing typed evidence to attach"`
+}
+
+// EvidenceInput records an independent per-session signal on a proposal.
+type EvidenceInput struct {
+	ProposalID    string `json:"proposal_id" jsonschema:"Proposal ID this evidence applies to"`
+	Kind          string `json:"kind" jsonschema:"hit, verified, failed, or objection"`
+	PatchRev      int    `json:"patch_rev,omitempty" jsonschema:"Target patch_rev (defaults to proposal's current patch_rev)"`
+	RootConvID    string `json:"root_conv_id" jsonschema:"Root conversation/session identifier for vote independence"`
+	TaskID        string `json:"task_id" jsonschema:"Task identifier for vote independence"`
+	TaskType      string `json:"task_type,omitempty" jsonschema:"Optional task category"`
+	Identity      string `json:"identity,omitempty" jsonschema:"Agent/role/user identity producing this evidence"`
+	ObjectionType string `json:"objection_type,omitempty" jsonschema:"For kind=objection: wrong, narrower, conflicts, or outdated"`
+	Note          string `json:"note,omitempty" jsonschema:"Free-text reasoning, links, or counter-patch"`
+	CounterPatch  string `json:"counter_patch,omitempty" jsonschema:"Optional counter unified diff attached to an objection"`
 }
 
 type ReflectRequest struct {
-	Mode     string         `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only) or propose (queue a pending proposal)"`
+	Mode     string         `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), or evidence (record typed session evidence)"`
 	Scope    string         `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
 	Tasks    []string       `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift (defaults to all)"`
 	Proposal *ProposalDraft `json:"proposal,omitempty" jsonschema:"Proposal draft when mode=propose"`
+	Evidence *EvidenceInput `json:"evidence,omitempty" jsonschema:"Typed session evidence when mode=evidence"`
 	Actor    string         `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
 	Options  map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 
 type ReflectResponse struct {
 	Mode                string             `json:"mode"`
+	Status              string             `json:"status,omitempty"` // ok | applied | needs_decision | noop | duplicate
+	Action              string             `json:"action,omitempty"`
 	StaleMemories       []MemoryCard       `json:"stale_memories,omitempty"`
 	DuplicatePairs      []DuplicatePair    `json:"duplicate_pairs,omitempty"`
 	OverrideSuspects    []MemoryCard       `json:"override_suspects,omitempty"`
@@ -365,26 +435,59 @@ type ReflectResponse struct {
 	DormantSources      []SourceEntry      `json:"dormant_sources,omitempty"`
 	FileDrift           []DriftItem        `json:"file_drift,omitempty"`
 	Proposal            *Proposal          `json:"proposal,omitempty"`
+	ProposalCandidates  []Proposal         `json:"proposal_candidates,omitempty"`
+	Evidence            *ProposalEvidence  `json:"evidence,omitempty"`
+	EvidenceFile        string             `json:"evidence_file,omitempty"`
 	Meta                map[string]any     `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
-// 6. Resolve — Privileged Human / Admin Approval Gate
+// 6. Resolve — Governance Execution Gate (Human, Guardian Agent, or Quorum)
 // ---------------------------------------------------------------------------
 
+// CuratorOutcome reports the deterministic evaluation outcome for one proposal
+// during Resolve(mode="settle_quorum").
+type CuratorOutcome struct {
+	ProposalID         string   `json:"proposal_id"`
+	TargetRef          string   `json:"target_ref"`
+	TargetPath         string   `json:"target_path,omitempty"`
+	RiskClass          string   `json:"risk_class,omitempty"`
+	PatchRev           int      `json:"patch_rev"`
+	Status             string   `json:"status"` // would_apply | applied | not_yet | contested | human_required | lint_failed | cooldown | blocked_by_config | skipped
+	NetVotes           int      `json:"net_votes"`
+	RequiredQuorum     int      `json:"required_quorum"`
+	VerifiedCurrentRev int      `json:"verified_current_rev"`
+	RequiredVerified   int      `json:"required_verified"`
+	FailedVotes        int      `json:"failed_votes"`
+	DiffLines          int      `json:"diff_lines,omitempty"`
+	LintIssues         []string `json:"lint_issues,omitempty"`
+	Hints              []string `json:"hints,omitempty"` // needs_scope_merge | needs_judge | needs_ab_test | needs_rebase | needs_human
+	Reason             string   `json:"reason,omitempty"`
+	WrittenPath        string   `json:"written_path,omitempty"`
+	SnapshotID         string   `json:"snapshot_id,omitempty"`
+}
+
 type ResolveRequest struct {
-	ProposalID string         `json:"proposal_id" jsonschema:"ID of the pending proposal to resolve"`
-	Decision   string         `json:"decision" jsonschema:"approve or reject"`
-	ApplyWrite bool           `json:"apply_write,omitempty" jsonschema:"For promote_to_target: write payload directly into the confined write_root file"`
-	Reason     string         `json:"reason,omitempty" jsonschema:"Optional resolution note"`
-	Actor      string         `json:"actor,omitempty" jsonschema:"Approver identity (e.g. human, admin)"`
+	Mode       string         `json:"mode,omitempty" jsonschema:"single (default) or settle_quorum"`
+	ProposalID string         `json:"proposal_id,omitempty" jsonschema:"ID of the proposal to approve, reject, or revert"`
+	Decision   string         `json:"decision,omitempty" jsonschema:"For mode=single: approve, reject, or revert"`
+	Scope      string         `json:"scope,omitempty" jsonschema:"Optional scope filter for mode=settle_quorum"`
+	RootID     string         `json:"root_id,omitempty" jsonschema:"Optional root_id filter for mode=settle_quorum"`
+	DryRun     bool           `json:"dry_run,omitempty" jsonschema:"For mode=settle_quorum: evaluate and report outcomes without writing files"`
+	SkipSync   bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before settle_quorum"`
+	ApplyWrite bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
+	Reason     string         `json:"reason,omitempty" jsonschema:"Optional resolution or revert note"`
+	Actor      string         `json:"actor,omitempty" jsonschema:"Resolver identity (e.g. human, guardian-agent, curator)"`
 	Options    map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 
 type ResolveResponse struct {
-	Status          string         `json:"status"` // applied | approved | rejected
-	Proposal        *Proposal      `json:"proposal,omitempty"`
-	WrittenPath     string         `json:"written_path,omitempty"`
-	AffectedIDs     []string       `json:"affected_ids,omitempty"`
-	Meta            map[string]any `json:"meta,omitempty"`
+	Status      string           `json:"status"` // applied | approved | rejected | reverted | settled | dry_run
+	DryRun      bool             `json:"dry_run,omitempty"`
+	Proposal    *Proposal        `json:"proposal,omitempty"`
+	WrittenPath string           `json:"written_path,omitempty"`
+	SnapshotID  string           `json:"snapshot_id,omitempty"`
+	AffectedIDs []string         `json:"affected_ids,omitempty"`
+	Outcomes    []CuratorOutcome `json:"outcomes,omitempty"`
+	Meta        map[string]any   `json:"meta,omitempty"`
 }

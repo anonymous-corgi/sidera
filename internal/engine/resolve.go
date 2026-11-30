@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"database/sql"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,28 +13,43 @@ import (
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
-// Resolve implements memory.Engine.Resolve: the privileged human/admin gate
-// that approves or rejects pending proposals.
+// Resolve implements memory.Engine.Resolve: the governance execution gate
+// supporting (1) Human operator, (2) Guardian background agent session within
+// policy bounds, (3) Deterministic quorum settlement (mode="settle_quorum"),
+// and (4) One-step snapshot rollback (decision="revert").
 func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "settle_quorum" {
+		return e.resolveSettleQuorum(ctx, req)
+	}
+	if mode != "" && mode != "single" {
+		return memory.ResolveResponse{}, fmt.Errorf("unsupported resolve mode %q (expected single or settle_quorum)", req.Mode)
+	}
+
 	if strings.TrimSpace(req.ProposalID) == "" {
 		return memory.ResolveResponse{}, fmt.Errorf("proposal_id is required")
 	}
 	decision := strings.ToLower(strings.TrimSpace(req.Decision))
-	if decision != "approve" && decision != "reject" {
-		return memory.ResolveResponse{}, fmt.Errorf("invalid decision %q (expected approve or reject)", req.Decision)
+	switch decision {
+	case "revert":
+		return e.resolveRevert(ctx, req)
+	case "approve", "reject":
+		// handled below
+	default:
+		return memory.ResolveResponse{}, fmt.Errorf("invalid decision %q (expected approve, reject, or revert)", req.Decision)
 	}
 
 	prop, err := e.getProposalByID(ctx, req.ProposalID)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
-	if prop.Status != "pending" {
+	if prop.Status != "pending" && prop.Status != "contested" {
 		return memory.ResolveResponse{}, fmt.Errorf("proposal %q is already %q", prop.ProposalID, prop.Status)
 	}
 
 	actor := req.Actor
 	if actor == "" {
-		actor = "human"
+		actor = "guardian"
 	}
 	nowStr := e.nowRFC3339()
 
@@ -45,10 +63,11 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 			return memory.ResolveResponse{}, err
 		}
 		_ = e.logAudit(ctx, e.handles.RW, "proposal.reject", "proposal", prop.ProposalID, actor,
-			map[string]any{"status": "pending"},
+			map[string]any{"status": prop.Status},
 			map[string]any{"status": "rejected", "reason": req.Reason},
 		)
 		updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+		_, _ = e.writeProposalMarkdown(updated)
 		return memory.ResolveResponse{
 			Status:   "rejected",
 			Proposal: &updated,
@@ -57,8 +76,8 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 
 	// Decision == "approve"
 	switch prop.Kind {
-	case "promote_to_target":
-		return e.resolvePromoteToTarget(ctx, prop, req, actor, nowStr)
+	case "promote_to_target", "file_patch":
+		return e.resolvePromoteOrPatch(ctx, prop, req, actor, nowStr)
 	case "merge_memories":
 		return e.resolveMergeMemories(ctx, prop, req, actor, nowStr)
 	case "retire_source":
@@ -72,24 +91,23 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 	}
 }
 
-func (e *CoreEngine) resolvePromoteToTarget(
+func (e *CoreEngine) resolvePromoteOrPatch(
 	ctx context.Context,
 	prop memory.Proposal,
 	req memory.ResolveRequest,
 	actor, nowStr string,
 ) (memory.ResolveResponse, error) {
-	parts := strings.SplitN(prop.TargetRef, ":", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return memory.ResolveResponse{}, fmt.Errorf("promote_to_target target_ref must be '<root_id>:<rel_path>', got %q", prop.TargetRef)
+	rootID, relPath, ok := splitTargetRef(prop)
+	if !ok {
+		return memory.ResolveResponse{}, fmt.Errorf("target_ref must be '<root_id>:<rel_path>', got %q", prop.TargetRef)
 	}
-	rootID, relPath := parts[0], parts[1]
 
 	root, err := e.getRootByID(ctx, rootID)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
 	if root.AccessMode == "scan_only" {
-		return memory.ResolveResponse{}, fmt.Errorf("refusing to promote into scan_only root %q (%s); configure a write_target or read_write root", root.RootID, root.AbsPath)
+		return memory.ResolveResponse{}, fmt.Errorf("refusing to write into scan_only root %q (%s); configure a write_target or read_write root", root.RootID, root.AbsPath)
 	}
 
 	confined, err := confinedPath(root.AbsPath, relPath, true)
@@ -97,72 +115,207 @@ func (e *CoreEngine) resolvePromoteToTarget(
 		return memory.ResolveResponse{}, err
 	}
 
-	finalStatus := "approved"
-	var writtenPath string
-
 	shouldWrite := req.ApplyWrite || root.PromotionPolicy == "auto"
-	if shouldWrite {
-		if err := os.MkdirAll(filepath.Dir(confined), 0o755); err != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("create target parent dir: %w", err)
+	if !shouldWrite {
+		tx, err := e.handles.RW.BeginTx(ctx, nil)
+		if err != nil {
+			return memory.ResolveResponse{}, err
 		}
-		content, hasContent := stringField(prop.Payload, "content")
-		appendText, hasAppend := stringField(prop.Payload, "append_text")
-		if hasContent {
-			if err := os.WriteFile(confined, []byte(content), 0o644); err != nil {
-				return memory.ResolveResponse{}, fmt.Errorf("write target file: %w", err)
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE proposals SET status = 'approved', resolved_at = ?, resolved_by = ?, resolution_note = ?
+			WHERE proposal_id = ?`,
+			nowStr, actor, req.Reason, prop.ProposalID,
+		); err != nil {
+			return memory.ResolveResponse{}, err
+		}
+		var affected []string
+		for _, memID := range prop.EvidenceIDs {
+			if _, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'promoted', updated_at = ? WHERE id = ?`, nowStr, memID); err != nil {
+				return memory.ResolveResponse{}, err
 			}
-			writtenPath = confined
-			finalStatus = "applied"
-		} else if hasAppend {
-			existing, _ := os.ReadFile(confined)
-			sep := ""
-			if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
-				sep = "\n"
-			}
-			next := string(existing) + sep + appendText
-			if err := os.WriteFile(confined, []byte(next), 0o644); err != nil {
-				return memory.ResolveResponse{}, fmt.Errorf("append target file: %w", err)
-			}
-			writtenPath = confined
-			finalStatus = "applied"
+			affected = append(affected, memID)
+		}
+		if err := e.logAudit(ctx, tx, "proposal.approve", "proposal", prop.ProposalID, actor,
+			map[string]any{"status": prop.Status},
+			map[string]any{"status": "approved", "promoted_memories": affected},
+		); err != nil {
+			return memory.ResolveResponse{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return memory.ResolveResponse{}, err
+		}
+		updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+		_, _ = e.writeProposalMarkdown(updated)
+		return memory.ResolveResponse{
+			Status:      "approved",
+			Proposal:    &updated,
+			AffectedIDs: affected,
+		}, nil
+	}
+
+	// Read pre-write bytes for snapshot.
+	curBytes, rerr := os.ReadFile(confined)
+	existed := rerr == nil
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return memory.ResolveResponse{}, fmt.Errorf("read target file: %w", rerr)
+	}
+
+	var newBytes []byte
+	var isDelete bool
+
+	if rawPatch, hasPatch := stringField(prop.Payload, "patch"); hasPatch && strings.TrimSpace(rawPatch) != "" {
+		pd, perr := ParseUnifiedDiff(rawPatch)
+		if perr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("parse unified diff: %w", perr)
+		}
+		nb, del, _, aerr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA)
+		if aerr != nil {
+			return memory.ResolveResponse{}, aerr
+		}
+		newBytes = nb
+		isDelete = del
+	} else if prop.ChangeKind == "delete" {
+		isDelete = true
+	} else if content, hasContent := stringField(prop.Payload, "content"); hasContent {
+		newBytes = []byte(content)
+	} else if appendText, hasAppend := stringField(prop.Payload, "append_text"); hasAppend {
+		sep := ""
+		if len(curBytes) > 0 && !strings.HasSuffix(string(curBytes), "\n") {
+			sep = "\n"
+		}
+		newBytes = []byte(string(curBytes) + sep + appendText)
+	} else {
+		return memory.ResolveResponse{}, fmt.Errorf("proposal payload contains no patch, content, or append_text")
+	}
+
+	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, actor)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+
+	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+	return memory.ResolveResponse{
+		Status:      "applied",
+		Proposal:    &updated,
+		WrittenPath: confined,
+		SnapshotID:  snapID,
+		AffectedIDs: prop.EvidenceIDs,
+	}, nil
+}
+
+// applyPatchWithSnapshot captures a pre-write snapshot (both in SQLite and
+// mirrored in proposal_store/snapshots/ when configured), writes/deletes the
+// confined target atomically, updates proposal & promoted memories, and logs audit.
+func (e *CoreEngine) applyPatchWithSnapshot(
+	ctx context.Context,
+	root memory.RootEntry,
+	prop memory.Proposal,
+	relPath, confined string,
+	preBytes []byte,
+	existed bool,
+	newBytes []byte,
+	isDelete bool,
+	actor string,
+) (string, error) {
+	nowStr := e.nowRFC3339()
+	snapID := e.newID("snap")
+	if preBytes == nil {
+		preBytes = []byte{}
+	}
+	preSHA := ""
+	if existed {
+		preSHA = sha256Hex(preBytes)
+	}
+	postSHA := ""
+	if !isDelete {
+		postSHA = sha256Hex(newBytes)
+	}
+
+	// 1. Write snapshot mirror first so revert is possible even if DB is later rebuilt.
+	_, _ = e.writeSnapshotMirror(fileSnapshotDisk{
+		SnapshotID:    snapID,
+		ProposalID:    prop.ProposalID,
+		RootID:        root.RootID,
+		RelPath:       relPath,
+		Existed:       existed,
+		PreSHA:        preSHA,
+		PostSHA:       postSHA,
+		PreContentB64: base64.StdEncoding.EncodeToString(preBytes),
+		CreatedAt:     nowStr,
+	})
+
+	// 2. Apply filesystem change atomically.
+	if isDelete {
+		if err := os.Remove(confined); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("remove target file: %w", err)
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(confined), 0o755); err != nil {
+			return "", fmt.Errorf("create target parent dir: %w", err)
+		}
+		if err := atomicWriteFile(confined, newBytes, 0o644); err != nil {
+			return "", fmt.Errorf("atomic write target file: %w", err)
 		}
 	}
 
+	// 3. Persist snapshot + proposal state + evidence promotion + audit inside one tx.
+	existedInt := 0
+	if existed {
+		existedInt = 1
+	}
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
-		return memory.ResolveResponse{}, err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE proposals SET status = ?, resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE proposal_id = ?`,
-		finalStatus, nowStr, actor, req.Reason, prop.ProposalID,
+		INSERT INTO file_snapshots (snapshot_id, proposal_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snapID, prop.ProposalID, root.RootID, relPath, existedInt, preSHA, postSHA, preBytes, nowStr,
 	); err != nil {
-		return memory.ResolveResponse{}, err
+		return "", fmt.Errorf("insert file_snapshot: %w", err)
 	}
 
-	var affected []string
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?
+		WHERE proposal_id = ?`,
+		snapID, nowStr, actor, prop.ProposalID,
+	); err != nil {
+		return "", err
+	}
+
 	for _, memID := range prop.EvidenceIDs {
 		if _, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'promoted', updated_at = ? WHERE id = ?`, nowStr, memID); err != nil {
-			return memory.ResolveResponse{}, err
+			return "", err
 		}
-		affected = append(affected, memID)
 	}
 
-	if err := e.logAudit(ctx, tx, "proposal.approve_promote", "proposal", prop.ProposalID, actor,
-		map[string]any{"status": "pending"},
-		map[string]any{"status": finalStatus, "written_path": writtenPath, "promoted_memories": affected},
+	if err := e.logAudit(ctx, tx, "proposal.apply", "proposal", prop.ProposalID, actor,
+		map[string]any{"status": prop.Status, "pre_sha": preSHA, "existed": existed},
+		map[string]any{"status": "applied", "snapshot_id": snapID, "post_sha": postSHA, "deleted": isDelete, "written_path": confined},
 	); err != nil {
-		return memory.ResolveResponse{}, err
+		return "", err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return memory.ResolveResponse{}, err
+		return "", err
 	}
 
-	// Re-index written target so content_hash stays in sync.
-	if writtenPath != "" {
+	// 4. Sync proposal Markdown status and re-index target hash.
+	if updated, err := e.getProposalByID(ctx, prop.ProposalID); err == nil {
+		_, _ = e.writeProposalMarkdown(updated)
+	}
+	if isDelete {
+		_, _ = e.discoverMarkMissing(ctx, memory.DiscoverRequest{
+			Mode:    "mark_missing",
+			RootID:  root.RootID,
+			RelPath: relPath,
+			Actor:   actor,
+		})
+	} else {
 		_, _ = e.discoverUpsertTarget(ctx, memory.DiscoverRequest{
 			Mode:    "upsert_target",
 			RootID:  root.RootID,
@@ -171,13 +324,124 @@ func (e *CoreEngine) resolvePromoteToTarget(
 			Actor:   actor,
 		})
 	}
+	return snapID, nil
+}
 
-	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+// resolveRevert performs one-step rollback of an applied proposal using its
+// pre-write snapshot (from SQLite file_snapshots or proposal_store/snapshots/).
+func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+	actor := req.Actor
+	if actor == "" {
+		actor = "human"
+	}
+
+	var snapID, rootID, relPath, preSHA string
+	var existed bool
+	var preContent []byte
+
+	var existedInt int
+	err := e.handles.RO.QueryRowContext(ctx, `
+		SELECT snapshot_id, root_id, rel_path, existed, pre_sha, pre_content
+		FROM file_snapshots
+		WHERE proposal_id = ?
+		ORDER BY created_at DESC LIMIT 1`, req.ProposalID).Scan(
+		&snapID, &rootID, &relPath, &existedInt, &preSHA, &preContent,
+	)
+	if err == nil {
+		existed = existedInt == 1
+	} else if errors.Is(err, sql.ErrNoRows) {
+		// Fall back to proposal_store/snapshots/<proposal_id>.json if DB was rebuilt.
+		mirror, merr := e.loadSnapshotMirror(req.ProposalID)
+		if merr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("load snapshot mirror: %w", merr)
+		}
+		if mirror == nil {
+			return memory.ResolveResponse{}, fmt.Errorf("no pre-write snapshot found for proposal %q", req.ProposalID)
+		}
+		snapID = mirror.SnapshotID
+		rootID = mirror.RootID
+		relPath = mirror.RelPath
+		existed = mirror.Existed
+		preSHA = mirror.PreSHA
+		preContent, _ = base64.StdEncoding.DecodeString(mirror.PreContentB64)
+	} else {
+		return memory.ResolveResponse{}, err
+	}
+
+	root, err := e.getRootByID(ctx, rootID)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if root.AccessMode == "scan_only" {
+		return memory.ResolveResponse{}, fmt.Errorf("refusing to revert inside scan_only root %q", root.RootID)
+	}
+	confined, err := confinedPath(root.AbsPath, relPath, true)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+
+	if existed {
+		if err := os.MkdirAll(filepath.Dir(confined), 0o755); err != nil {
+			return memory.ResolveResponse{}, err
+		}
+		if err := atomicWriteFile(confined, preContent, 0o644); err != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("restore snapshot bytes: %w", err)
+		}
+	} else {
+		if err := os.Remove(confined); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return memory.ResolveResponse{}, fmt.Errorf("remove added file on revert: %w", err)
+		}
+	}
+
+	nowStr := e.nowRFC3339()
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, _ = tx.ExecContext(ctx, `
+		UPDATE proposals SET status = 'reverted', resolved_at = ?, resolved_by = ?, resolution_note = ?
+		WHERE proposal_id = ?`,
+		nowStr, actor, req.Reason, req.ProposalID,
+	)
+	if err := e.logAudit(ctx, tx, "proposal.revert", "proposal", req.ProposalID, actor,
+		map[string]any{"snapshot_id": snapID},
+		map[string]any{"status": "reverted", "restored_existed": existed, "restored_sha": preSHA, "reason": req.Reason},
+	); err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return memory.ResolveResponse{}, err
+	}
+
+	if existed {
+		_, _ = e.discoverUpsertTarget(ctx, memory.DiscoverRequest{
+			Mode:    "upsert_target",
+			RootID:  root.RootID,
+			RelPath: relPath,
+			Actor:   actor,
+		})
+	} else {
+		_, _ = e.discoverMarkMissing(ctx, memory.DiscoverRequest{
+			Mode:    "mark_missing",
+			RootID:  root.RootID,
+			RelPath: relPath,
+			Actor:   actor,
+		})
+	}
+
+	var updatedPtr *memory.Proposal
+	if updated, err := e.getProposalByID(ctx, req.ProposalID); err == nil {
+		_, _ = e.writeProposalMarkdown(updated)
+		updatedPtr = &updated
+	}
 	return memory.ResolveResponse{
-		Status:      finalStatus,
-		Proposal:    &updated,
-		WrittenPath: writtenPath,
-		AffectedIDs: affected,
+		Status:      "reverted",
+		Proposal:    updatedPtr,
+		WrittenPath: confined,
+		SnapshotID:  snapID,
+		AffectedIDs: []string{req.ProposalID},
 	}, nil
 }
 
@@ -238,7 +502,7 @@ func (e *CoreEngine) resolveMergeMemories(
 	}
 
 	if err := e.logAudit(ctx, tx, "proposal.approve_merge", "proposal", prop.ProposalID, actor,
-		map[string]any{"status": "pending"},
+		map[string]any{"status": prop.Status},
 		map[string]any{"status": "applied", "keep_id": keepID, "superseded_ids": supersedeIDs},
 	); err != nil {
 		return memory.ResolveResponse{}, err

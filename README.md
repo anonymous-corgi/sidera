@@ -2,7 +2,7 @@
 
 **Host-agnostic, federated agent memory & knowledge atlas in a single static Go binary.**
 
-Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, and automation workflows (such as n8n) durable, structured, searchable memory backed by embedded SQLite (`WAL` + `JSONB` + `FTS5` with CJK `trigram` support)—with **zero external databases, zero hardcoded workspace paths, and zero required LLM API keys**.
+Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, self-evolving agent frameworks, and automation workflows (such as n8n) durable, structured, searchable memory backed by embedded SQLite (`WAL` + `JSONB` + `FTS5` with CJK `trigram` support)—with **zero external databases, zero hardcoded workspace paths, and zero required LLM API keys**.
 
 ---
 
@@ -11,9 +11,14 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, and
 1. **Blank-Slate Cold Start & Presaturate Litmus Test:** Sidera ships empty with zero hardcoded directory conventions. Bootstrap any workspace on Day 1 via `Discover(mode="presaturate")` using the exact same discovery pipeline that tracks organic growth months later.
 2. **Two Explicit Directory Categories:** Separates read-only `scan_roots` (where existing repos, notes, and docs live) from `write_roots` (where distilled skills, rules, and knowledge are allowed to be promoted).
 3. **Unified Atlas Over Everything:** Indexes **memories**, **host skills/rules/knowledge docs**, and **externally-managed task tables** (agent-created SQLite/CSV tables or n8n Data Tables) in one FTS5 + CJK `trigram` engine.
-4. **Federated, Not Monolithic (Path B Tables):** Agents, skills, and n8n own and manage their own task-specific tables (e.g. a shopping `clothes_sizing.db` or an n8n `email_triage_log`). Sidera registers their metadata, schema, and access hint so future sessions instantly recall *where* they live and *when* to query them.
-5. **AI-Session-Driven Metabolism:** Sidera never blindly deletes memories with naive scripts. `Reflect(mode="diagnose")` produces a read-only worklist for a dedicated **Maintenance Conversation Session** (`examples/prompts/maintenance-session.md`) to review with real semantic understanding, while high-impact promotions pass through the privileged `Resolve` gate.
+4. **Federated External Tables (Path B) & Optional Markdown SoT:** Agents, skills, and n8n own their own tables; Sidera registers their metadata and access hints. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`) and per-session immutable evidence files (`evidence/<id>/<conv>--<task>--<kind>.md`) as Markdown source of truth on any synced volume while keeping `memory.db` as a **local-disk, rebuildable SQLite index**.
+5. **Three Governance Modes for `Resolve`:**
+   - **Human operator** (`human_review` / `pr_only` / `protected` paths)
+   - **Guardian background agent session** (`examples/prompts/maintenance-session.md`) resolving within configured root policy bounds
+   - **Deterministic `quorum` settlement** (`promotion_policy: quorum`, declarative `policy_file`, independent typed evidence, unified diff 3-way apply, pre-write snapshots, and one-step `revert`)
 6. **Go-First `Engine` API + Thin Wrappers:** One public Go interface (`pkg/memory.Engine`) with **6 orthogonal verbs** wrapped thinly by Stdio MCP, HTTP REST (`POST /v1/{verb}`), and CLI.
+
+> **SQLite Placement Rule:** Always keep `database.path` (`memory.db`) on **local disk**. SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, cloud-sync mounts). On Linux, Sidera checks `statfs` on startup and refuses to open a WAL DB on network/FUSE mounts unless `--allow-network-fs` / `database.allow_network_fs: true` is explicitly set.
 
 ---
 
@@ -21,9 +26,9 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, and
 
 | Layer | Read / Diagnose (Safe) | Write / Mutate |
 | :--- | :--- | :--- |
-| **1. World Atlas (L0)** | **`Catalog`** — L0 map, roots, targets, sources, proposals, audit | **`Discover`** — `register_root`, `presaturate`, `upsert_target`, `check_drift`, `register_source` |
+| **1. World Atlas (L0)** | **`Catalog`** — L0 map, roots, targets, sources, proposals, evidence, audit | **`Discover`** — `register_root`, `presaturate`, `upsert_target`, `check_drift` (`--untracked`, `--manifest`), `sync_proposals`, `register_source` |
 | **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, `as_of` | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `batch` |
-| **3. Evolution Gate** | **`Reflect`** — Read-only diagnostic worklist + `propose` | **`Resolve`** — Privileged human/admin gate (`approve` / `reject`) |
+| **3. Evolution Gate** | **`Reflect`** — Read-only diagnostics (`diagnose`), proposal 4-way admission (`propose`), typed session evidence (`evidence`) | **`Resolve`** — Governance gate for Human / Guardian Agent / Deterministic Quorum (`settle_quorum --dry-run`) + one-step snapshot `revert` |
 
 ---
 
@@ -34,25 +39,38 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, and
 go build -o sidera ./cmd/sidera
 ```
 
-### 1. Initialize a Blank-Slate Workspace
+### 1. Initialize & Presaturate Any Workspace
 ```bash
 ./sidera init
 ./sidera doctor
-```
-
-### 2. Presaturate Any Directory (Zero Hardcoding)
-```bash
 ./sidera discover --presaturate ~/my-workspace --access-mode scan_only
 ./sidera catalog
 ```
 
-### 3. Record & Recall Memories (English + CJK)
+### 2. Record & Recall Memories (English + CJK)
 ```bash
 ./sidera record --scope domain:shopping --title "Jacket sizing" \
   --summary "Brand X Medium sleeves run short; choose Large next time." --tag clothes --tag sizing
 
 ./sidera recall "Jacket sizing" --payload
 ```
+
+### 3. Quorum-Governed File Evolution (Shadow Dry-Run & One-Step Revert)
+```bash
+# Sync Markdown proposals & per-session evidence into local SQLite index
+./sidera discover --sync-proposals
+
+# Run deterministic quorum evaluation in shadow mode (writes nothing)
+./sidera curator run --dry-run
+
+# Record independent per-session typed evidence (hit | verified | failed | objection)
+./sidera reflect evidence --proposal-id P-20261129-fix --kind verified \
+  --root-conv-id conv-1 --task-id task-42 --note "Verified fix cleanly"
+
+# Roll back any applied write in one step using its pre-write snapshot
+./sidera revert P-20261129-fix
+```
+*(Live quorum writes are disabled by default via `lifecycle.quorum_live_apply: false`.)*
 
 ### 4. Connect to an MCP Client (Antigravity / Claude Code / Cursor)
 ```json
@@ -65,7 +83,7 @@ go build -o sidera ./cmd/sidera
   }
 }
 ```
-Pass `--disable-resolve` to enforce CLI/admin-only approval of proposals.
+Pass `--disable-resolve` on worker sessions to restrict `sidera_resolve` to a Guardian session, CLI, or admin HTTP token.
 
 ### 5. Run the HTTP REST API (for n8n & External Orchestrators)
 ```bash
@@ -73,13 +91,7 @@ export SIDERA_HTTP_TOKEN="your-secret-token"
 export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: restricts /v1/resolve separately
 ./sidera serve --listen 127.0.0.1:8765
 ```
-All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve}` plus `GET /healthz`:
-```bash
-curl -s -X POST http://127.0.0.1:8765/v1/recall \
-  -H "Authorization: Bearer $SIDERA_HTTP_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"query":"email triage","limit":5}'
-```
+All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve}` plus `GET /healthz`.
 
 ### 6. Use Directly as a Go Library
 ```go
@@ -102,7 +114,8 @@ atlas, _ := eng.Catalog(context.Background(), memory.CatalogRequest{View: "l0"})
 - Architecture specification: [docs/rfc-001-architecture.md](docs/rfc-001-architecture.md)
 - Blank-slate config: [examples/configs/blank-slate.yaml](examples/configs/blank-slate.yaml)
 - Workspace + n8n federated config: [examples/configs/workspace-federated.yaml](examples/configs/workspace-federated.yaml)
-- Maintenance Conversation Session SOP: [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md)
+- Quorum + Markdown SoT config: [examples/configs/quorum-evolution.yaml](examples/configs/quorum-evolution.yaml)
+- Guardian / Maintenance Conversation Session SOP: [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md)
 
 ## License
 [MIT](LICENSE)

@@ -1,0 +1,751 @@
+package engine
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
+	"gopkg.in/yaml.v3"
+)
+
+// proposalFrontmatter matches the 1:1 Markdown source-of-truth contract.
+type proposalFrontmatter struct {
+	ID         string `yaml:"id"`
+	Kind       string `yaml:"kind"` // add | modify | delete (or classic proposal kind)
+	RiskClass  string `yaml:"risk_class,omitempty"`
+	TargetPath string `yaml:"target_path,omitempty"`
+	TargetRef  string `yaml:"target_ref,omitempty"`
+	RootID     string `yaml:"root_id,omitempty"`
+	Scope      string `yaml:"scope,omitempty"`
+	BaseSHA    string `yaml:"base_sha,omitempty"`
+	PatchRev   int    `yaml:"patch_rev,omitempty"`
+	Signature  string `yaml:"signature,omitempty"`
+	Status     string `yaml:"status,omitempty"`
+	Created    string `yaml:"created,omitempty"`
+}
+
+// evidenceFrontmatter matches the 1:1 per-session immutable Markdown evidence file contract.
+type evidenceFrontmatter struct {
+	ProposalID    string `yaml:"proposal_id"`
+	Kind          string `yaml:"kind"` // hit | verified | failed | objection
+	PatchRev      int    `yaml:"patch_rev"`
+	RootConvID    string `yaml:"root_conv_id"`
+	TaskID        string `yaml:"task_id"`
+	TaskType      string `yaml:"task_type,omitempty"`
+	Identity      string `yaml:"identity,omitempty"`
+	ObjectionType string `yaml:"objection_type,omitempty"`
+	Created       string `yaml:"created"`
+}
+
+// fileSnapshotDisk is the portable snapshot mirror written to proposal_store/snapshots/
+// so one-step revert survives a full local SQLite DB drop & rebuild.
+type fileSnapshotDisk struct {
+	SnapshotID    string `json:"snapshot_id"`
+	ProposalID    string `json:"proposal_id"`
+	RootID        string `json:"root_id"`
+	RelPath       string `json:"rel_path"`
+	Existed       bool   `json:"existed"`
+	PreSHA        string `json:"pre_sha"`
+	PostSHA       string `json:"post_sha"`
+	PreContentB64 string `json:"pre_content_b64"`
+	CreatedAt     string `json:"created_at"`
+}
+
+var safeFilePartRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+func sanitizeFilePart(s string) string {
+	out := safeFilePartRe.ReplaceAllString(strings.TrimSpace(s), "_")
+	out = strings.Trim(out, "._-")
+	if out == "" {
+		return "unknown"
+	}
+	if len(out) > 80 {
+		return out[:80]
+	}
+	return out
+}
+
+func (e *CoreEngine) resolveProposalStoreDirs(overrideDir string) (base, propDir, evDir, snapDir string, enabled bool, err error) {
+	dir := strings.TrimSpace(overrideDir)
+	if dir == "" {
+		dir = strings.TrimSpace(e.cfg.ProposalStore.Dir)
+	}
+	if dir == "" {
+		return "", "", "", "", false, nil
+	}
+	base, err = config.ExpandPath(dir)
+	if err != nil {
+		return "", "", "", "", false, err
+	}
+	pSub := e.cfg.ProposalStore.ProposalsSubdir
+	if pSub == "" {
+		pSub = "proposals"
+	}
+	eSub := e.cfg.ProposalStore.EvidenceSubdir
+	if eSub == "" {
+		eSub = "evidence"
+	}
+	sSub := e.cfg.ProposalStore.SnapshotsSubdir
+	if sSub == "" {
+		sSub = "snapshots"
+	}
+	return base, filepath.Join(base, pSub), filepath.Join(base, eSub), filepath.Join(base, sSub), true, nil
+}
+
+// writeProposalMarkdown writes/updates proposals/<id>.md atomically when proposal_store is configured.
+func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
+	_, propDir, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return "", err
+	}
+	if err := os.MkdirAll(propDir, 0o755); err != nil {
+		return "", fmt.Errorf("create proposals dir: %w", err)
+	}
+
+	fmKind := p.ChangeKind
+	if fmKind == "" {
+		fmKind = p.Kind
+	}
+	rootID := ""
+	if parts := strings.SplitN(p.TargetRef, ":", 2); len(parts) == 2 {
+		rootID = parts[0]
+	}
+	fm := proposalFrontmatter{
+		ID:         p.ProposalID,
+		Kind:       fmKind,
+		RiskClass:  p.RiskClass,
+		TargetPath: p.TargetPath,
+		TargetRef:  p.TargetRef,
+		RootID:     rootID,
+		Scope:      p.Scope,
+		BaseSHA:    p.BaseSHA,
+		PatchRev:   max(p.PatchRev, 1),
+		Signature:  p.Signature,
+		Status:     p.Status,
+		Created:    p.CreatedAt,
+	}
+	if fm.Signature == "" {
+		fm.Signature = p.Summary
+	}
+
+	fmBytes, err := yaml.Marshal(fm)
+	if err != nil {
+		return "", err
+	}
+
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.Write(fmBytes)
+	b.WriteString("---\n\n")
+	b.WriteString("## Problem\n\n")
+	if strings.TrimSpace(p.Rationale) != "" {
+		b.WriteString(strings.TrimSpace(p.Rationale))
+	} else {
+		b.WriteString(strings.TrimSpace(p.Summary))
+	}
+	b.WriteString("\n\n")
+
+	b.WriteString(fmt.Sprintf("## Patch (rev %d)\n\n", max(p.PatchRev, 1)))
+	if patch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(patch) != "" {
+		b.WriteString("```diff\n")
+		b.WriteString(strings.TrimRight(patch, "\n"))
+		b.WriteString("\n```\n\n")
+	} else {
+		b.WriteString("_(no patch body)_\n\n")
+	}
+
+	b.WriteString("## Discussion\n\n")
+	for _, note := range p.Discussion {
+		b.WriteString(fmt.Sprintf("- [%s] (%s): %s\n", note.Timestamp, note.Actor, note.Body))
+	}
+
+	dest := filepath.Join(propDir, sanitizeFilePart(p.ProposalID)+".md")
+	if err := atomicWriteFile(dest, []byte(b.String()), 0o644); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+// writeEvidenceMarkdown writes one immutable per-session evidence file:
+// <evidence_dir>/<proposal_id>/<root_conv_id>--<task_id>--<kind>.md.
+func (e *CoreEngine) writeEvidenceMarkdown(ev memory.ProposalEvidence, counterPatch string) (string, error) {
+	_, _, evDir, _, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return "", err
+	}
+	dir := filepath.Join(evDir, sanitizeFilePart(ev.ProposalID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create evidence dir: %w", err)
+	}
+
+	fm := evidenceFrontmatter{
+		ProposalID:    ev.ProposalID,
+		Kind:          ev.Kind,
+		PatchRev:      max(ev.PatchRev, 1),
+		RootConvID:    ev.RootConvID,
+		TaskID:        ev.TaskID,
+		TaskType:      ev.TaskType,
+		Identity:      ev.Identity,
+		ObjectionType: ev.ObjectionType,
+		Created:       ev.CreatedAt,
+	}
+	fmBytes, err := yaml.Marshal(fm)
+	if err != nil {
+		return "", err
+	}
+
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.Write(fmBytes)
+	b.WriteString("---\n\n")
+	if strings.TrimSpace(ev.Note) != "" {
+		b.WriteString(strings.TrimSpace(ev.Note))
+		b.WriteString("\n")
+	}
+	if strings.TrimSpace(counterPatch) != "" {
+		b.WriteString("\n```diff\n")
+		b.WriteString(strings.TrimRight(counterPatch, "\n"))
+		b.WriteString("\n```\n")
+	}
+
+	fileName := fmt.Sprintf("%s--%s--%s.md",
+		sanitizeFilePart(ev.RootConvID),
+		sanitizeFilePart(ev.TaskID),
+		sanitizeFilePart(ev.Kind),
+	)
+	dest := filepath.Join(dir, fileName)
+	if err := atomicWriteFile(dest, []byte(b.String()), 0o644); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) {
+	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return "", err
+	}
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		return "", fmt.Errorf("create snapshots dir: %w", err)
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	dest := filepath.Join(snapDir, sanitizeFilePart(snap.ProposalID)+".json")
+	if err := atomicWriteFile(dest, data, 0o644); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+func (e *CoreEngine) loadSnapshotMirror(proposalID string) (*fileSnapshotDisk, error) {
+	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return nil, nil
+	}
+	p := filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var snap fileSnapshotDisk
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+// syncProposalsFromMarkdown ingests Markdown proposals, per-session evidence
+// files, and mirrored snapshots from proposal_store into local SQLite.
+// Designed to be idempotent and safe after dropping and rebuilding memory.db.
+func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir string) (syncedProposals, syncedEvidence int, err error) {
+	_, propDir, evDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !enabled {
+		return 0, 0, nil
+	}
+
+	// Determine a default quorum/write root for proposals that specify target_path without root_id.
+	defaultRootID := e.defaultQuorumRootID(ctx)
+
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Ingest proposals/<id>.md
+	if entries, rerr := os.ReadDir(propDir); rerr == nil {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
+				continue
+			}
+			fullPath := filepath.Join(propDir, entry.Name())
+			p, perr := parseProposalMarkdown(fullPath, defaultRootID, e.nowRFC3339())
+			if perr != nil {
+				return 0, 0, fmt.Errorf("parse proposal %q: %w", fullPath, perr)
+			}
+
+			// Preserve existing resolved metadata if already present in SQLite and frontmatter doesn't override.
+			var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote string
+			_ = tx.QueryRowContext(ctx, `
+				SELECT status, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,'')
+				FROM proposals WHERE proposal_id = ?`, p.ProposalID).Scan(
+				&existingStatus, &existingSnap, &existingResAt, &existingResBy, &existingResNote,
+			)
+			if p.Status == "" {
+				if existingStatus != "" {
+					p.Status = existingStatus
+				} else {
+					p.Status = "pending"
+				}
+			}
+			if p.SnapshotID == "" {
+				p.SnapshotID = existingSnap
+			}
+
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO proposals (
+					proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
+					base_sha, patch_rev, signature, summary, rationale, payload_json,
+					evidence_ids_json, discussion_json, snapshot_id, status, created_at,
+					resolved_at, resolved_by, resolution_note
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
+				ON CONFLICT(proposal_id) DO UPDATE SET
+					kind = excluded.kind,
+					change_kind = excluded.change_kind,
+					risk_class = excluded.risk_class,
+					scope = excluded.scope,
+					target_ref = excluded.target_ref,
+					target_path = excluded.target_path,
+					base_sha = excluded.base_sha,
+					patch_rev = excluded.patch_rev,
+					signature = excluded.signature,
+					summary = excluded.summary,
+					rationale = excluded.rationale,
+					payload_json = excluded.payload_json,
+					discussion_json = excluded.discussion_json,
+					status = excluded.status`,
+				p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
+				p.BaseSHA, max(p.PatchRev, 1), p.Signature, p.Summary, p.Rationale,
+				marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
+				marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedAt,
+				existingResAt, existingResBy, existingResNote,
+			)
+			if err != nil {
+				return 0, 0, fmt.Errorf("upsert proposal %q: %w", p.ProposalID, err)
+			}
+			syncedProposals++
+		}
+	}
+
+	// 2. Ingest evidence/<proposal_id>/*.md (replacing per-proposal evidence cleanly from SoT).
+	if propDirs, rerr := os.ReadDir(evDir); rerr == nil {
+		for _, pd := range propDirs {
+			if !pd.IsDir() {
+				continue
+			}
+			sub := filepath.Join(evDir, pd.Name())
+			files, ferr := os.ReadDir(sub)
+			if ferr != nil {
+				continue
+			}
+			sort.Slice(files, func(i, j int) bool { return files[i].Name() < files[j].Name() })
+			for _, f := range files {
+				if f.IsDir() || !strings.HasSuffix(strings.ToLower(f.Name()), ".md") {
+					continue
+				}
+				fullPath := filepath.Join(sub, f.Name())
+				ev, eerr := parseEvidenceMarkdown(fullPath, pd.Name(), e.nowRFC3339())
+				if eerr != nil {
+					return 0, 0, fmt.Errorf("parse evidence %q: %w", fullPath, eerr)
+				}
+				// Only ingest if the referenced proposal exists.
+				var exists int
+				_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM proposals WHERE proposal_id = ?`, ev.ProposalID).Scan(&exists)
+				if exists == 0 {
+					continue
+				}
+
+				_, err := tx.ExecContext(ctx, `
+					INSERT INTO proposal_evidence (
+						evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
+						task_type, identity, objection_type, note, source_file, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(proposal_id, root_conv_id, task_id, kind) DO UPDATE SET
+						patch_rev = excluded.patch_rev,
+						task_type = excluded.task_type,
+						identity = excluded.identity,
+						objection_type = excluded.objection_type,
+						note = excluded.note,
+						source_file = excluded.source_file,
+						created_at = excluded.created_at`,
+					e.newID("evi"), ev.ProposalID, ev.Kind, max(ev.PatchRev, 1), ev.RootConvID, ev.TaskID,
+					ev.TaskType, ev.Identity, ev.ObjectionType, ev.Note, fullPath, ev.CreatedAt,
+				)
+				if err != nil {
+					return 0, 0, fmt.Errorf("upsert evidence %q: %w", fullPath, err)
+				}
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE proposals
+					SET last_evidence_at = CASE WHEN last_evidence_at IS NULL OR last_evidence_at < ? THEN ? ELSE last_evidence_at END
+					WHERE proposal_id = ?`,
+					ev.CreatedAt, ev.CreatedAt, ev.ProposalID,
+				)
+				syncedEvidence++
+			}
+		}
+	}
+
+	// 3. Ingest mirrored snapshots/<proposal_id>.json so revert survives DB rebuild.
+	if snapFiles, rerr := os.ReadDir(snapDir); rerr == nil {
+		for _, sf := range snapFiles {
+			if sf.IsDir() || !strings.HasSuffix(strings.ToLower(sf.Name()), ".json") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(snapDir, sf.Name()))
+			if err != nil {
+				continue
+			}
+			var snap fileSnapshotDisk
+			if err := json.Unmarshal(data, &snap); err != nil || snap.ProposalID == "" {
+				continue
+			}
+			var exists int
+			_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM proposals WHERE proposal_id = ?`, snap.ProposalID).Scan(&exists)
+			if exists == 0 {
+				continue
+			}
+			preBytes, _ := base64.StdEncoding.DecodeString(snap.PreContentB64)
+			if preBytes == nil {
+				preBytes = []byte{}
+			}
+			existedInt := 0
+			if snap.Existed {
+				existedInt = 1
+			}
+			_, _ = tx.ExecContext(ctx, `
+				INSERT INTO file_snapshots (snapshot_id, proposal_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(snapshot_id) DO NOTHING`,
+				snap.SnapshotID, snap.ProposalID, snap.RootID, snap.RelPath, existedInt,
+				snap.PreSHA, snap.PostSHA, preBytes, snap.CreatedAt,
+			)
+			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, snap.SnapshotID, snap.ProposalID)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return syncedProposals, syncedEvidence, nil
+}
+
+func (e *CoreEngine) defaultQuorumRootID(ctx context.Context) string {
+	var id string
+	_ = e.handles.RO.QueryRowContext(ctx, `
+		SELECT root_id FROM knowledge_roots
+		WHERE status = 'active' AND promotion_policy = 'quorum'
+		ORDER BY root_id ASC LIMIT 1`).Scan(&id)
+	if id != "" {
+		return id
+	}
+	_ = e.handles.RO.QueryRowContext(ctx, `
+		SELECT root_id FROM knowledge_roots
+		WHERE status = 'active' AND access_mode IN ('write_target', 'read_write')
+		ORDER BY root_id ASC LIMIT 1`).Scan(&id)
+	return id
+}
+
+func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Proposal, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return memory.Proposal{}, err
+	}
+	fmRaw, body := splitMarkdownFrontmatter(string(raw))
+	var fm proposalFrontmatter
+	if fmRaw != "" {
+		if err := yaml.Unmarshal([]byte(fmRaw), &fm); err != nil {
+			return memory.Proposal{}, fmt.Errorf("frontmatter yaml: %w", err)
+		}
+	}
+
+	id := strings.TrimSpace(fm.ID)
+	if id == "" {
+		id = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	}
+
+	propKind := "file_patch"
+	changeKind := strings.ToLower(strings.TrimSpace(fm.Kind))
+	switch changeKind {
+	case "add", "modify", "delete":
+		propKind = "file_patch"
+	case "promote_to_target", "merge_memories", "retire_source", "flag_suspect", "custom":
+		propKind = changeKind
+		changeKind = ""
+	case "":
+		changeKind = "modify"
+	}
+
+	targetPath := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(fm.TargetPath), "./"))
+	targetRef := strings.TrimSpace(fm.TargetRef)
+	if targetRef == "" {
+		rootID := strings.TrimSpace(fm.RootID)
+		if rootID == "" {
+			rootID = defaultRootID
+		}
+		if rootID != "" && targetPath != "" {
+			targetRef = rootID + ":" + targetPath
+		} else {
+			targetRef = targetPath
+		}
+	} else if targetPath == "" {
+		if parts := strings.SplitN(targetRef, ":", 2); len(parts) == 2 {
+			targetPath = parts[1]
+		}
+	}
+
+	scope := strings.TrimSpace(fm.Scope)
+	if scope == "" {
+		if targetPath != "" {
+			scope = "path:" + filepath.ToSlash(filepath.Dir(targetPath))
+		} else {
+			scope = "global"
+		}
+	}
+
+	patchRev := fm.PatchRev
+	if patchRev <= 0 {
+		patchRev = 1
+	}
+	created := strings.TrimSpace(fm.Created)
+	if created == "" {
+		created = fallbackNow
+	}
+
+	problemSec, patchSec, discSec := parseProposalBodySections(body)
+	patchText := extractFirstFencedBlock(patchSec)
+	summary := strings.TrimSpace(fm.Signature)
+	if summary == "" {
+		summary = firstNonEmptyLine(problemSec)
+	}
+	if summary == "" {
+		summary = id
+	}
+
+	payload := map[string]any{
+		"source_file": path,
+	}
+	if patchText != "" {
+		payload["patch"] = patchText
+	}
+
+	return memory.Proposal{
+		ProposalID: id,
+		Kind:       propKind,
+		ChangeKind: changeKind,
+		RiskClass:  strings.TrimSpace(fm.RiskClass),
+		Scope:      scope,
+		TargetRef:  targetRef,
+		TargetPath: targetPath,
+		BaseSHA:    strings.TrimSpace(fm.BaseSHA),
+		PatchRev:   patchRev,
+		Signature:  strings.TrimSpace(fm.Signature),
+		Summary:    summary,
+		Rationale:  strings.TrimSpace(problemSec),
+		Payload:    payload,
+		Discussion: parseDiscussionLines(discSec),
+		Status:     strings.TrimSpace(fm.Status),
+		CreatedAt:  created,
+	}, nil
+}
+
+func parseEvidenceMarkdown(path, fallbackProposalID, fallbackNow string) (memory.ProposalEvidence, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return memory.ProposalEvidence{}, err
+	}
+	fmRaw, body := splitMarkdownFrontmatter(string(raw))
+	var fm evidenceFrontmatter
+	if fmRaw != "" {
+		if err := yaml.Unmarshal([]byte(fmRaw), &fm); err != nil {
+			return memory.ProposalEvidence{}, fmt.Errorf("evidence frontmatter yaml: %w", err)
+		}
+	}
+
+	propID := strings.TrimSpace(fm.ProposalID)
+	if propID == "" {
+		propID = fallbackProposalID
+	}
+	kind := strings.ToLower(strings.TrimSpace(fm.Kind))
+	if kind == "" {
+		return memory.ProposalEvidence{}, fmt.Errorf("evidence file missing kind")
+	}
+	if strings.TrimSpace(fm.RootConvID) == "" || strings.TrimSpace(fm.TaskID) == "" {
+		return memory.ProposalEvidence{}, fmt.Errorf("evidence file missing root_conv_id or task_id")
+	}
+	patchRev := fm.PatchRev
+	if patchRev <= 0 {
+		patchRev = 1
+	}
+	created := strings.TrimSpace(fm.Created)
+	if created == "" {
+		created = fallbackNow
+	}
+
+	return memory.ProposalEvidence{
+		ProposalID:    propID,
+		Kind:          kind,
+		PatchRev:      patchRev,
+		RootConvID:    strings.TrimSpace(fm.RootConvID),
+		TaskID:        strings.TrimSpace(fm.TaskID),
+		TaskType:      strings.TrimSpace(fm.TaskType),
+		Identity:      strings.TrimSpace(fm.Identity),
+		ObjectionType: strings.ToLower(strings.TrimSpace(fm.ObjectionType)),
+		Note:          strings.TrimSpace(body),
+		SourceFile:    path,
+		CreatedAt:     created,
+	}, nil
+}
+
+func splitMarkdownFrontmatter(s string) (fm, body string) {
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	if !strings.HasPrefix(norm, "---\n") {
+		return "", norm
+	}
+	rest := strings.TrimPrefix(norm, "---\n")
+	idx := strings.Index(rest, "\n---")
+	if idx < 0 {
+		return "", norm
+	}
+	after := rest[idx+4:]
+	after = strings.TrimPrefix(after, "\n")
+	return rest[:idx], after
+}
+
+func parseProposalBodySections(body string) (problem, patchSec, discussion string) {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	cur := "problem"
+	var probLines, patchLines, discLines []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "## problem") {
+			cur = "problem"
+			continue
+		}
+		if strings.HasPrefix(lower, "## patch") {
+			cur = "patch"
+			continue
+		}
+		if strings.HasPrefix(lower, "## discussion") {
+			cur = "discussion"
+			continue
+		}
+		switch cur {
+		case "problem":
+			probLines = append(probLines, line)
+		case "patch":
+			patchLines = append(patchLines, line)
+		case "discussion":
+			discLines = append(discLines, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(probLines, "\n")),
+		strings.TrimSpace(strings.Join(patchLines, "\n")),
+		strings.TrimSpace(strings.Join(discLines, "\n"))
+}
+
+func extractFirstFencedBlock(sec string) string {
+	lines := strings.Split(strings.ReplaceAll(sec, "\r\n", "\n"), "\n")
+	inFence := false
+	var block []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = true
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") {
+			break
+		}
+		block = append(block, line)
+	}
+	if len(block) == 0 {
+		return ""
+	}
+	return strings.Join(block, "\n") + "\n"
+}
+
+func parseDiscussionLines(sec string) []memory.DiscussionNote {
+	if strings.TrimSpace(sec) == "" {
+		return nil
+	}
+	var out []memory.DiscussionNote
+	for _, line := range strings.Split(sec, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		t = strings.TrimPrefix(t, "- ")
+		out = append(out, memory.DiscussionNote{Body: t})
+	}
+	return out
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".sidera-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}

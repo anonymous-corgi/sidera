@@ -12,9 +12,9 @@ Follow progressive disclosure:
 1. Start a new context with sidera_catalog (L0 map) to see active scopes, scan_roots (read-only), write_roots (writable), indexed skills/knowledge, and registered external/task tables.
 2. Call sidera_recall (L1/L2) to retrieve ranked memories, matching skills/docs, and external/task tables in one shot.
 3. Call sidera_record to store lessons/facts using 4-way admission (ADD, REINFORCE, SUPERSEDE, NOOP), override feedback, pin/unpin, or archive/restore.
-4. Call sidera_discover to presaturate workspaces, index new files, check drift, or register self-managed/external tables (e.g. task-specific SQLite/CSV files or n8n Data Tables) so future sessions remember them.
-5. In a Maintenance Conversation Session, call sidera_reflect (read-only diagnose) to inspect stale memories, duplicates, override suspects, promotion clusters, dormant sources, and file drift; use mode="propose" for high-impact changes.
-6. Only call sidera_resolve when the user explicitly approves or rejects a pending proposal.`
+4. Call sidera_discover to presaturate workspaces, index new files, check drift (including untracked files and manifest.json), sync Markdown proposal_store files into local SQLite, or register external/self-managed task tables.
+5. Call sidera_reflect to pull read-only Maintenance diagnostics (mode="diagnose"), manage proposal-level 4-way admission (mode="propose"), or record independent typed session evidence (mode="evidence").
+6. sidera_resolve executes governed proposal transitions for three valid actors: (a) Human operator, (b) Guardian maintenance agent session within root policy bounds, or (c) Deterministic quorum settlement (mode="settle_quorum"). Also supports one-step rollback via decision="revert".`
 
 // Options configures the thin MCP server adapter.
 type Options struct {
@@ -27,7 +27,7 @@ type Options struct {
 func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	ver := opts.Version
 	if ver == "" {
-		ver = "0.1.0"
+		ver = "0.2.0"
 	}
 
 	s := mcp.NewServer(
@@ -42,7 +42,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_catalog",
-		Description: "Read Sidera's L0 knowledge atlas (scopes, scan/write roots, indexed targets, registered external/task tables, pending proposal count) or inspect views: roots, targets, sources, proposals, audit.",
+		Description: "Read Sidera's L0 knowledge atlas (scopes, scan/write roots, indexed targets, registered external/task tables, pending proposals) or inspect views: roots, targets, sources, proposals, evidence, audit.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.CatalogRequest) (*mcp.CallToolResult, memory.CatalogResponse, error) {
 		out, err := eng.Catalog(ctx, in)
 		return nil, out, err
@@ -66,7 +66,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_discover",
-		Description: "Map the host environment: register scan/write roots, run blank-slate presaturate discovery, upsert indexed targets, check file drift, or register self-managed/external task tables (e.g. local SQLite/CSV or n8n Data Tables).",
+		Description: "Map the host environment: register scan/write roots, presaturate directories, upsert targets, check drift (with untracked files & manifest.json), sync Markdown proposals/evidence, or register external/self-managed tables.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.DiscoverRequest) (*mcp.CallToolResult, memory.DiscoverResponse, error) {
 		out, err := eng.Discover(ctx, in)
 		return nil, out, err
@@ -74,7 +74,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_reflect",
-		Description: "Read-only diagnostic worklist for a Maintenance Conversation Session (stale memories, duplicate pairs, override suspects, promotion clusters, dormant sources, file drift), or queue a pending proposal via mode=propose.",
+		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), or independent typed session evidence recording (mode=evidence).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ReflectRequest) (*mcp.CallToolResult, memory.ReflectResponse, error) {
 		out, err := eng.Reflect(ctx, in)
 		return nil, out, err
@@ -83,7 +83,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	if !opts.DisableResolve {
 		mcp.AddTool(s, &mcp.Tool{
 			Name:        "sidera_resolve",
-			Description: "Privileged human/admin approval gate to approve or reject a pending proposal (promoting into write_roots, merging memories, or retiring sources).",
+			Description: "Governance execution gate for Human operators, Guardian background agent sessions, or deterministic quorum settlement (mode=settle_quorum, dry_run). Supports approve, reject, and one-step snapshot revert.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ResolveRequest) (*mcp.CallToolResult, memory.ResolveResponse, error) {
 			out, err := eng.Resolve(ctx, in)
 			return nil, out, err

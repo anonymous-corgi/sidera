@@ -9,7 +9,8 @@ import "context"
 type Engine interface {
 	// Catalog reads the L0 discovery atlas (scopes, scan/write roots, indexed
 	// targets, registered external/task sources, pending proposals) or detailed
-	// metadata views. Strictly read-only.
+	// metadata views (roots, targets, sources, proposals, evidence, audit).
+	// Strictly read-only.
 	Catalog(ctx context.Context, req CatalogRequest) (CatalogResponse, error)
 
 	// Recall retrieves relevant memories (L1 ranked summaries, L2 payloads,
@@ -23,18 +24,19 @@ type Engine interface {
 
 	// Discover updates Sidera's map of the host world: registering scan/write
 	// roots, blank-slate presaturate scans, incremental target indexing, drift
-	// detection, and registering external/self-managed task tables (sources).
+	// detection (including untracked files & manifest.json), syncing Markdown
+	// proposals/evidence into local SQLite, and registering external sources.
 	Discover(ctx context.Context, req DiscoverRequest) (DiscoverResponse, error)
 
 	// Reflect provides a read-only diagnostic worklist for an AI Maintenance
-	// Conversation Session (stale memories, duplicate pairs, override suspects,
-	// promotion candidates, dormant sources, file drift) and lets the session
-	// submit structured pending proposals without mutating host files.
+	// Conversation Session, manages proposal-level 4-way admission (mode="propose"),
+	// and records independent typed session evidence (mode="evidence").
 	Reflect(ctx context.Context, req ReflectRequest) (ReflectResponse, error)
 
-	// Resolve is the privileged human/admin approval gate that approves or
-	// rejects pending proposals (writing to write_roots, merging memories, or
-	// retiring sources) with full audit logging.
+	// Resolve is the governance execution gate supporting three actors:
+	// (1) Human operator, (2) Guardian background agent session within policy
+	// bounds, and (3) Deterministic quorum settlement (mode="settle_quorum").
+	// Also supports one-step rollback via decision="revert" using pre-write snapshots.
 	Resolve(ctx context.Context, req ResolveRequest) (ResolveResponse, error)
 
 	// Close releases underlying database resources.

@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
@@ -28,13 +30,14 @@ var (
 	indexableExts   = map[string]bool{".md": true, ".mdx": true, ".txt": true, ".rst": true, ".yaml": true, ".yml": true, ".toml": true, ".json": true}
 	validAccessMode = map[string]bool{"scan_only": true, "write_target": true, "read_write": true}
 	validRoles      = map[string]bool{"skill": true, "rule": true, "knowledge": true, "memory": true, "domain": true, "reference": true, "custom": true}
-	validPolicies   = map[string]bool{"human_review": true, "pr_only": true, "auto": true, "read_only": true}
+	validPolicies   = map[string]bool{"human_review": true, "pr_only": true, "auto": true, "read_only": true, "quorum": true}
 	validSourceKind = map[string]bool{"sqlite": true, "n8n_table": true, "csv": true, "json": true, "markdown_table": true, "http_api": true, "custom": true}
 )
 
 // Discover implements memory.Engine.Discover: root registration (scan_roots vs
 // write_roots), blank-slate presaturate, incremental target indexing, drift
-// detection, and Path-B external/self-managed table registration.
+// detection (with untracked files & manifest.json), Markdown proposal sync,
+// and Path-B external/self-managed table registration.
 func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	switch mode {
@@ -55,6 +58,16 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		return e.discoverCheckDrift(ctx, req)
 	case "mark_missing":
 		return e.discoverMarkMissing(ctx, req)
+	case "sync_proposals":
+		pCount, eCount, err := e.syncProposalsFromMarkdown(ctx, req.ProposalStoreDir)
+		if err != nil {
+			return memory.DiscoverResponse{}, err
+		}
+		return memory.DiscoverResponse{
+			Status:          "ok",
+			SyncedProposals: pCount,
+			SyncedEvidence:  eCount,
+		}, nil
 	case "register_source":
 		return e.discoverRegisterSource(ctx, req)
 	case "update_source":
@@ -105,7 +118,6 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		return memory.RootEntry{}, fmt.Errorf("invalid promotion_policy %q", policy)
 	}
 
-	// Reuse existing root_id if abs_path is already registered.
 	var existingID string
 	_ = e.handles.RO.QueryRowContext(ctx, `SELECT root_id FROM knowledge_roots WHERE abs_path = ?`, absPath).Scan(&existingID)
 
@@ -118,24 +130,27 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 
 	nowStr := e.nowRFC3339()
 	_, err = e.handles.RW.ExecContext(ctx, `
-		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, origin, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
 		ON CONFLICT(abs_path) DO UPDATE SET
 			access_mode = excluded.access_mode,
 			default_role = excluded.default_role,
 			promotion_policy = excluded.promotion_policy,
+			policy_file = CASE WHEN excluded.policy_file != '' THEN excluded.policy_file ELSE knowledge_roots.policy_file END,
 			status = 'active',
 			updated_at = excluded.updated_at`,
-		rootID, absPath, accessMode, role, policy, origin, nowStr, nowStr,
+		rootID, absPath, accessMode, role, policy, strings.TrimSpace(spec.PolicyFile), origin, nowStr, nowStr,
 	)
 	if err != nil {
 		return memory.RootEntry{}, fmt.Errorf("upsert knowledge_root: %w", err)
 	}
 
 	_ = e.logAudit(ctx, e.handles.RW, "root.register", "root", rootID, actor, nil, map[string]any{
-		"abs_path":    absPath,
-		"access_mode": accessMode,
-		"origin":      origin,
+		"abs_path":         absPath,
+		"access_mode":      accessMode,
+		"promotion_policy": policy,
+		"policy_file":      spec.PolicyFile,
+		"origin":           origin,
 	})
 
 	return e.getRootByID(ctx, rootID)
@@ -144,9 +159,9 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 func (e *CoreEngine) getRootByID(ctx context.Context, rootID string) (memory.RootEntry, error) {
 	var r memory.RootEntry
 	err := e.handles.RO.QueryRowContext(ctx, `
-		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, origin, status, created_at, updated_at
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at
 		FROM knowledge_roots WHERE root_id = ?`, rootID).Scan(
-		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
+		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		return r, fmt.Errorf("load root %q: %w", rootID, err)
@@ -178,11 +193,7 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			return memory.DiscoverResponse{}, err
 		}
 		roots = append(roots, scanRoots...)
-		for _, wr := range writeRoots {
-			if wr.AccessMode == "read_write" || wr.AccessMode == "write_target" {
-				roots = append(roots, wr)
-			}
-		}
+		roots = append(roots, writeRoots...)
 	}
 
 	maxDepth := req.MaxDepth
@@ -242,7 +253,6 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 				return nil
 			}
 
-			// Enforce symlink confinement.
 			confined, err := confinedPath(root.AbsPath, rel, false)
 			if err != nil {
 				return nil
@@ -411,23 +421,84 @@ func (e *CoreEngine) upsertTargetRow(
 	}, nil
 }
 
+type manifestEntry struct {
+	RootID  string `json:"root_id"`
+	RelPath string `json:"rel_path"`
+	SHA256  string `json:"sha256"`
+	Role    string `json:"role,omitempty"`
+	Scope   string `json:"scope,omitempty"`
+	Status  string `json:"status"` // tracked | modified | missing | untracked
+}
+
+type manifestDoc struct {
+	GeneratedAt string          `json:"generated_at"`
+	Entries     []manifestEntry `json:"entries"`
+}
+
 func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
-	drift, err := e.computeDrift(ctx, req.RootID, req.Scope, true)
+	maxDepth := req.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = 5
+	}
+	drift, entries, err := e.computeDriftDetailed(ctx, req.RootID, req.Scope, true, req.IncludeUntracked, maxDepth, req.IgnoreGlobs)
 	if err != nil {
 		return memory.DiscoverResponse{}, err
 	}
+
+	manifestOut := strings.TrimSpace(req.ManifestPath)
+	if manifestOut == "" {
+		manifestOut = strings.TrimSpace(e.cfg.ProposalStore.ManifestPath)
+	}
+	var writtenManifest string
+	if manifestOut != "" {
+		exp, err := config.ExpandPath(manifestOut)
+		if err != nil {
+			return memory.DiscoverResponse{}, fmt.Errorf("expand manifest_path: %w", err)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].RootID != entries[j].RootID {
+				return entries[i].RootID < entries[j].RootID
+			}
+			return entries[i].RelPath < entries[j].RelPath
+		})
+		doc := manifestDoc{
+			GeneratedAt: e.nowRFC3339(),
+			Entries:     entries,
+		}
+		data, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return memory.DiscoverResponse{}, err
+		}
+		if err := atomicWriteFile(exp, append(data, '\n'), 0o644); err != nil {
+			return memory.DiscoverResponse{}, fmt.Errorf("write manifest.json: %w", err)
+		}
+		writtenManifest = exp
+	}
+
 	return memory.DiscoverResponse{
 		Status:       "ok",
 		DriftedCount: len(drift),
 		Drift:        drift,
+		ManifestPath: writtenManifest,
 	}, nil
 }
 
 // computeDrift compares stored target hashes against disk. When markMissing is
 // false, it is strictly read-only (used by Reflect).
 func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix string, markMissing bool) ([]memory.DriftItem, error) {
+	drift, _, err := e.computeDriftDetailed(ctx, rootID, scopePrefix, markMissing, true, 5, nil)
+	return drift, err
+}
+
+func (e *CoreEngine) computeDriftDetailed(
+	ctx context.Context,
+	rootID, scopePrefix string,
+	markMissing, includeUntracked bool,
+	maxDepth int,
+	ignoreGlobs []string,
+) ([]memory.DriftItem, []manifestEntry, error) {
 	query := `
-		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.scope, t.content_hash
+		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.role, t.scope, t.content_hash
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
 		WHERE t.status = 'active'`
@@ -439,18 +510,20 @@ func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix strin
 
 	rows, err := e.handles.RO.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	type row struct {
-		targetID, rootID, relPath, rootAbs, scope, hash string
+		targetID, rootID, relPath, rootAbs, role, scope, hash string
 	}
 	var targets []row
+	trackedSet := make(map[string]bool)
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.scope, &r.hash); err != nil {
+		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.role, &r.scope, &r.hash); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
+		trackedSet[r.rootID+"::"+filepath.ToSlash(r.relPath)] = true
 		if scopePrefixMatch(r.scope, scopePrefix) {
 			targets = append(targets, r)
 		}
@@ -458,7 +531,9 @@ func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix strin
 	rows.Close()
 
 	var drift []memory.DriftItem
+	var manifest []manifestEntry
 	nowStr := e.nowRFC3339()
+
 	for _, t := range targets {
 		confined, err := confinedPath(t.rootAbs, t.relPath, false)
 		if err != nil {
@@ -469,6 +544,9 @@ func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix strin
 					RelPath:  t.relPath,
 					Kind:     "missing",
 					OldHash:  t.hash,
+				})
+				manifest = append(manifest, manifestEntry{
+					RootID: t.rootID, RelPath: t.relPath, SHA256: t.hash, Role: t.role, Scope: t.scope, Status: "missing",
 				})
 				if markMissing {
 					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
@@ -486,14 +564,16 @@ func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix strin
 					Kind:     "missing",
 					OldHash:  t.hash,
 				})
+				manifest = append(manifest, manifestEntry{
+					RootID: t.rootID, RelPath: t.relPath, SHA256: t.hash, Role: t.role, Scope: t.scope, Status: "missing",
+				})
 				if markMissing {
 					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
 				}
 			}
 			continue
 		}
-		sum := sha256.Sum256(data)
-		newHash := hex.EncodeToString(sum[:])
+		newHash := sha256Hex(data)
 		if newHash != t.hash {
 			drift = append(drift, memory.DriftItem{
 				TargetID: t.targetID,
@@ -503,9 +583,103 @@ func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix strin
 				OldHash:  t.hash,
 				NewHash:  newHash,
 			})
+			manifest = append(manifest, manifestEntry{
+				RootID: t.rootID, RelPath: t.relPath, SHA256: newHash, Role: t.role, Scope: t.scope, Status: "modified",
+			})
+		} else {
+			manifest = append(manifest, manifestEntry{
+				RootID: t.rootID, RelPath: t.relPath, SHA256: newHash, Role: t.role, Scope: t.scope, Status: "tracked",
+			})
 		}
 	}
-	return drift, nil
+
+	// Scan active roots for untracked indexable files when requested.
+	if includeUntracked {
+		var roots []memory.RootEntry
+		if rootID != "" {
+			if r, err := e.getRootByID(ctx, rootID); err == nil {
+				roots = append(roots, r)
+			}
+		} else {
+			sr, wr, err := e.listRoots(ctx, false)
+			if err == nil {
+				roots = append(roots, sr...)
+				roots = append(roots, wr...)
+			}
+		}
+
+		for _, root := range roots {
+			info, err := os.Stat(root.AbsPath)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			_ = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil || path == root.AbsPath {
+					return nil
+				}
+				rel, err := filepath.Rel(root.AbsPath, path)
+				if err != nil {
+					return nil
+				}
+				relSlash := filepath.ToSlash(rel)
+				depth := strings.Count(relSlash, "/") + 1
+				if d.IsDir() {
+					if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > maxDepth {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if depth > maxDepth || skipFileNames[d.Name()] || strings.HasPrefix(d.Name(), ".") {
+					return nil
+				}
+				for _, pat := range ignoreGlobs {
+					if ok, _ := filepath.Match(pat, d.Name()); ok {
+						return nil
+					}
+					if ok, _ := filepath.Match(pat, relSlash); ok {
+						return nil
+					}
+				}
+				ext := strings.ToLower(filepath.Ext(d.Name()))
+				if !indexableExts[ext] {
+					return nil
+				}
+				fi, err := d.Info()
+				if err != nil || fi.Size() > maxIndexedFileBytes || !fi.Mode().IsRegular() {
+					return nil
+				}
+				if trackedSet[root.RootID+"::"+relSlash] {
+					return nil
+				}
+				confined, err := confinedPath(root.AbsPath, rel, false)
+				if err != nil {
+					return nil
+				}
+				data, err := os.ReadFile(confined)
+				if err != nil {
+					return nil
+				}
+				h := sha256Hex(data)
+				drift = append(drift, memory.DriftItem{
+					RootID:  root.RootID,
+					RelPath: relSlash,
+					Kind:    "untracked",
+					NewHash: h,
+				})
+				manifest = append(manifest, manifestEntry{
+					RootID:  root.RootID,
+					RelPath: relSlash,
+					SHA256:  h,
+					Role:    inferGenericRole(relSlash, root.DefaultRole),
+					Scope:   deriveScope(root.RootID, relSlash),
+					Status:  "untracked",
+				})
+				return nil
+			})
+		}
+	}
+
+	return drift, manifest, nil
 }
 
 func (e *CoreEngine) discoverMarkMissing(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
@@ -747,8 +921,6 @@ func validateSourceSpec(s *memory.SourceSpec) error {
 	return nil
 }
 
-// resolveRootPath expands ~, resolves to absolute path, and resolves symlinks
-// on the path (or on its existing parent if not created yet).
 func resolveRootPath(raw string) (string, error) {
 	abs, err := config.ExpandPath(raw)
 	if err != nil {
@@ -757,7 +929,6 @@ func resolveRootPath(raw string) (string, error) {
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(real), nil
 	}
-	// Resolve existing ancestor if directory doesn't exist yet.
 	parent := filepath.Dir(abs)
 	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
 		return filepath.Clean(filepath.Join(realParent, filepath.Base(abs))), nil
@@ -765,8 +936,6 @@ func resolveRootPath(raw string) (string, error) {
 	return abs, nil
 }
 
-// confinedPath resolves relPath under rootAbs and guarantees no path traversal
-// or symlink escape outside rootAbs.
 func confinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
 	if strings.TrimSpace(relPath) == "" {
 		return "", fmt.Errorf("empty rel_path")
@@ -796,7 +965,6 @@ func confinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
 		if !allowMissing || !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		// Walk up to the nearest existing ancestor and verify it stays inside rootReal.
 		cur := filepath.Dir(joined)
 		var tail []string
 		tail = append(tail, filepath.Base(joined))
@@ -869,8 +1037,7 @@ func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, 
 	if err != nil {
 		return parsedFileMeta{}, "", err
 	}
-	sum := sha256.Sum256(data)
-	hashHex := hex.EncodeToString(sum[:])
+	hashHex := sha256Hex(data)
 
 	meta := parsedFileMeta{
 		Role: inferGenericRole(relPath, defaultRole),
@@ -879,7 +1046,6 @@ func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, 
 	body := string(data)
 	hasFrontmatterSummary := false
 
-	// Parse optional YAML frontmatter (`--- ... ---`).
 	if strings.HasPrefix(body, "---\n") || strings.HasPrefix(body, "---\r\n") {
 		rest := strings.TrimPrefix(body, "---\r\n")
 		rest = strings.TrimPrefix(rest, "---\n")
@@ -919,7 +1085,6 @@ func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, 
 		}
 	}
 
-	// Scan lines for heading and preview snippet.
 	sc := bufio.NewScanner(strings.NewReader(body))
 	var previewLines []string
 	for sc.Scan() {
@@ -956,7 +1121,6 @@ func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, 
 	return meta, hashHex, nil
 }
 
-// inferGenericRole uses only open-source standard filenames (zero personal paths).
 func inferGenericRole(relPath, defaultRole string) string {
 	base := strings.ToUpper(filepath.Base(relPath))
 	switch base {
