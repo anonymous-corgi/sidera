@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -45,7 +45,7 @@ func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Han
 			return nil, err
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+	if err := fsutil.EnsureDir(filepath.Dir(absPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 

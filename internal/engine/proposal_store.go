@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 	"gopkg.in/yaml.v3"
 )
@@ -106,7 +107,7 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 	if err != nil || !enabled {
 		return "", err
 	}
-	if err := os.MkdirAll(propDir, 0o755); err != nil {
+	if err := fsutil.EnsureDir(propDir, 0o755); err != nil {
 		return "", fmt.Errorf("create proposals dir: %w", err)
 	}
 
@@ -182,7 +183,7 @@ func (e *CoreEngine) writeEvidenceMarkdown(ev memory.ProposalEvidence, counterPa
 		return "", err
 	}
 	dir := filepath.Join(evDir, sanitizeFilePart(ev.ProposalID))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := fsutil.EnsureDir(dir, 0o755); err != nil {
 		return "", fmt.Errorf("create evidence dir: %w", err)
 	}
 
@@ -233,7 +234,7 @@ func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) 
 	if err != nil || !enabled {
 		return "", err
 	}
-	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+	if err := fsutil.EnsureDir(snapDir, 0o755); err != nil {
 		return "", fmt.Errorf("create snapshots dir: %w", err)
 	}
 	data, err := json.MarshalIndent(snap, "", "  ")
@@ -781,34 +782,7 @@ func firstNonEmptyLine(s string) string {
 }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".sidera-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return fsutil.AtomicWriteFile(path, data, perm)
 }
 
 func isUnderDir(parent, target string) bool {

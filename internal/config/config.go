@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"gopkg.in/yaml.v3"
 )
 
@@ -235,20 +236,20 @@ func normalize(cfg *Config) {
 	}
 }
 
-// WriteYAML writes cfg to path, creating parent directories if needed.
+// WriteYAML writes cfg to path atomically, creating parent directories if needed.
 func WriteYAML(path string, cfg Config) error {
 	expanded, err := ExpandPath(path)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(expanded), 0o755); err != nil {
+	if err := fsutil.EnsureDir(filepath.Dir(expanded), 0o755); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshal yaml: %w", err)
 	}
-	return os.WriteFile(expanded, data, 0o644)
+	return fsutil.AtomicWriteFile(expanded, data, 0o644)
 }
 
 // ExpandPath expands a leading "~/" to the current user's home directory and

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
@@ -252,7 +253,7 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 			return "", fmt.Errorf("remove target file: %w", err)
 		}
 	} else {
-		if err := os.MkdirAll(filepath.Dir(confined), 0o755); err != nil {
+		if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
 			return "", fmt.Errorf("create target parent dir: %w", err)
 		}
 		if err := atomicWriteFile(confined, newBytes, 0o644); err != nil {
@@ -381,7 +382,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	}
 
 	if existed {
-		if err := os.MkdirAll(filepath.Dir(confined), 0o755); err != nil {
+		if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
 			return memory.ResolveResponse{}, err
 		}
 		if err := atomicWriteFile(confined, preContent, 0o644); err != nil {
