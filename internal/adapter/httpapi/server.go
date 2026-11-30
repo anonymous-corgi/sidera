@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -104,8 +105,15 @@ func mountVerb[Req, Resp any](
 
 		var req Req
 		if len(strings.TrimSpace(string(body))) > 0 {
-			if err := json.Unmarshal(body, &req); err != nil {
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid JSON: %v", err)})
+				return
+			}
+			var trailing any
+			if err := dec.Decode(&trailing); err != io.EOF {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: trailing data after request body"})
 				return
 			}
 		}

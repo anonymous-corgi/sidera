@@ -554,9 +554,21 @@ var (
 
 // LintPatch runs deterministic checks on added lines and total diff size.
 func LintPatch(pd *ParsedDiff, rawPatch string, maxDiffLines int) []string {
+	return LintPatchWithLimits(pd, rawPatch, maxDiffLines, 0, 0)
+}
+
+// LintPatchWithLimits runs deterministic checks on added lines plus total,
+// added, and removed diff-line ceilings.
+func LintPatchWithLimits(pd *ParsedDiff, rawPatch string, maxDiffLines, maxAddedLines, maxRemovedLines int) []string {
 	var issues []string
 	if pd != nil && maxDiffLines > 0 && pd.DiffLines > maxDiffLines {
 		issues = append(issues, fmt.Sprintf("diff_size: %d changed lines exceeds max_diff_lines (%d)", pd.DiffLines, maxDiffLines))
+	}
+	if pd != nil && maxAddedLines > 0 && pd.AddedLines > maxAddedLines {
+		issues = append(issues, fmt.Sprintf("diff_size: %d added lines exceeds max_added_lines (%d)", pd.AddedLines, maxAddedLines))
+	}
+	if pd != nil && maxRemovedLines > 0 && pd.RemovedLines > maxRemovedLines {
+		issues = append(issues, fmt.Sprintf("diff_size: %d removed lines exceeds max_removed_lines (%d)", pd.RemovedLines, maxRemovedLines))
 	}
 
 	var addedLines []string

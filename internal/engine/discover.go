@@ -59,14 +59,19 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 	case "mark_missing":
 		return e.discoverMarkMissing(ctx, req)
 	case "sync_proposals":
-		pCount, eCount, err := e.syncProposalsFromMarkdown(ctx, req.ProposalStoreDir)
+		pCount, eCount, warnings, err := e.syncProposalsFromMarkdown(ctx, req.ProposalStoreDir)
 		if err != nil {
 			return memory.DiscoverResponse{}, err
+		}
+		var meta map[string]any
+		if len(warnings) > 0 {
+			meta = map[string]any{"warnings": warnings}
 		}
 		return memory.DiscoverResponse{
 			Status:          "ok",
 			SyncedProposals: pCount,
 			SyncedEvidence:  eCount,
+			Meta:            meta,
 		}, nil
 	case "register_source":
 		return e.discoverRegisterSource(ctx, req)
@@ -118,17 +123,90 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		return memory.RootEntry{}, fmt.Errorf("invalid promotion_policy %q", policy)
 	}
 
-	var existingID string
-	_ = e.handles.RO.QueryRowContext(ctx, `SELECT root_id FROM knowledge_roots WHERE abs_path = ?`, absPath).Scan(&existingID)
+	policyFile := strings.TrimSpace(spec.PolicyFile)
 
-	rootID := spec.RootID
-	if existingID != "" {
-		rootID = existingID
+	// Look up existing roots by abs_path AND by requested root_id so we can:
+	// (a) skip no-op writes/audit rows on read-only CLI startup, and
+	// (b) cleanly handle changing a root's path when keeping the same root_id.
+	var byPath memory.RootEntry
+	hasByPath := e.handles.RO.QueryRowContext(ctx, `
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at
+		FROM knowledge_roots WHERE abs_path = ?`, absPath).Scan(
+		&byPath.RootID, &byPath.AbsPath, &byPath.AccessMode, &byPath.DefaultRole,
+		&byPath.PromotionPolicy, &byPath.PolicyFile, &byPath.Origin, &byPath.Status, &byPath.CreatedAt, &byPath.UpdatedAt,
+	) == nil
+
+	reqID := strings.TrimSpace(spec.RootID)
+	var byID memory.RootEntry
+	hasByID := false
+	if reqID != "" {
+		hasByID = e.handles.RO.QueryRowContext(ctx, `
+			SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at
+			FROM knowledge_roots WHERE root_id = ?`, reqID).Scan(
+			&byID.RootID, &byID.AbsPath, &byID.AccessMode, &byID.DefaultRole,
+			&byID.PromotionPolicy, &byID.PolicyFile, &byID.Origin, &byID.Status, &byID.CreatedAt, &byID.UpdatedAt,
+		) == nil
+	}
+
+	if hasByPath && hasByID && byPath.RootID != byID.RootID {
+		return memory.RootEntry{}, fmt.Errorf("root conflict: path %q is already registered under root_id %q while %q points to %q",
+			absPath, byPath.RootID, byID.RootID, byID.AbsPath)
+	}
+
+	// Skip no-op DB writes and redundant root.register audit rows when nothing changed.
+	if hasByPath && (reqID == "" || byPath.RootID == reqID) {
+		effPolicyFile := policyFile
+		if effPolicyFile == "" {
+			effPolicyFile = byPath.PolicyFile
+		}
+		if byPath.AccessMode == accessMode &&
+			byPath.DefaultRole == role &&
+			byPath.PromotionPolicy == policy &&
+			byPath.PolicyFile == effPolicyFile &&
+			byPath.Status == "active" {
+			return byPath, nil
+		}
+	}
+
+	nowStr := e.nowRFC3339()
+
+	// If root_id already exists with a different abs_path (e.g. user relocated
+	// the folder in memory.yaml), update that row's abs_path in place.
+	if hasByID && !hasByPath {
+		effPolicyFile := policyFile
+		if effPolicyFile == "" {
+			effPolicyFile = byID.PolicyFile
+		}
+		_, err = e.handles.RW.ExecContext(ctx, `
+			UPDATE knowledge_roots
+			SET abs_path = ?, access_mode = ?, default_role = ?, promotion_policy = ?,
+			    policy_file = ?, status = 'active', updated_at = ?
+			WHERE root_id = ?`,
+			absPath, accessMode, role, policy, effPolicyFile, nowStr, byID.RootID,
+		)
+		if err != nil {
+			return memory.RootEntry{}, fmt.Errorf("relocate knowledge_root %q: %w", byID.RootID, err)
+		}
+		_ = e.logAudit(ctx, e.handles.RW, "root.register", "root", byID.RootID, actor,
+			map[string]any{"abs_path": byID.AbsPath},
+			map[string]any{
+				"abs_path":         absPath,
+				"access_mode":      accessMode,
+				"promotion_policy": policy,
+				"policy_file":      effPolicyFile,
+				"origin":           origin,
+			},
+		)
+		return e.getRootByID(ctx, byID.RootID)
+	}
+
+	rootID := reqID
+	if hasByPath {
+		rootID = byPath.RootID
 	} else if rootID == "" {
 		rootID = deriveRootID(absPath)
 	}
 
-	nowStr := e.nowRFC3339()
 	_, err = e.handles.RW.ExecContext(ctx, `
 		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
@@ -139,7 +217,7 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 			policy_file = CASE WHEN excluded.policy_file != '' THEN excluded.policy_file ELSE knowledge_roots.policy_file END,
 			status = 'active',
 			updated_at = excluded.updated_at`,
-		rootID, absPath, accessMode, role, policy, strings.TrimSpace(spec.PolicyFile), origin, nowStr, nowStr,
+		rootID, absPath, accessMode, role, policy, policyFile, origin, nowStr, nowStr,
 	)
 	if err != nil {
 		return memory.RootEntry{}, fmt.Errorf("upsert knowledge_root: %w", err)
@@ -149,7 +227,7 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		"abs_path":         absPath,
 		"access_mode":      accessMode,
 		"promotion_policy": policy,
-		"policy_file":      spec.PolicyFile,
+		"policy_file":      policyFile,
 		"origin":           origin,
 	})
 
@@ -498,10 +576,10 @@ func (e *CoreEngine) computeDriftDetailed(
 	ignoreGlobs []string,
 ) ([]memory.DriftItem, []manifestEntry, error) {
 	query := `
-		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.role, t.scope, t.content_hash
+		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.role, t.scope, t.content_hash, t.status
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
-		WHERE t.status = 'active'`
+		WHERE t.status IN ('active', 'missing')`
 	var args []any
 	if rootID != "" {
 		query += ` AND t.root_id = ?`
@@ -513,13 +591,13 @@ func (e *CoreEngine) computeDriftDetailed(
 		return nil, nil, err
 	}
 	type row struct {
-		targetID, rootID, relPath, rootAbs, role, scope, hash string
+		targetID, rootID, relPath, rootAbs, role, scope, hash, status string
 	}
 	var targets []row
 	trackedSet := make(map[string]bool)
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.role, &r.scope, &r.hash); err != nil {
+		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.role, &r.scope, &r.hash, &r.status); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -548,7 +626,7 @@ func (e *CoreEngine) computeDriftDetailed(
 				manifest = append(manifest, manifestEntry{
 					RootID: t.rootID, RelPath: t.relPath, SHA256: t.hash, Role: t.role, Scope: t.scope, Status: "missing",
 				})
-				if markMissing {
+				if markMissing && t.status != "missing" {
 					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
 				}
 			}
@@ -567,11 +645,14 @@ func (e *CoreEngine) computeDriftDetailed(
 				manifest = append(manifest, manifestEntry{
 					RootID: t.rootID, RelPath: t.relPath, SHA256: t.hash, Role: t.role, Scope: t.scope, Status: "missing",
 				})
-				if markMissing {
+				if markMissing && t.status != "missing" {
 					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
 				}
 			}
 			continue
+		}
+		if markMissing && t.status == "missing" {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'active', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
 		}
 		newHash := sha256Hex(data)
 		if newHash != t.hash {
@@ -651,6 +732,10 @@ func (e *CoreEngine) computeDriftDetailed(
 				if trackedSet[root.RootID+"::"+relSlash] {
 					return nil
 				}
+				uScope := deriveScope(root.RootID, relSlash)
+				if !scopePrefixMatch(uScope, scopePrefix) {
+					return nil
+				}
 				confined, err := confinedPath(root.AbsPath, rel, false)
 				if err != nil {
 					return nil
@@ -671,7 +756,7 @@ func (e *CoreEngine) computeDriftDetailed(
 					RelPath: relSlash,
 					SHA256:  h,
 					Role:    inferGenericRole(relSlash, root.DefaultRole),
-					Scope:   deriveScope(root.RootID, relSlash),
+					Scope:   uScope,
 					Status:  "untracked",
 				})
 				return nil
@@ -767,8 +852,25 @@ func (e *CoreEngine) upsertConfigSource(ctx context.Context, s memory.SourceSpec
 	if err := validateSourceSpec(&s); err != nil {
 		return err
 	}
+	fieldSpecJSON := marshalJSONString(s.FieldSpec, "{}")
+	metaJSON := marshalJSONString(s.Meta, "{}")
+
+	// Skip no-op DB writes on startup when the config source is unchanged.
+	var curScope, curKind, curProv, curLoc, curDesc, curWhen, curField, curHint, curMeta string
+	err := e.handles.RO.QueryRowContext(ctx, `
+		SELECT scope, kind, provider, location, description, when_to_use, field_spec_json, access_hint, meta_json
+		FROM source_registry WHERE source_id = ?`, s.SourceID).Scan(
+		&curScope, &curKind, &curProv, &curLoc, &curDesc, &curWhen, &curField, &curHint, &curMeta,
+	)
+	if err == nil &&
+		curScope == s.Scope && curKind == s.Kind && curProv == s.Provider &&
+		curLoc == s.Location && curDesc == s.Description && curWhen == s.WhenToUse &&
+		curField == fieldSpecJSON && curHint == s.AccessHint && curMeta == metaJSON {
+		return nil
+	}
+
 	nowStr := e.nowRFC3339()
-	_, err := e.handles.RW.ExecContext(ctx, `
+	_, err = e.handles.RW.ExecContext(ctx, `
 		INSERT INTO source_registry (
 			source_id, scope, kind, provider, location, description, when_to_use,
 			field_spec_json, access_hint, meta_json, status, created_at, updated_at
@@ -785,7 +887,7 @@ func (e *CoreEngine) upsertConfigSource(ctx context.Context, s memory.SourceSpec
 			meta_json = excluded.meta_json,
 			updated_at = excluded.updated_at`,
 		s.SourceID, s.Scope, s.Kind, s.Provider, s.Location, s.Description, s.WhenToUse,
-		marshalJSONString(s.FieldSpec, "{}"), s.AccessHint, marshalJSONString(s.Meta, "{}"),
+		fieldSpecJSON, s.AccessHint, metaJSON,
 		nowStr, nowStr,
 	)
 	return err

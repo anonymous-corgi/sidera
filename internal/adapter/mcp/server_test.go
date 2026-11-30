@@ -82,6 +82,42 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("unexpected recalled memories: %+v", parsed)
 	}
 
+	// Verify optional fields on ProposalDraft (e.g. SUPERSEDE without scope/target_ref/summary)
+	// and nested EvidenceInput pass MCP JSON Schema validation.
+	addPropRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_reflect",
+		Arguments: map[string]any{
+			"mode": "propose",
+			"proposal": map[string]any{
+				"proposal_id": "P-mcp-schema",
+				"kind":        "custom",
+				"scope":       "project:sidera",
+				"target_ref":  "doc:1",
+				"summary":     "initial proposal",
+			},
+		},
+	})
+	if err != nil || addPropRes.IsError {
+		t.Fatalf("sidera_reflect ADD failed: err=%v res=%+v", err, addPropRes)
+	}
+	supRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_reflect",
+		Arguments: map[string]any{
+			"mode": "propose",
+			"proposal": map[string]any{
+				"decision":           "REINFORCE",
+				"target_proposal_id": "P-mcp-schema",
+				"evidence": map[string]any{
+					"root_conv_id": "conv-mcp",
+					"task_id":      "task-mcp",
+				},
+			},
+		},
+	})
+	if err != nil || supRes.IsError {
+		t.Fatalf("sidera_reflect REINFORCE with partial ProposalDraft/EvidenceInput failed MCP schema: err=%v res=%+v", err, supRes)
+	}
+
 	// Verify DisableResolve hides sidera_resolve.
 	restrictedSrv := mcpadapter.NewServer(eng, mcpadapter.Options{DisableResolve: true})
 	rSrvT, rCliT := mcp.NewInMemoryTransports()

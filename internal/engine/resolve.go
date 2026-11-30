@@ -416,7 +416,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	// Sync Markdown proposal store first so reverting after a DB rebuild still
 	// finds the proposal row and writes status='reverted' back to Markdown.
 	if !req.SkipSync {
-		if _, _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
+		if _, _, _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals before revert: %w", err)
 		}
 	}

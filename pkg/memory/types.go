@@ -286,12 +286,12 @@ type RootSpec struct {
 // SourceSpec registers or updates an external/self-managed table or dataset.
 type SourceSpec struct {
 	SourceID    string         `json:"source_id" jsonschema:"Unique identifier (e.g. clothes_sizing or n8n_email_triage)"`
-	Scope       string         `json:"scope" jsonschema:"Logical scope (e.g. task:shopping, domain:email)"`
-	Kind        string         `json:"kind" jsonschema:"sqlite, n8n_table, csv, json, markdown_table, http_api, or custom"`
+	Scope       string         `json:"scope,omitempty" jsonschema:"Logical scope (e.g. task:shopping, domain:email)"`
+	Kind        string         `json:"kind,omitempty" jsonschema:"sqlite, n8n_table, csv, json, markdown_table, http_api, or custom"`
 	Provider    string         `json:"provider,omitempty" jsonschema:"Owner/creator (e.g. agent, n8n, skill, local)"`
-	Location    string         `json:"location" jsonschema:"Path, external table name, or URI where the data lives"`
-	Description string         `json:"description" jsonschema:"What data is stored in this table/source"`
-	WhenToUse   string         `json:"when_to_use" jsonschema:"Clear trigger guidance telling future agents when to consult this source"`
+	Location    string         `json:"location,omitempty" jsonschema:"Path, external table name, or URI where the data lives"`
+	Description string         `json:"description,omitempty" jsonschema:"What data is stored in this table/source"`
+	WhenToUse   string         `json:"when_to_use,omitempty" jsonschema:"Clear trigger guidance telling future agents when to consult this source"`
 	FieldSpec   map[string]any `json:"field_spec,omitempty" jsonschema:"Column or field schema description"`
 	AccessHint  string         `json:"access_hint,omitempty" jsonschema:"How an agent should read/write this source (CLI, SQL, MCP tool, HTTP)"`
 	Meta        map[string]any `json:"meta,omitempty" jsonschema:"Additional provider metadata"`
@@ -387,12 +387,12 @@ type ProposalDraft struct {
 	Kind             string         `json:"kind,omitempty" jsonschema:"promote_to_target, file_patch, merge_memories, retire_source, flag_suspect, or custom"`
 	ChangeKind       string         `json:"change_kind,omitempty" jsonschema:"File patch kind: add, modify, or delete"`
 	RiskClass        string         `json:"risk_class,omitempty" jsonschema:"Policy risk class (e.g. fact_fix, pitfall, skill, delete, role)"`
-	Scope            string         `json:"scope" jsonschema:"Logical scope"`
-	TargetRef        string         `json:"target_ref" jsonschema:"Target identifier (e.g. root_id:rel_path, source_id, or memory_id)"`
+	Scope            string         `json:"scope,omitempty" jsonschema:"Logical scope (required for ADD unless derived from target_path)"`
+	TargetRef        string         `json:"target_ref,omitempty" jsonschema:"Target identifier (e.g. root_id:rel_path, source_id, or memory_id)"`
 	TargetPath       string         `json:"target_path,omitempty" jsonschema:"Relative target file path (derived from target_ref if omitted)"`
 	BaseSHA          string         `json:"base_sha,omitempty" jsonschema:"SHA-256 of target file when patch was drafted"`
 	Signature        string         `json:"signature,omitempty" jsonschema:"Short dedup signature describing the problem/pattern"`
-	Summary          string         `json:"summary" jsonschema:"One-line description of proposed change"`
+	Summary          string         `json:"summary,omitempty" jsonschema:"One-line description of proposed change"`
 	Rationale        string         `json:"rationale,omitempty" jsonschema:"Problem statement and why this change improves capability"`
 	Patch            string         `json:"patch,omitempty" jsonschema:"Unified diff patch (git diff format: --- / +++ / @@)"`
 	Payload          map[string]any `json:"payload,omitempty" jsonschema:"Structured change payload (e.g. content/append_text, keep_id/supersede_ids)"`
@@ -402,8 +402,8 @@ type ProposalDraft struct {
 
 // EvidenceInput records an independent per-session signal on a proposal.
 type EvidenceInput struct {
-	ProposalID    string `json:"proposal_id" jsonschema:"Proposal ID this evidence applies to"`
-	Kind          string `json:"kind" jsonschema:"hit, verified, failed, or objection"`
+	ProposalID    string `json:"proposal_id,omitempty" jsonschema:"Proposal ID this evidence applies to (optional when nested in ProposalDraft)"`
+	Kind          string `json:"kind,omitempty" jsonschema:"hit, verified, failed, or objection (defaults to hit on REINFORCE)"`
 	PatchRev      int    `json:"patch_rev,omitempty" jsonschema:"Target patch_rev (defaults to proposal's current patch_rev)"`
 	RootConvID    string `json:"root_conv_id" jsonschema:"Root conversation/session identifier for vote independence"`
 	TaskID        string `json:"task_id" jsonschema:"Task identifier for vote independence"`

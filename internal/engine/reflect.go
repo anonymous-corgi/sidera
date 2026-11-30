@@ -746,25 +746,6 @@ func (e *CoreEngine) recordEvidence(ctx context.Context, in memory.EvidenceInput
 		patchRev = prop.PatchRev
 	}
 
-	// Enforce vote independence: UNIQUE(proposal_id, root_conv_id, task_id, kind).
-	var existingID string
-	_ = e.handles.RO.QueryRowContext(ctx, `
-		SELECT evidence_id FROM proposal_evidence
-		WHERE proposal_id = ? AND root_conv_id = ? AND task_id = ? AND kind = ?`,
-		prop.ProposalID, in.RootConvID, in.TaskID, kind,
-	).Scan(&existingID)
-	if existingID != "" {
-		return memory.ReflectResponse{
-			Mode:   "evidence",
-			Status: "duplicate",
-			Action: strings.ToUpper(kind),
-			Meta: map[string]any{
-				"existing_evidence_id": existingID,
-				"hint":                 "Independent evidence already recorded for this (proposal_id, root_conv_id, task_id, kind).",
-			},
-		}, nil
-	}
-
 	nowStr := e.nowRFC3339()
 	ev := memory.ProposalEvidence{
 		EvidenceID:    e.newID("evi"),
@@ -780,11 +761,14 @@ func (e *CoreEngine) recordEvidence(ctx context.Context, in memory.EvidenceInput
 		CreatedAt:     nowStr,
 	}
 
-	mdFile, err := e.writeEvidenceMarkdown(ev, in.CounterPatch)
+	// Compute deterministic Markdown destination path before opening the DB tx
+	// so the immediate DB transaction atomically claims the unique slot BEFORE
+	// writing to disk (eliminating the file-before-DB TOCTOU race).
+	plannedMDFile, mdEnabled, err := e.evidenceMarkdownPath(ev)
 	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("write evidence markdown: %w", err)
+		return memory.ReflectResponse{}, fmt.Errorf("resolve evidence markdown path: %w", err)
 	}
-	ev.SourceFile = mdFile
+	ev.SourceFile = plannedMDFile
 
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
@@ -792,16 +776,34 @@ func (e *CoreEngine) recordEvidence(ctx context.Context, in memory.EvidenceInput
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO proposal_evidence (
 			evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
 			task_type, identity, objection_type, note, source_file, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(proposal_id, patch_rev, root_conv_id, task_id, kind) DO NOTHING`,
 		ev.EvidenceID, ev.ProposalID, ev.Kind, ev.PatchRev, ev.RootConvID, ev.TaskID,
 		ev.TaskType, ev.Identity, ev.ObjectionType, ev.Note, ev.SourceFile, ev.CreatedAt,
 	)
 	if err != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("insert proposal_evidence: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var existingID string
+		_ = tx.QueryRowContext(ctx, `
+			SELECT evidence_id FROM proposal_evidence
+			WHERE proposal_id = ? AND patch_rev = ? AND root_conv_id = ? AND task_id = ? AND kind = ?`,
+			ev.ProposalID, ev.PatchRev, ev.RootConvID, ev.TaskID, ev.Kind,
+		).Scan(&existingID)
+		return memory.ReflectResponse{
+			Mode:   "evidence",
+			Status: "duplicate",
+			Action: strings.ToUpper(kind),
+			Meta: map[string]any{
+				"existing_evidence_id": existingID,
+				"hint":                 "Independent evidence already recorded for this (proposal_id, patch_rev, root_conv_id, task_id, kind).",
+			},
+		}, nil
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE proposals SET last_evidence_at = ? WHERE proposal_id = ?`, nowStr, prop.ProposalID); err != nil {
@@ -821,6 +823,16 @@ func (e *CoreEngine) recordEvidence(ctx context.Context, in memory.EvidenceInput
 
 	if err := tx.Commit(); err != nil {
 		return memory.ReflectResponse{}, err
+	}
+
+	var mdFile string
+	if mdEnabled {
+		mdFile, err = e.writeEvidenceMarkdown(ev, in.CounterPatch)
+		if err != nil {
+			// Roll back DB evidence row if Markdown source-of-truth write failed.
+			_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM proposal_evidence WHERE evidence_id = ?`, ev.EvidenceID)
+			return memory.ReflectResponse{}, fmt.Errorf("write evidence markdown: %w", err)
+		}
 	}
 
 	return memory.ReflectResponse{

@@ -747,7 +747,7 @@ risk_classes:
 	// Create a pure-SQLite proposal (no proposal_store dir on a second proposal? Actually
 	// with proposal_store enabled, Reflect writes a file; simulate a pure SQLite custom proposal
 	// by checking that deleting P-flip.md + one evidence file prunes them cleanly).
-	evFileToRemove := filepath.Join(evoDir, "evidence", "P-window", "c1--t1--hit.md")
+	evFileToRemove := filepath.Join(evoDir, "evidence", "P-window", "c1--t1--rev1--hit.md")
 	if err := os.Remove(evFileToRemove); err != nil {
 		t.Fatalf("remove evidence file: %v", err)
 	}
@@ -947,7 +947,7 @@ risk_classes:
 	}); err != nil {
 		t.Fatal(err)
 	}
-	evMD, err := os.ReadFile(filepath.Join(evoDir, "evidence", "P-counter-fence", "conv-obj--task-obj--objection.md"))
+	evMD, err := os.ReadFile(filepath.Join(evoDir, "evidence", "P-counter-fence", "conv-obj--task-obj--rev1--objection.md"))
 	if err != nil {
 		t.Fatalf("read objection evidence markdown: %v", err)
 	}

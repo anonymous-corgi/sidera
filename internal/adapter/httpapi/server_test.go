@@ -154,4 +154,17 @@ func TestHTTPAPIAllSixVerbsAndAdminGate(t *testing.T) {
 	if resOut.Status != "applied" {
 		t.Fatalf("expected applied resolve response, got %+v", resOut)
 	}
+
+	// 6. Unknown JSON fields (e.g. camelCase dryRun typo) MUST be rejected with 400.
+	badReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/resolve", bytes.NewBufferString(`{"mode":"settle_quorum","dryRun":true}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.Header.Set("Authorization", "Bearer admin-token")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unknown JSON field dryRun, got %d", badResp.StatusCode)
+	}
 }

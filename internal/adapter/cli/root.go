@@ -69,6 +69,10 @@ func NewRootCmd() *cobra.Command {
 					targetCfg = "memory.yaml"
 				}
 			}
+			expandedTarget, err := config.ExpandPath(targetCfg)
+			if err != nil {
+				return fmt.Errorf("expand config path %q: %w", targetCfg, err)
+			}
 			cfg := config.Default()
 			if dbOverride != "" {
 				cfg.Database.Path = dbOverride
@@ -76,9 +80,9 @@ func NewRootCmd() *cobra.Command {
 			if allowNetworkFS {
 				cfg.Database.AllowNetworkFS = true
 			}
-			if _, err := os.Stat(targetCfg); err == nil && !initForce {
-				fmt.Fprintf(cmd.OutOrStdout(), "Config %s already exists (use --force to overwrite); initializing database...\n", targetCfg)
-				loaded, lerr := config.Load(targetCfg)
+			if _, err := os.Stat(expandedTarget); err == nil && !initForce {
+				fmt.Fprintf(cmd.OutOrStdout(), "Config %s already exists (use --force to overwrite); initializing database...\n", expandedTarget)
+				loaded, lerr := config.Load(expandedTarget)
 				if lerr != nil {
 					return lerr
 				}
@@ -90,10 +94,10 @@ func NewRootCmd() *cobra.Command {
 					cfg.Database.AllowNetworkFS = true
 				}
 			} else {
-				if err := config.WriteYAML(targetCfg, cfg); err != nil {
+				if err := config.WriteYAML(expandedTarget, cfg); err != nil {
 					return err
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Wrote blank-slate config: %s\n", targetCfg)
+				fmt.Fprintf(cmd.OutOrStdout(), "Wrote blank-slate config: %s\n", expandedTarget)
 			}
 
 			eng, err := engine.Open(cmd.Context(), cfg)
@@ -431,6 +435,8 @@ func NewRootCmd() *cobra.Command {
 	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift")
 
 	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode string
+	var propEvKind, propEvRootConv, propEvTaskID, propEvTaskType, propEvIdentity, propEvNote string
+	var propEvPatchRev int
 	var propEvidenceIDs []string
 	reflectProposeCmd := &cobra.Command{
 		Use:   "propose",
@@ -449,6 +455,20 @@ func NewRootCmd() *cobra.Command {
 					return fmt.Errorf("read --patch-file: %w", err)
 				}
 				patchText = string(b)
+			}
+
+			var evInput *memory.EvidenceInput
+			if propEvRootConv != "" || propEvTaskID != "" || propEvKind != "" || propEvNote != "" {
+				evInput = &memory.EvidenceInput{
+					ProposalID: propTargetPropID,
+					Kind:       propEvKind,
+					PatchRev:   propEvPatchRev,
+					RootConvID: propEvRootConv,
+					TaskID:     propEvTaskID,
+					TaskType:   propEvTaskType,
+					Identity:   propEvIdentity,
+					Note:       propEvNote,
+				}
 			}
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
@@ -471,6 +491,7 @@ func NewRootCmd() *cobra.Command {
 					Rationale:        propRationale,
 					Patch:            patchText,
 					EvidenceIDs:      propEvidenceIDs,
+					Evidence:         evInput,
 				},
 			})
 			if err != nil {
@@ -495,6 +516,13 @@ func NewRootCmd() *cobra.Command {
 	reflectProposeCmd.Flags().StringVar(&propRationale, "rationale", "", "Problem statement and rationale")
 	reflectProposeCmd.Flags().StringVar(&propPatchFile, "patch-file", "", "Path to unified diff file")
 	reflectProposeCmd.Flags().StringSliceVar(&propEvidenceIDs, "evidence-id", nil, "Supporting memory IDs")
+	reflectProposeCmd.Flags().StringVar(&propEvKind, "ev-kind", "", "Optional attached evidence kind for ADD/REINFORCE/SUPERSEDE (hit, verified, failed, objection)")
+	reflectProposeCmd.Flags().IntVar(&propEvPatchRev, "ev-patch-rev", 0, "Optional attached evidence patch_rev")
+	reflectProposeCmd.Flags().StringVar(&propEvRootConv, "ev-root-conv-id", "", "Optional attached evidence root_conv_id (required for REINFORCE)")
+	reflectProposeCmd.Flags().StringVar(&propEvTaskID, "ev-task-id", "", "Optional attached evidence task_id (required for REINFORCE)")
+	reflectProposeCmd.Flags().StringVar(&propEvTaskType, "ev-task-type", "", "Optional attached evidence task_type")
+	reflectProposeCmd.Flags().StringVar(&propEvIdentity, "ev-identity", "", "Optional attached evidence identity")
+	reflectProposeCmd.Flags().StringVar(&propEvNote, "ev-note", "", "Optional attached evidence note")
 	reflectCmd.AddCommand(reflectProposeCmd)
 
 	var evPropID, evKind, evRootConv, evTaskID, evTaskType, evIdentity, evObjType, evNote, evCounterPatchFile string
@@ -704,10 +732,32 @@ func NewRootCmd() *cobra.Command {
 				return err
 			}
 			dbAbs, _ := config.ExpandPath(cfg.Database.Path)
-			return printJSON(cmd, map[string]any{
+			if err := printJSON(cmd, map[string]any{
 				"database": dbAbs,
 				"health":   doc,
-			})
+			}); err != nil {
+				return err
+			}
+			var failures []string
+			if !doc.IntegrityOK {
+				failures = append(failures, "integrity_ok=false")
+			}
+			if !doc.FTS5Support {
+				failures = append(failures, "fts5_support=false")
+			}
+			if !doc.JSONBSupport {
+				failures = append(failures, "jsonb_support=false")
+			}
+			if cfg.Search.EnableTrigram && !doc.TrigramReady {
+				failures = append(failures, "trigram_ready=false")
+			}
+			if !cfg.Database.AllowNetworkFS && !doc.LocalDiskOK {
+				failures = append(failures, "local_disk_ok=false")
+			}
+			if len(failures) > 0 {
+				return fmt.Errorf("doctor checks failed: %s", strings.Join(failures, ", "))
+			}
+			return nil
 		},
 	}
 	rootCmd.AddCommand(doctorCmd)

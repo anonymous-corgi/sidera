@@ -161,6 +161,7 @@ func buildDSN(absPath string, readOnly bool) string {
 		q.Add("_pragma", "query_only(ON)")
 		q.Add("_pragma", "busy_timeout(3000)")
 	} else {
+		q.Add("_txlock", "immediate")
 		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "busy_timeout(5000)")
 		q.Add("_pragma", "foreign_keys(ON)")

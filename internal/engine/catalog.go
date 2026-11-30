@@ -382,8 +382,15 @@ func (e *CoreEngine) listProposalEvidence(ctx context.Context, proposalID string
 		query += ` AND proposal_id = ?`
 		args = append(args, proposalID)
 	}
-	query += ` ORDER BY created_at ASC LIMIT ?`
-	args = append(args, limit)
+	reverse := false
+	if limit > 0 {
+		// Fetch the newest N rows when capped so recent votes/objections are never dropped.
+		query += ` ORDER BY created_at DESC LIMIT ?`
+		args = append(args, limit)
+		reverse = true
+	} else {
+		query += ` ORDER BY created_at ASC`
+	}
 
 	rows, err := e.handles.RO.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -402,7 +409,15 @@ func (e *CoreEngine) listProposalEvidence(ctx context.Context, proposalID string
 		}
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if reverse {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	return out, nil
 }
 
 func scanProposal(scanner interface {

@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,22 +14,26 @@ import (
 )
 
 // QuorumPolicy is a host-agnostic, declarative policy loaded from YAML or
-// Markdown YAML frontmatter (e.g. a user-configured CONSTITUTION.md).
+// Markdown YAML frontmatter (e.g. a user-configured policy file).
 type QuorumPolicy struct {
 	RollingWindowDays    int                 `yaml:"rolling_window_days"`
 	ObjectionTimeoutDays int                 `yaml:"objection_timeout_days"`
 	MaxDiffLinesDefault  int                 `yaml:"max_diff_lines_default"`
 	RiskClasses          map[string]RiskRule `yaml:"risk_classes"`
 	PathRules            []PathRule          `yaml:"path_rules"`
+	ChangeKindFloors     map[string]string   `yaml:"change_kind_floors,omitempty"`
 }
 
 // RiskRule defines quorum and safety thresholds for a risk class.
 type RiskRule struct {
-	Quorum          int  `yaml:"quorum"`
-	RequireVerified *int `yaml:"require_verified,omitempty"`
-	CooldownDays    int  `yaml:"cooldown_days,omitempty"`
-	MaxDiffLines    int  `yaml:"max_diff_lines,omitempty"`
-	HumanOnly       bool `yaml:"human_only,omitempty"`
+	Quorum               int  `yaml:"quorum"`
+	RequireVerified      *int `yaml:"require_verified,omitempty"`
+	CooldownDays         int  `yaml:"cooldown_days,omitempty"`
+	MaxDiffLines         int  `yaml:"max_diff_lines,omitempty"`
+	MaxAddedLines        int  `yaml:"max_added_lines,omitempty"`
+	MaxRemovedLines      int  `yaml:"max_removed_lines,omitempty"`
+	MinDistinctTaskTypes int  `yaml:"min_distinct_task_types,omitempty"`
+	HumanOnly            bool `yaml:"human_only,omitempty"`
 }
 
 // PathRule maps a relative path glob to a risk class or marks it protected.
@@ -36,15 +43,19 @@ type PathRule struct {
 	Protected bool   `yaml:"protected,omitempty"`
 }
 
-// EffectiveRule is the resolved rule for a concrete target path + risk class.
+// EffectiveRule is the component-wise merged rule for a concrete target path,
+// declared risk class, and change_kind.
 type EffectiveRule struct {
-	RiskClass       string
-	Quorum          int
-	RequireVerified int
-	CooldownDays    int
-	MaxDiffLines    int
-	HumanOnly       bool
-	Protected       bool
+	RiskClass            string
+	Quorum               int
+	RequireVerified      int
+	CooldownDays         int
+	MaxDiffLines         int
+	MaxAddedLines        int
+	MaxRemovedLines      int
+	MinDistinctTaskTypes int
+	HumanOnly            bool
+	Protected            bool
 }
 
 // DefaultQuorumPolicy provides conservative built-in defaults if a quorum root
@@ -64,8 +75,9 @@ func DefaultQuorumPolicy() QuorumPolicy {
 	}
 }
 
-// LoadQuorumPolicy loads a QuorumPolicy from either a standalone YAML file or
-// the YAML frontmatter block (`--- ... ---`) at the top of a Markdown file.
+// LoadQuorumPolicy loads and strictly validates a QuorumPolicy from either a
+// standalone YAML file or the YAML frontmatter block (`--- ... ---`) at the top
+// of a Markdown file. Unknown YAML keys are rejected to prevent silent typos.
 func LoadQuorumPolicy(rootAbs, policyPath string) (QuorumPolicy, error) {
 	if strings.TrimSpace(policyPath) == "" {
 		return DefaultQuorumPolicy(), nil
@@ -93,10 +105,17 @@ func LoadQuorumPolicy(rootAbs, policyPath string) (QuorumPolicy, error) {
 
 	yamlBytes := extractYAMLOrFrontmatter(raw)
 	var pol QuorumPolicy
-	if err := yaml.Unmarshal(yamlBytes, &pol); err != nil {
-		return QuorumPolicy{}, fmt.Errorf("parse policy_file %q: %w", absPath, err)
+	if len(bytes.TrimSpace(yamlBytes)) > 0 {
+		dec := yaml.NewDecoder(bytes.NewReader(yamlBytes))
+		dec.KnownFields(true)
+		if err := dec.Decode(&pol); err != nil && !errors.Is(err, io.EOF) {
+			return QuorumPolicy{}, fmt.Errorf("parse policy_file %q: %w", absPath, err)
+		}
 	}
 	normalizePolicy(&pol)
+	if err := validatePolicy(pol); err != nil {
+		return QuorumPolicy{}, fmt.Errorf("invalid policy_file %q: %w", absPath, err)
+	}
 	return pol, nil
 }
 
@@ -126,12 +145,94 @@ func normalizePolicy(p *QuorumPolicy) {
 	}
 }
 
-// ResolveRule computes the strictest effective rule for relPath and declaredClass.
-func (p QuorumPolicy) ResolveRule(relPath, declaredClass string) (EffectiveRule, error) {
-	normPath := filepath.ToSlash(filepath.Clean(relPath))
-	effClass := strings.TrimSpace(declaredClass)
-	protected := false
+func validatePolicy(p QuorumPolicy) error {
+	for name, rule := range p.RiskClasses {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("risk_classes contains an empty class name")
+		}
+		if !rule.HumanOnly && rule.Quorum < 1 {
+			return fmt.Errorf("risk_class %q must have quorum >= 1 unless human_only is true", name)
+		}
+		if rule.RequireVerified != nil && *rule.RequireVerified < 0 {
+			return fmt.Errorf("risk_class %q require_verified must be >= 0", name)
+		}
+		if rule.CooldownDays < 0 || rule.MaxDiffLines < 0 || rule.MaxAddedLines < 0 || rule.MaxRemovedLines < 0 || rule.MinDistinctTaskTypes < 0 {
+			return fmt.Errorf("risk_class %q contains negative threshold", name)
+		}
+	}
 
+	for i, pr := range p.PathRules {
+		g := strings.TrimSpace(pr.Glob)
+		if g == "" {
+			return fmt.Errorf("path_rules[%d] has empty glob", i)
+		}
+		if err := validateGlobPattern(g); err != nil {
+			return fmt.Errorf("path_rules[%d] glob %q: %w", i, g, err)
+		}
+		if pr.RiskClass != "" {
+			if _, ok := p.RiskClasses[pr.RiskClass]; !ok {
+				return fmt.Errorf("path_rules[%d] glob %q references unknown risk_class %q", i, g, pr.RiskClass)
+			}
+		}
+		if !pr.Protected && pr.RiskClass == "" {
+			return fmt.Errorf("path_rules[%d] glob %q must specify protected: true or a risk_class", i, g)
+		}
+	}
+
+	for ck, rc := range p.ChangeKindFloors {
+		switch strings.ToLower(strings.TrimSpace(ck)) {
+		case "add", "modify", "delete":
+		default:
+			return fmt.Errorf("change_kind_floors contains unsupported change_kind %q (expected add, modify, or delete)", ck)
+		}
+		if strings.TrimSpace(rc) != "" {
+			if _, ok := p.RiskClasses[rc]; !ok {
+				return fmt.Errorf("change_kind_floors[%q] references unknown risk_class %q", ck, rc)
+			}
+		}
+	}
+	return nil
+}
+
+func validateGlobPattern(pattern string) error {
+	norm := cleanGlobPattern(pattern)
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == "**" {
+			continue
+		}
+		if _, err := filepath.Match(seg, ""); err != nil {
+			return fmt.Errorf("invalid glob segment %q: %w", seg, err)
+		}
+	}
+	return nil
+}
+
+// ResolveRule computes the component-wise strictest effective rule for relPath
+// and declaredClass.
+func (p QuorumPolicy) ResolveRule(relPath, declaredClass string) (EffectiveRule, error) {
+	return p.ResolveRuleForChange(relPath, declaredClass, "")
+}
+
+// ResolveRuleForChange computes the component-wise strictest effective rule
+// across declaredClass, all matching path_rules, and any change_kind floor
+// (including an implicit "delete" floor when a "delete" risk_class is defined).
+func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind string) (EffectiveRule, error) {
+	normPath := cleanRelPath(relPath)
+	declared := strings.TrimSpace(declaredClass)
+	ck := strings.ToLower(strings.TrimSpace(changeKind))
+
+	var matchedClasses []string
+	seenClass := make(map[string]bool)
+	addClass := func(c string) {
+		c = strings.TrimSpace(c)
+		if c == "" || seenClass[c] {
+			return
+		}
+		seenClass[c] = true
+		matchedClasses = append(matchedClasses, c)
+	}
+
+	protected := false
 	for _, pr := range p.PathRules {
 		if !matchGlob(pr.Glob, normPath) {
 			continue
@@ -140,74 +241,129 @@ func (p QuorumPolicy) ResolveRule(relPath, declaredClass string) (EffectiveRule,
 			protected = true
 		}
 		if pr.RiskClass != "" {
-			if effClass == "" {
-				effClass = pr.RiskClass
-			} else {
-				// Pick whichever class is stricter (human_only or higher quorum/cooldown).
-				curRule, curOK := p.RiskClasses[effClass]
-				pathRule, pathOK := p.RiskClasses[pr.RiskClass]
-				if pathOK && (!curOK || isStricterRule(pathRule, curRule)) {
-					effClass = pr.RiskClass
-				}
-			}
+			addClass(pr.RiskClass)
 		}
 	}
 
 	if protected {
 		return EffectiveRule{
-			RiskClass: effClass,
+			RiskClass: declared,
 			HumanOnly: true,
 			Protected: true,
 		}, nil
 	}
 
-	if effClass == "" {
+	if declared != "" {
+		addClass(declared)
+	}
+
+	// Apply change_kind floor: explicit ChangeKindFloors takes precedence;
+	// otherwise change_kind=="delete" automatically floors at risk_classes["delete"] if defined.
+	if ck != "" {
+		if floorClass, explicit := p.ChangeKindFloors[ck]; explicit {
+			if strings.TrimSpace(floorClass) != "" {
+				addClass(floorClass)
+			}
+		} else if ck == "delete" {
+			if _, hasDel := p.RiskClasses["delete"]; hasDel {
+				addClass("delete")
+			}
+		}
+	}
+
+	if len(matchedClasses) == 0 {
 		return EffectiveRule{}, fmt.Errorf("proposal has no risk_class and no matching path_rule for %q", normPath)
 	}
 
-	rule, ok := p.RiskClasses[effClass]
-	if !ok {
-		return EffectiveRule{}, fmt.Errorf("unknown risk_class %q in quorum policy", effClass)
+	merged := EffectiveRule{
+		MaxDiffLines: p.MaxDiffLinesDefault,
+	}
+	primaryClass := ""
+	primaryQuorum := -1
+	primaryHumanOnly := false
+
+	for _, cname := range matchedClasses {
+		rule, ok := p.RiskClasses[cname]
+		if !ok {
+			return EffectiveRule{}, fmt.Errorf("unknown risk_class %q in quorum policy", cname)
+		}
+
+		reqVer := 1
+		if rule.RequireVerified != nil {
+			reqVer = *rule.RequireVerified
+		}
+		if rule.HumanOnly {
+			reqVer = 0
+		}
+
+		// Merge component-wise (strictest value on every dimension).
+		merged.HumanOnly = merged.HumanOnly || rule.HumanOnly
+		if rule.Quorum > merged.Quorum {
+			merged.Quorum = rule.Quorum
+		}
+		if reqVer > merged.RequireVerified {
+			merged.RequireVerified = reqVer
+		}
+		if rule.CooldownDays > merged.CooldownDays {
+			merged.CooldownDays = rule.CooldownDays
+		}
+		if rule.MaxDiffLines > 0 && (merged.MaxDiffLines == 0 || rule.MaxDiffLines < merged.MaxDiffLines) {
+			merged.MaxDiffLines = rule.MaxDiffLines
+		}
+		if rule.MaxAddedLines > 0 && (merged.MaxAddedLines == 0 || rule.MaxAddedLines < merged.MaxAddedLines) {
+			merged.MaxAddedLines = rule.MaxAddedLines
+		}
+		if rule.MaxRemovedLines > 0 && (merged.MaxRemovedLines == 0 || rule.MaxRemovedLines < merged.MaxRemovedLines) {
+			merged.MaxRemovedLines = rule.MaxRemovedLines
+		}
+		if rule.MinDistinctTaskTypes > merged.MinDistinctTaskTypes {
+			merged.MinDistinctTaskTypes = rule.MinDistinctTaskTypes
+		}
+
+		if primaryClass == "" || (rule.HumanOnly && !primaryHumanOnly) || (rule.HumanOnly == primaryHumanOnly && rule.Quorum > primaryQuorum) {
+			primaryClass = cname
+			primaryQuorum = rule.Quorum
+			primaryHumanOnly = rule.HumanOnly
+		}
 	}
 
-	reqVer := 1
-	if rule.RequireVerified != nil {
-		reqVer = *rule.RequireVerified
-	}
-	if rule.HumanOnly {
-		reqVer = 0
-	}
-	maxDiff := rule.MaxDiffLines
-	if maxDiff <= 0 {
-		maxDiff = p.MaxDiffLinesDefault
-	}
-
-	return EffectiveRule{
-		RiskClass:       effClass,
-		Quorum:          rule.Quorum,
-		RequireVerified: reqVer,
-		CooldownDays:    rule.CooldownDays,
-		MaxDiffLines:    maxDiff,
-		HumanOnly:       rule.HumanOnly,
-		Protected:       false,
-	}, nil
+	merged.RiskClass = primaryClass
+	return merged, nil
 }
 
-func isStricterRule(a, b RiskRule) bool {
-	if a.HumanOnly != b.HumanOnly {
-		return a.HumanOnly
+func cleanRelPath(p string) string {
+	s := filepath.ToSlash(strings.TrimSpace(p))
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
 	}
-	if a.Quorum != b.Quorum {
-		return a.Quorum > b.Quorum
+	return filepath.ToSlash(filepath.Clean(s))
+}
+
+func cleanGlobPattern(pattern string) string {
+	s := filepath.ToSlash(strings.TrimSpace(pattern))
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
 	}
-	return a.CooldownDays > b.CooldownDays
+	// Clean redundant interior "./" segments without altering "**".
+	parts := strings.Split(s, "/")
+	cleaned := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cleaned = append(cleaned, seg)
+	}
+	return strings.Join(cleaned, "/")
 }
 
 // matchGlob matches slash-separated paths against patterns supporting "**".
 func matchGlob(pattern, target string) bool {
-	patSegs := strings.Split(filepath.ToSlash(strings.TrimSpace(pattern)), "/")
-	pathSegs := strings.Split(filepath.ToSlash(strings.TrimPrefix(target, "./")), "/")
-	return matchSegments(patSegs, pathSegs)
+	pat := cleanGlobPattern(pattern)
+	tgt := cleanRelPath(target)
+	if pat == "" {
+		return false
+	}
+	return matchSegments(strings.Split(pat, "/"), strings.Split(tgt, "/"))
 }
 
 func matchSegments(pat, path []string) bool {

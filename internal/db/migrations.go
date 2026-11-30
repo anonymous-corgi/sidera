@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS proposal_evidence (
     note           TEXT NOT NULL DEFAULT '',
     source_file    TEXT NOT NULL DEFAULT '',
     created_at     TEXT NOT NULL,
-    UNIQUE (proposal_id, root_conv_id, task_id, kind)
+    UNIQUE (proposal_id, patch_rev, root_conv_id, task_id, kind)
 );
 
 CREATE INDEX IF NOT EXISTS idx_evidence_proposal ON proposal_evidence (proposal_id, kind, patch_rev);
@@ -332,11 +332,14 @@ CREATE TRIGGER IF NOT EXISTS sources_trigram_au AFTER UPDATE OF source_id, descr
 END;
 `
 
-// Migrate applies the idempotent v2 schema, transparently upgrades v1 tables
+// Migrate applies the idempotent schema, transparently upgrades v1/v2 tables
 // when opening an existing database, and creates optional trigram FTS5 tables.
 func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
 	if err := upgradeV1IfNeeded(ctx, rw); err != nil {
 		return fmt.Errorf("upgrade v1 schema: %w", err)
+	}
+	if err := upgradeEvidenceUniqueV3IfNeeded(ctx, rw); err != nil {
+		return fmt.Errorf("upgrade v3 proposal_evidence schema: %w", err)
 	}
 	if _, err := rw.ExecContext(ctx, coreSchemaSQL); err != nil {
 		return fmt.Errorf("apply core schema: %w", err)
@@ -477,5 +480,61 @@ func upgradeV1IfNeeded(ctx context.Context, rw *sql.DB) error {
 		}
 	}
 
+	return tx.Commit()
+}
+
+// upgradeEvidenceUniqueV3IfNeeded upgrades an existing proposal_evidence table
+// whose UNIQUE constraint omitted patch_rev so independent sessions can
+// re-verify after SUPERSEDE bumps patch_rev.
+func upgradeEvidenceUniqueV3IfNeeded(ctx context.Context, rw *sql.DB) error {
+	var evSQL string
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evSQL)
+	if evSQL == "" || strings.Contains(evSQL, "UNIQUE (proposal_id, patch_rev, root_conv_id, task_id, kind)") {
+		return nil
+	}
+
+	if _, err := rw.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = rw.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := rw.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE proposal_evidence_v3 (
+			evidence_id    TEXT PRIMARY KEY,
+			proposal_id    TEXT NOT NULL REFERENCES proposals(proposal_id) ON DELETE CASCADE,
+			kind           TEXT NOT NULL CHECK (kind IN ('hit', 'verified', 'failed', 'objection')),
+			patch_rev      INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
+			root_conv_id   TEXT NOT NULL,
+			task_id        TEXT NOT NULL,
+			task_type      TEXT NOT NULL DEFAULT '',
+			identity       TEXT NOT NULL DEFAULT '',
+			objection_type TEXT NOT NULL DEFAULT '' CHECK (objection_type IN ('', 'wrong', 'narrower', 'conflicts', 'outdated')),
+			note           TEXT NOT NULL DEFAULT '',
+			source_file    TEXT NOT NULL DEFAULT '',
+			created_at     TEXT NOT NULL,
+			UNIQUE (proposal_id, patch_rev, root_conv_id, task_id, kind)
+		);
+		INSERT INTO proposal_evidence_v3 (
+			evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
+			task_type, identity, objection_type, note, source_file, created_at
+		)
+		SELECT
+			evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
+			task_type, identity, objection_type, note, source_file, created_at
+		FROM proposal_evidence;
+		DROP TABLE proposal_evidence;
+		ALTER TABLE proposal_evidence_v3 RENAME TO proposal_evidence;
+		CREATE INDEX IF NOT EXISTS idx_evidence_proposal ON proposal_evidence (proposal_id, kind, patch_rev);
+	`); err != nil {
+		return fmt.Errorf("rebuild proposal_evidence: %w", err)
+	}
 	return tx.Commit()
 }

@@ -27,8 +27,11 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 	}
 
 	// 1. Sync Markdown proposal_store into local SQLite unless skipped.
+	var syncWarnings []string
 	if !req.SkipSync {
-		if _, _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
+		var err error
+		_, _, syncWarnings, err = e.syncProposalsFromMarkdown(ctx, "")
+		if err != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals: %w", err)
 		}
 	}
@@ -103,11 +106,16 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 	if req.DryRun {
 		status = "dry_run"
 	}
+	var meta map[string]any
+	if len(syncWarnings) > 0 {
+		meta = map[string]any{"sync_warnings": syncWarnings}
+	}
 	return memory.ResolveResponse{
 		Status:      status,
 		DryRun:      req.DryRun,
 		Outcomes:    outcomes,
 		AffectedIDs: affected,
+		Meta:        meta,
 	}, nil
 }
 
@@ -131,8 +139,9 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		PatchRev:   prop.PatchRev,
 	}
 
-	// 1. Resolve effective risk class & path protection rules.
-	rule, err := pol.ResolveRule(relPath, prop.RiskClass)
+	// 1. Resolve component-wise strictest effective rule across declared risk_class,
+	//    matching path_rules, and change_kind floors (e.g. delete floor).
+	rule, err := pol.ResolveRuleForChange(relPath, prop.RiskClass, prop.ChangeKind)
 	if err != nil {
 		out.Status = "skipped"
 		out.Reason = err.Error()
@@ -187,7 +196,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
-	if issues := LintPatch(pd, rawPatch, rule.MaxDiffLines); len(issues) > 0 {
+	if issues := LintPatchWithLimits(pd, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
 		out.Status = "lint_failed"
 		out.LintIssues = issues
 		out.Reason = fmt.Sprintf("failed %d lint check(s)", len(issues))
@@ -203,9 +212,9 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		}
 	}
 
-	// 4. Load evidence, anchor rolling window on newest evidence, resolve
-	//    latest-wins vote per (root_conv_id, task_id), and check active objections.
-	evidence, err := e.listProposalEvidence(ctx, prop.ProposalID, 500)
+	// 4. Load ALL evidence (no 500-row cap), anchor rolling window on newest evidence,
+	//    resolve latest-wins vote per (root_conv_id, task_id), and check active objections.
+	evidence, err := e.listProposalEvidence(ctx, prop.ProposalID, 0)
 	if err != nil {
 		out.Status = "skipped"
 		out.Reason = fmt.Sprintf("load evidence: %v", err)
@@ -261,6 +270,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	type sessionVote struct {
 		kind           string // hit | verified | failed
 		verifiedCurRev bool
+		taskType       string
 	}
 	votesByKey := make(map[string]sessionVote)
 	hintSet := make(map[string]bool)
@@ -282,38 +292,54 @@ func (e *CoreEngine) evaluateQuorumProposal(
 
 		voteKey := ev.RootConvID + "::" + ev.TaskID
 		cur := votesByKey[voteKey]
+		taskType := strings.TrimSpace(ev.TaskType)
+		if taskType == "" {
+			taskType = cur.taskType
+		}
 
 		switch ev.Kind {
 		case "hit":
 			// A subsequent hit does not downgrade an already-verified vote from the same session+task,
 			// but does supersede an earlier failed vote.
 			if cur.kind != "verified" {
-				votesByKey[voteKey] = sessionVote{kind: "hit"}
+				votesByKey[voteKey] = sessionVote{kind: "hit", taskType: taskType}
+			} else if cur.taskType == "" && taskType != "" {
+				cur.taskType = taskType
+				votesByKey[voteKey] = cur
 			}
 		case "verified":
 			prevVerCur := cur.kind == "verified" && cur.verifiedCurRev
 			votesByKey[voteKey] = sessionVote{
 				kind:           "verified",
 				verifiedCurRev: prevVerCur || ev.PatchRev == prop.PatchRev,
+				taskType:       taskType,
 			}
 		case "failed":
 			// Latest failed vote cancels any earlier hit/verified (including verifiedCurRev) from this session+task.
 			votesByKey[voteKey] = sessionVote{
 				kind:           "failed",
 				verifiedCurRev: false,
+				taskType:       "",
 			}
 		}
 	}
 
 	var positiveVotes, failedVotes, verifiedCur int
+	distinctTaskTypes := make(map[string]bool)
 	for _, v := range votesByKey {
 		switch v.kind {
 		case "hit":
 			positiveVotes++
+			if v.taskType != "" {
+				distinctTaskTypes[v.taskType] = true
+			}
 		case "verified":
 			positiveVotes++
 			if v.verifiedCurRev {
 				verifiedCur++
+			}
+			if v.taskType != "" {
+				distinctTaskTypes[v.taskType] = true
 			}
 		case "failed":
 			failedVotes++
@@ -335,10 +361,14 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
-	if out.NetVotes < rule.Quorum || out.VerifiedCurrentRev < rule.RequireVerified {
+	if out.NetVotes < rule.Quorum || out.VerifiedCurrentRev < rule.RequireVerified ||
+		(rule.MinDistinctTaskTypes > 0 && len(distinctTaskTypes) < rule.MinDistinctTaskTypes) {
 		out.Status = "not_yet"
 		out.Reason = fmt.Sprintf("net_votes=%d/%d, verified_current_rev=%d/%d",
 			out.NetVotes, rule.Quorum, out.VerifiedCurrentRev, rule.RequireVerified)
+		if rule.MinDistinctTaskTypes > 0 {
+			out.Reason += fmt.Sprintf(", distinct_task_types=%d/%d", len(distinctTaskTypes), rule.MinDistinctTaskTypes)
+		}
 		return out, ""
 	}
 
