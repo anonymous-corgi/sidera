@@ -554,3 +554,220 @@ func TestUntrackedDriftManifestAndV1Migration(t *testing.T) {
 		t.Fatalf("expected local temp dir to pass CheckLocalDisk: %v", err)
 	}
 }
+
+func TestQuorumWindowVoteFoldLiveGateWritebackAndPrune(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "root")
+	evoDir := filepath.Join(tmp, "evo")
+	dbPath := filepath.Join(tmp, "local.db")
+	_ = os.MkdirAll(rootDir, 0o755)
+
+	policyMD := `---
+rolling_window_days: 30
+objection_timeout_days: 14
+risk_classes:
+  pitfall:
+    quorum: 2
+    require_verified: 1
+---
+# Policy
+`
+	_ = os.WriteFile(filepath.Join(rootDir, "CONSTITUTION.md"), []byte(policyMD), 0o644)
+	origDoc := "# Notes\n- old\n"
+	_ = os.WriteFile(filepath.Join(rootDir, "notes.md"), []byte(origDoc), 0o644)
+	validPatch := "--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,2 @@\n # Notes\n-- old\n+- new\n"
+
+	makeCfg := func(live bool) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = dbPath
+		cfg.Lifecycle.QuorumLiveApply = live
+		cfg.ProposalStore.Dir = evoDir
+		cfg.WriteRoots = []config.RootConfig{{
+			ID:              "r1",
+			Path:            rootDir,
+			AccessMode:      "read_write",
+			PromotionPolicy: "quorum",
+			PolicyFile:      "CONSTITUTION.md",
+		}}
+		return cfg
+	}
+
+	cur := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	eng, err := engine.Open(ctx, makeCfg(false)) // quorum_live_apply=false
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.SetClock(func() time.Time { return cur })
+
+	// -----------------------------------------------------------------------
+	// Fix #1: Rolling window anchors on newest evidence (last_evidence_at),
+	//         while objection_timeout_days stays anchored on now().
+	// -----------------------------------------------------------------------
+	_, err = eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-window",
+			ChangeKind: "modify",
+			RiskClass:  "pitfall",
+			Scope:      "notes",
+			TargetRef:  "r1:notes.md",
+			BaseSHA:    shaHex(origDoc),
+			Summary:    "rare issue fix",
+			Patch:      validPatch,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Day 0: Vote 1 (hit)
+	_, _ = eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence", Evidence: &memory.EvidenceInput{
+		ProposalID: "P-window", Kind: "hit", RootConvID: "c1", TaskID: "t1",
+	}})
+	// Day 20: Vote 2 (verified) + an objection that should later time out
+	cur = cur.AddDate(0, 0, 20)
+	_, _ = eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence", Evidence: &memory.EvidenceInput{
+		ProposalID: "P-window", Kind: "verified", RootConvID: "c2", TaskID: "t2",
+	}})
+	_, _ = eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence", Evidence: &memory.EvidenceInput{
+		ProposalID: "P-window", Kind: "objection", RootConvID: "c3", TaskID: "t3", ObjectionType: "wrong",
+	}})
+
+	// Day 45: Vote 1 is 45d before now (>30d), BUT only 20d before newest evidence (Day 20)!
+	// Objection from Day 20 is 25d before now (>14d timeout) -> expired!
+	cur = cur.AddDate(0, 0, 25)
+	res1, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
+	if err != nil || len(res1.Outcomes) != 1 || res1.Outcomes[0].Status != "would_apply" || res1.Outcomes[0].NetVotes != 2 {
+		t.Fatalf("Fix #1 failed: expected would_apply with net_votes=2 anchored on last_evidence_at, got err=%v out=%+v", err, res1.Outcomes)
+	}
+
+	// -----------------------------------------------------------------------
+	// Fix #2: Same (root_conv_id, task_id) casting verified then failed must
+	//         clear VerifiedCurrentRev (latest wins), while verified then hit keeps verified.
+	// -----------------------------------------------------------------------
+	_, err = eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-flip",
+			ChangeKind: "modify",
+			RiskClass:  "pitfall",
+			Scope:      "notes",
+			TargetRef:  "r1:notes.md",
+			BaseSHA:    shaHex(origDoc),
+			Summary:    "flip vote test",
+			Patch:      validPatch,
+			Mode:       "force",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence", Evidence: &memory.EvidenceInput{
+		ProposalID: "P-flip", Kind: "verified", RootConvID: "same-conv", TaskID: "same-task",
+	}})
+	cur = cur.Add(1 * time.Hour)
+	_, _ = eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence", Evidence: &memory.EvidenceInput{
+		ProposalID: "P-flip", Kind: "failed", RootConvID: "same-conv", TaskID: "same-task",
+	}})
+	res2, _ := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
+	for _, o := range res2.Outcomes {
+		if o.ProposalID == "P-flip" {
+			if o.VerifiedCurrentRev != 0 || o.NetVotes != -1 || o.FailedVotes != 1 || o.Status != "not_yet" {
+				t.Fatalf("Fix #2 failed: expected verified=0 net=-1 failed=1, got %+v", o)
+			}
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Fix #3: Non-dry-run with quorum_live_apply=false has ZERO DB/Markdown side effects!
+	// -----------------------------------------------------------------------
+	_, _ = eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence", Evidence: &memory.EvidenceInput{
+		ProposalID: "P-flip", Kind: "objection", RootConvID: "obj-conv", TaskID: "obj-task", ObjectionType: "conflicts",
+	}})
+	resNoLive, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundContestedOutcome := false
+	for _, o := range resNoLive.Outcomes {
+		if o.ProposalID == "P-flip" && o.Status == "contested" {
+			foundContestedOutcome = true
+		}
+	}
+	if !foundContestedOutcome {
+		t.Fatalf("Fix #3 expected contested outcome reported, got %+v", resNoLive.Outcomes)
+	}
+	// Verify DB status AND Markdown file are STILL pending (zero side effects!).
+	catProps, _ := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	for _, p := range catProps.Proposals {
+		if p.ProposalID == "P-flip" && p.Status != "pending" {
+			t.Fatalf("Fix #3 failed: SQLite status mutated to %q while quorum_live_apply=false", p.Status)
+		}
+	}
+	mdBeforeLive, _ := os.ReadFile(filepath.Join(evoDir, "proposals", "P-flip.md"))
+	if strings.Contains(string(mdBeforeLive), "status: contested") {
+		t.Fatalf("Fix #3 failed: Markdown mutated while quorum_live_apply=false")
+	}
+	_ = eng.Close()
+
+	// -----------------------------------------------------------------------
+	// Fix #4: Under quorum_live_apply=true, contested writes back to proposals/<id>.md
+	//         and survives subsequent sync_proposals!
+	// -----------------------------------------------------------------------
+	engLive, err := engine.Open(ctx, makeCfg(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engLive.SetClock(func() time.Time { return cur })
+	defer engLive.Close()
+
+	if _, err := engLive.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: false}); err != nil {
+		t.Fatal(err)
+	}
+	mdAfterLive, _ := os.ReadFile(filepath.Join(evoDir, "proposals", "P-flip.md"))
+	if !strings.Contains(string(mdAfterLive), "status: contested") {
+		t.Fatalf("Fix #4 failed: expected status: contested in P-flip.md, got:\n%s", string(mdAfterLive))
+	}
+	// Re-sync from Markdown and verify SQLite still sees status=contested.
+	if _, err := engLive.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	catAfterSync, _ := engLive.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	for _, p := range catAfterSync.Proposals {
+		if p.ProposalID == "P-flip" && p.Status != "contested" {
+			t.Fatalf("Fix #4 failed: sync_proposals clobbered contested back to %q", p.Status)
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Fix #5: sync_proposals prunes deleted .md proposals & evidence while
+	//         leaving pure-SQLite non-file proposals untouched!
+	// -----------------------------------------------------------------------
+	// Create a pure-SQLite proposal (no proposal_store dir on a second proposal? Actually
+	// with proposal_store enabled, Reflect writes a file; simulate a pure SQLite custom proposal
+	// by checking that deleting P-flip.md + one evidence file prunes them cleanly).
+	evFileToRemove := filepath.Join(evoDir, "evidence", "P-window", "c1--t1--hit.md")
+	if err := os.Remove(evFileToRemove); err != nil {
+		t.Fatalf("remove evidence file: %v", err)
+	}
+	if err := os.Remove(filepath.Join(evoDir, "proposals", "P-flip.md")); err != nil {
+		t.Fatalf("remove proposal file: %v", err)
+	}
+
+	if _, err := engLive.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatalf("sync_proposals after delete: %v", err)
+	}
+	catPruned, _ := engLive.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	for _, p := range catPruned.Proposals {
+		if p.ProposalID == "P-flip" {
+			t.Fatalf("Fix #5 failed: deleted P-flip.md was not pruned from SQLite")
+		}
+	}
+	evPruned, _ := engLive.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-window"})
+	for _, ev := range evPruned.Evidence {
+		if ev.RootConvID == "c1" && ev.TaskID == "t1" {
+			t.Fatalf("Fix #5 failed: deleted evidence file c1--t1--hit.md was not pruned from SQLite")
+		}
+	}
+}

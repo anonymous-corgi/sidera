@@ -288,8 +288,11 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Ingest proposals/<id>.md
+	// 1. Ingest proposals/<id>.md and track files present on disk for pruning.
+	seenProposalIDs := make(map[string]bool)
+	propDirScanned := false
 	if entries, rerr := os.ReadDir(propDir); rerr == nil {
+		propDirScanned = true
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
@@ -300,6 +303,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			if perr != nil {
 				return 0, 0, fmt.Errorf("parse proposal %q: %w", fullPath, perr)
 			}
+			seenProposalIDs[p.ProposalID] = true
 
 			// Preserve existing resolved metadata if already present in SQLite and frontmatter doesn't override.
 			var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote string
@@ -352,10 +356,39 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			}
 			syncedProposals++
 		}
+	} else if os.IsNotExist(rerr) {
+		propDirScanned = true
 	}
 
-	// 2. Ingest evidence/<proposal_id>/*.md (replacing per-proposal evidence cleanly from SoT).
+	// Prune proposal rows whose Markdown source file belonged to propDir and was deleted.
+	if propDirScanned {
+		pRows, perr := tx.QueryContext(ctx, `SELECT proposal_id, payload_json FROM proposals`)
+		if perr == nil {
+			var toDelete []string
+			for pRows.Next() {
+				var pid, pJSON string
+				if err := pRows.Scan(&pid, &pJSON); err == nil {
+					if seenProposalIDs[pid] {
+						continue
+					}
+					pm := unmarshalMap(pJSON)
+					if sf, ok := stringField(pm, "source_file"); ok && isUnderDir(propDir, sf) {
+						toDelete = append(toDelete, pid)
+					}
+				}
+			}
+			pRows.Close()
+			for _, pid := range toDelete {
+				_, _ = tx.ExecContext(ctx, `DELETE FROM proposals WHERE proposal_id = ?`, pid)
+			}
+		}
+	}
+
+	// 2. Ingest evidence/<proposal_id>/*.md and track files present on disk for pruning.
+	seenEvidenceFiles := make(map[string]bool)
+	evDirScanned := false
 	if propDirs, rerr := os.ReadDir(evDir); rerr == nil {
+		evDirScanned = true
 		for _, pd := range propDirs {
 			if !pd.IsDir() {
 				continue
@@ -370,7 +403,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				if f.IsDir() || !strings.HasSuffix(strings.ToLower(f.Name()), ".md") {
 					continue
 				}
-				fullPath := filepath.Join(sub, f.Name())
+				fullPath := filepath.Clean(filepath.Join(sub, f.Name()))
 				ev, eerr := parseEvidenceMarkdown(fullPath, pd.Name(), e.nowRFC3339())
 				if eerr != nil {
 					return 0, 0, fmt.Errorf("parse evidence %q: %w", fullPath, eerr)
@@ -381,6 +414,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				if exists == 0 {
 					continue
 				}
+				seenEvidenceFiles[fullPath] = true
 
 				_, err := tx.ExecContext(ctx, `
 					INSERT INTO proposal_evidence (
@@ -401,15 +435,42 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				if err != nil {
 					return 0, 0, fmt.Errorf("upsert evidence %q: %w", fullPath, err)
 				}
-				_, _ = tx.ExecContext(ctx, `
-					UPDATE proposals
-					SET last_evidence_at = CASE WHEN last_evidence_at IS NULL OR last_evidence_at < ? THEN ? ELSE last_evidence_at END
-					WHERE proposal_id = ?`,
-					ev.CreatedAt, ev.CreatedAt, ev.ProposalID,
-				)
 				syncedEvidence++
 			}
 		}
+	} else if os.IsNotExist(rerr) {
+		evDirScanned = true
+	}
+
+	// Prune evidence rows whose Markdown source file belonged to evDir and was deleted.
+	if evDirScanned {
+		eRows, eerr := tx.QueryContext(ctx, `SELECT evidence_id, source_file FROM proposal_evidence WHERE source_file != ''`)
+		if eerr == nil {
+			var toDelete []string
+			for eRows.Next() {
+				var eid, sf string
+				if err := eRows.Scan(&eid, &sf); err == nil {
+					cleanSF := filepath.Clean(sf)
+					if isUnderDir(evDir, cleanSF) && !seenEvidenceFiles[cleanSF] {
+						toDelete = append(toDelete, eid)
+					}
+				}
+			}
+			eRows.Close()
+			for _, eid := range toDelete {
+				_, _ = tx.ExecContext(ctx, `DELETE FROM proposal_evidence WHERE evidence_id = ?`, eid)
+			}
+		}
+	}
+
+	// Recompute proposals.last_evidence_at accurately from remaining evidence rows.
+	for pid := range seenProposalIDs {
+		_, _ = tx.ExecContext(ctx, `
+			UPDATE proposals
+			SET last_evidence_at = (SELECT MAX(created_at) FROM proposal_evidence WHERE proposal_id = ?)
+			WHERE proposal_id = ?`,
+			pid, pid,
+		)
 	}
 
 	// 3. Ingest mirrored snapshots/<proposal_id>.json so revert survives DB rebuild.
@@ -748,4 +809,15 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return nil
+}
+
+func isUnderDir(parent, target string) bool {
+	if strings.TrimSpace(parent) == "" || strings.TrimSpace(target) == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }

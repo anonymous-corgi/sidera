@@ -110,6 +110,9 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	dryRun bool,
 	actor string,
 ) (memory.CuratorOutcome, string) {
+	// Zero DB or Markdown side effects whenever dryRun OR quorum_live_apply is false.
+	canMutate := !dryRun && e.cfg.Lifecycle.QuorumLiveApply
+
 	out := memory.CuratorOutcome{
 		ProposalID: prop.ProposalID,
 		TargetRef:  prop.TargetRef,
@@ -178,7 +181,8 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		}
 	}
 
-	// 4. Load evidence, check active objections, and tally independent votes.
+	// 4. Load evidence, anchor rolling window on newest evidence, resolve
+	//    latest-wins vote per (root_conv_id, task_id), and check active objections.
 	evidence, err := e.listProposalEvidence(ctx, prop.ProposalID, 500)
 	if err != nil {
 		out.Status = "skipped"
@@ -187,51 +191,111 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	}
 
 	now := e.now()
-	windowCutoff := now.AddDate(0, 0, -pol.RollingWindowDays)
+
+	// Anchor rolling_window_days on the proposal's newest evidence timestamp so
+	// rare problems can keep accumulating votes; keep objection_timeout_days
+	// anchored on real wall-clock now().
+	windowAnchor := now
+	hasAnchor := false
+	for _, ev := range evidence {
+		if t, terr := time.Parse(time.RFC3339, ev.CreatedAt); terr == nil {
+			if !hasAnchor || t.After(windowAnchor) {
+				windowAnchor = t
+				hasAnchor = true
+			}
+		}
+	}
+	if !hasAnchor && prop.LastEvidenceAt != "" {
+		if t, terr := time.Parse(time.RFC3339, prop.LastEvidenceAt); terr == nil {
+			windowAnchor = t
+		}
+	}
+	windowCutoff := windowAnchor.AddDate(0, 0, -pol.RollingWindowDays)
 	objCutoff := now.AddDate(0, 0, -pol.ObjectionTimeoutDays)
 
+	// Sort chronologically with deterministic tie-breaker (hit < verified < failed)
+	// so latest-wins per (root_conv_id, task_id) is always predictable.
+	sortedEv := append([]memory.ProposalEvidence(nil), evidence...)
+	sort.SliceStable(sortedEv, func(i, j int) bool {
+		if sortedEv[i].CreatedAt != sortedEv[j].CreatedAt {
+			return sortedEv[i].CreatedAt < sortedEv[j].CreatedAt
+		}
+		return evidenceKindOrder(sortedEv[i].Kind) < evidenceKindOrder(sortedEv[j].Kind)
+	})
+
+	type sessionVote struct {
+		kind           string // hit | verified | failed
+		verifiedCurRev bool
+	}
+	votesByKey := make(map[string]sessionVote)
 	hintSet := make(map[string]bool)
 	var activeObjections int
-	positiveKeys := make(map[string]bool)
-	verifiedCurKeys := make(map[string]bool)
-	failedKeys := make(map[string]bool)
 
-	for _, ev := range evidence {
+	for _, ev := range sortedEv {
 		evTime, terr := time.Parse(time.RFC3339, ev.CreatedAt)
-		if terr == nil && evTime.Before(windowCutoff) {
-			continue
-		}
-		voteKey := ev.RootConvID + "::" + ev.TaskID
-
-		switch ev.Kind {
-		case "hit":
-			positiveKeys[voteKey] = true
-		case "verified":
-			positiveKeys[voteKey] = true
-			if ev.PatchRev == prop.PatchRev {
-				verifiedCurKeys[voteKey] = true
-			}
-		case "failed":
-			failedKeys[voteKey] = true
-		case "objection":
+		if ev.Kind == "objection" {
 			if ev.PatchRev == prop.PatchRev && (terr != nil || !evTime.Before(objCutoff)) {
 				activeObjections++
 				hintSet[objectionHint(ev.ObjectionType)] = true
 			}
+			continue
+		}
+
+		if terr == nil && evTime.Before(windowCutoff) {
+			continue
+		}
+
+		voteKey := ev.RootConvID + "::" + ev.TaskID
+		cur := votesByKey[voteKey]
+
+		switch ev.Kind {
+		case "hit":
+			// A subsequent hit does not downgrade an already-verified vote from the same session+task,
+			// but does supersede an earlier failed vote.
+			if cur.kind != "verified" {
+				votesByKey[voteKey] = sessionVote{kind: "hit"}
+			}
+		case "verified":
+			prevVerCur := cur.kind == "verified" && cur.verifiedCurRev
+			votesByKey[voteKey] = sessionVote{
+				kind:           "verified",
+				verifiedCurRev: prevVerCur || ev.PatchRev == prop.PatchRev,
+			}
+		case "failed":
+			// Latest failed vote cancels any earlier hit/verified (including verifiedCurRev) from this session+task.
+			votesByKey[voteKey] = sessionVote{
+				kind:           "failed",
+				verifiedCurRev: false,
+			}
 		}
 	}
 
-	out.FailedVotes = len(failedKeys)
-	out.NetVotes = len(positiveKeys) - len(failedKeys)
-	out.VerifiedCurrentRev = len(verifiedCurKeys)
+	var positiveVotes, failedVotes, verifiedCur int
+	for _, v := range votesByKey {
+		switch v.kind {
+		case "hit":
+			positiveVotes++
+		case "verified":
+			positiveVotes++
+			if v.verifiedCurRev {
+				verifiedCur++
+			}
+		case "failed":
+			failedVotes++
+		}
+	}
+
+	out.FailedVotes = failedVotes
+	out.NetVotes = positiveVotes - failedVotes
+	out.VerifiedCurrentRev = verifiedCur
 
 	if activeObjections > 0 {
 		hints := sortedKeys(hintSet)
 		out.Status = "contested"
 		out.Hints = hints
 		out.Reason = fmt.Sprintf("%d active objection(s) on patch_rev %d", activeObjections, prop.PatchRev)
-		if !dryRun && prop.Status != "contested" {
-			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET status = 'contested' WHERE proposal_id = ?`, prop.ProposalID)
+		if canMutate {
+			e.markProposalContested(ctx, prop, out.Reason, actor)
 		}
 		return out, ""
 	}
@@ -266,8 +330,8 @@ func (e *CoreEngine) evaluateQuorumProposal(
 			out.Status = "contested"
 			out.Hints = []string{"needs_rebase"}
 			out.Reason = aerr.Error()
-			if !dryRun && prop.Status != "contested" {
-				_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET status = 'contested' WHERE proposal_id = ?`, prop.ProposalID)
+			if canMutate {
+				e.markProposalContested(ctx, prop, out.Reason, actor)
 			}
 			return out, ""
 		}
@@ -287,7 +351,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
-	if !e.cfg.Lifecycle.QuorumLiveApply {
+	if !canMutate {
 		out.Status = "blocked_by_config"
 		out.Reason = "quorum met, but lifecycle.quorum_live_apply is false (enable explicitly in memory.yaml for live writes)"
 		return out, ""
@@ -310,6 +374,48 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Reason = "applied cleanly with pre-write snapshot"
 	}
 	return out, prop.ProposalID
+}
+
+// markProposalContested updates SQLite status='contested' AND writes the status
+// back to proposals/<id>.md so the Markdown source of truth stays in sync.
+func (e *CoreEngine) markProposalContested(ctx context.Context, prop memory.Proposal, reason, actor string) {
+	if prop.Status == "contested" {
+		return
+	}
+	disc := append([]memory.DiscussionNote{}, prop.Discussion...)
+	disc = append(disc, memory.DiscussionNote{
+		Timestamp: e.nowRFC3339(),
+		Actor:     defaultActor(actor),
+		Kind:      "contested",
+		Body:      "Marked contested: " + reason,
+	})
+	_, err := e.handles.RW.ExecContext(ctx, `
+		UPDATE proposals SET status = 'contested', discussion_json = ? WHERE proposal_id = ?`,
+		marshalJSONString(disc, "[]"), prop.ProposalID,
+	)
+	if err != nil {
+		return
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "proposal.contested", "proposal", prop.ProposalID, actor,
+		map[string]any{"status": prop.Status},
+		map[string]any{"status": "contested", "reason": reason},
+	)
+	if updated, err := e.getProposalByID(ctx, prop.ProposalID); err == nil {
+		_, _ = e.writeProposalMarkdown(updated)
+	}
+}
+
+func evidenceKindOrder(kind string) int {
+	switch kind {
+	case "hit":
+		return 1
+	case "verified":
+		return 2
+	case "failed":
+		return 3
+	default:
+		return 4
+	}
 }
 
 func (e *CoreEngine) targetInCooldown(ctx context.Context, rootID, relPath string, cooldownDays int) (bool, string) {

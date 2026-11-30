@@ -495,8 +495,14 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	if err != nil {
 		return memory.ReflectResponse{}, err
 	}
-	if _, merr := e.writeProposalMarkdown(prop); merr != nil {
+	if mdPath, merr := e.writeProposalMarkdown(prop); merr != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("write proposal markdown: %w", merr)
+	} else if mdPath != "" {
+		if prop.Payload == nil {
+			prop.Payload = make(map[string]any)
+		}
+		prop.Payload["source_file"] = mdPath
+		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(prop.Payload, "{}"), id)
 	}
 
 	resp := memory.ReflectResponse{
@@ -645,8 +651,14 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	if err != nil {
 		return memory.ReflectResponse{}, err
 	}
-	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+	if mdPath, merr := e.writeProposalMarkdown(updated); merr != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("update proposal markdown: %w", merr)
+	} else if mdPath != "" {
+		if updated.Payload == nil {
+			updated.Payload = make(map[string]any)
+		}
+		updated.Payload["source_file"] = mdPath
+		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(updated.Payload, "{}"), targetID)
 	}
 
 	resp := memory.ReflectResponse{
