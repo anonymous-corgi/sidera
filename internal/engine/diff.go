@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,12 +17,14 @@ var ErrNeedsRebase = errors.New("patch does not apply cleanly; needs rebase")
 
 // ParsedDiff represents a single-file unified diff.
 type ParsedDiff struct {
-	OldPath   string
-	NewPath   string
-	IsAdd     bool
-	IsDelete  bool
-	Hunks     []DiffHunk
-	DiffLines int // count of '+' and '-' content lines (excluding headers)
+	OldPath      string
+	NewPath      string
+	IsAdd        bool
+	IsDelete     bool
+	Hunks        []DiffHunk
+	DiffLines    int // total count of '+' and '-' content lines (excluding headers)
+	AddedLines   int // count of '+' content lines
+	RemovedLines int // count of '-' content lines
 }
 
 type DiffHunk struct {
@@ -114,10 +117,16 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 		}
 
 		if strings.HasPrefix(line, `\ No newline at end of file`) {
-			if lastOp == '-' {
+			switch lastOp {
+			case '-':
 				curHunk.OldNoNewline = true
-			} else {
+			case '+':
 				curHunk.NewNoNewline = true
+			case ' ':
+				curHunk.OldNoNewline = true
+				curHunk.NewNoNewline = true
+			default:
+				return nil, fmt.Errorf("unexpected %q before any hunk line", line)
 			}
 			continue
 		}
@@ -142,8 +151,12 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 		switch op {
 		case ' ', '+', '-':
 			curHunk.Lines = append(curHunk.Lines, DiffLine{Op: op, Text: line[1:]})
-			if op == '+' || op == '-' {
+			if op == '+' {
 				pd.DiffLines++
+				pd.AddedLines++
+			} else if op == '-' {
+				pd.DiffLines++
+				pd.RemovedLines++
 			}
 			lastOp = op
 		default:
@@ -189,6 +202,116 @@ func hunkComplete(h DiffHunk) bool {
 	return oldSeen >= h.OldCount && newSeen >= h.NewCount
 }
 
+// FormatUnifiedDiff serializes a ParsedDiff into canonical git unified diff
+// text with explicit leading prefixes (' ', '+', '-') on every hunk line so
+// empty context lines and EOF newline markers round-trip losslessly.
+func FormatUnifiedDiff(pd *ParsedDiff) string {
+	if pd == nil {
+		return ""
+	}
+	var b strings.Builder
+	if pd.OldPath != "" {
+		b.WriteString("--- " + pd.OldPath + "\n")
+	}
+	if pd.NewPath != "" {
+		b.WriteString("+++ " + pd.NewPath + "\n")
+	}
+	for _, h := range pd.Hunks {
+		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", h.OldStart, h.OldCount, h.NewStart, h.NewCount)
+		lastOldIdx := -1
+		lastNewIdx := -1
+		for i, l := range h.Lines {
+			if l.Op == '-' || l.Op == ' ' {
+				lastOldIdx = i
+			}
+			if l.Op == '+' || l.Op == ' ' {
+				lastNewIdx = i
+			}
+		}
+		for i, l := range h.Lines {
+			b.WriteByte(l.Op)
+			b.WriteString(l.Text)
+			b.WriteByte('\n')
+			if h.OldNoNewline && h.NewNoNewline && l.Op == ' ' && i == lastOldIdx && i == lastNewIdx {
+				b.WriteString(`\ No newline at end of file` + "\n")
+			} else {
+				if h.OldNoNewline && l.Op == '-' && i == lastOldIdx {
+					b.WriteString(`\ No newline at end of file` + "\n")
+				}
+				if h.NewNoNewline && l.Op == '+' && i == lastNewIdx {
+					b.WriteString(`\ No newline at end of file` + "\n")
+				}
+			}
+		}
+	}
+	return b.String()
+}
+
+func headerMatchesTarget(raw, gitPrefix, normTarget string) (display string, ok bool) {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '\t'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	if s == "" || s == "/dev/null" {
+		return s, false
+	}
+	s = filepath.ToSlash(s)
+	rawNorm := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(s, "./")))
+	if rawNorm == normTarget {
+		return rawNorm, true
+	}
+	if gitPrefix != "" && strings.HasPrefix(s, gitPrefix) {
+		stripped := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(strings.TrimPrefix(s, gitPrefix), "./")))
+		if stripped == normTarget {
+			return stripped, true
+		}
+		return stripped, false
+	}
+	return rawNorm, false
+}
+
+// ValidateDiffTargetPath verifies that the unified diff's ---/+++ headers match
+// targetRelPath so a patch written for another file cannot be applied by mistake.
+func ValidateDiffTargetPath(pd *ParsedDiff, targetRelPath string) error {
+	if pd == nil {
+		return fmt.Errorf("nil parsed diff")
+	}
+	normTarget := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(strings.TrimSpace(targetRelPath), "./")))
+	if normTarget == "" || normTarget == "." {
+		return fmt.Errorf("path_mismatch: empty target relative path")
+	}
+	switch {
+	case pd.IsAdd:
+		if strings.TrimSpace(pd.NewPath) == "" || strings.TrimSpace(pd.NewPath) == "/dev/null" {
+			return fmt.Errorf("path_mismatch: add diff missing +++ target path")
+		}
+		if got, ok := headerMatchesTarget(pd.NewPath, "b/", normTarget); !ok {
+			return fmt.Errorf("path_mismatch: diff header +++ %q does not match target %q", got, normTarget)
+		}
+	case pd.IsDelete:
+		if strings.TrimSpace(pd.OldPath) == "" || strings.TrimSpace(pd.OldPath) == "/dev/null" {
+			return fmt.Errorf("path_mismatch: delete diff missing --- target path")
+		}
+		if got, ok := headerMatchesTarget(pd.OldPath, "a/", normTarget); !ok {
+			return fmt.Errorf("path_mismatch: diff header --- %q does not match target %q", got, normTarget)
+		}
+	default:
+		if strings.TrimSpace(pd.OldPath) == "" || strings.TrimSpace(pd.NewPath) == "" {
+			return fmt.Errorf("path_mismatch: modify diff must include both --- and +++ headers matching %q", normTarget)
+		}
+		if got, ok := headerMatchesTarget(pd.OldPath, "a/", normTarget); !ok {
+			return fmt.Errorf("path_mismatch: diff header --- %q does not match target %q", got, normTarget)
+		}
+		if got, ok := headerMatchesTarget(pd.NewPath, "b/", normTarget); !ok {
+			return fmt.Errorf("path_mismatch: diff header +++ %q does not match target %q", got, normTarget)
+		}
+	}
+	return nil
+}
+
 // ApplyUnifiedDiff applies a parsed unified diff against currentBytes.
 // When baseSHA mismatches currentBytes, it attempts unique context-offset
 // matching (3-way-style fuzzy apply); on conflict/ambiguity it returns ErrNeedsRebase.
@@ -200,17 +323,24 @@ func ApplyUnifiedDiff(currentBytes []byte, existed bool, pd *ParsedDiff, baseSHA
 	// File deletion (`+++ /dev/null`).
 	if pd.IsDelete {
 		if !existed {
-			return nil, true, false, fmt.Errorf("%w: target file does not exist for delete", ErrNeedsRebase)
+			return nil, false, false, fmt.Errorf("%w: target file does not exist for delete", ErrNeedsRebase)
 		}
-		if baseSHA != "" && sha256Hex(currentBytes) != baseSHA {
-			// Verify hunk context matches if provided.
-			if len(pd.Hunks) == 0 {
-				return nil, false, false, fmt.Errorf("%w: base_sha mismatch on delete", ErrNeedsRebase)
-			}
-			if _, _, err := applyHunks(currentBytes, pd.Hunks, true); err != nil {
+		if strings.TrimSpace(baseSHA) == "" {
+			return nil, false, false, fmt.Errorf("%w: delete requires base_sha to prevent deleting unreviewed content", ErrNeedsRebase)
+		}
+		shaDiverged := sha256Hex(currentBytes) != baseSHA
+		if shaDiverged && len(pd.Hunks) == 0 {
+			return nil, false, false, fmt.Errorf("%w: base_sha mismatch on delete without hunks", ErrNeedsRebase)
+		}
+		if len(pd.Hunks) > 0 {
+			rem, usedFuzzy, err := applyHunks(currentBytes, pd.Hunks, shaDiverged)
+			if err != nil {
 				return nil, false, false, err
 			}
-			return nil, true, true, nil
+			if len(rem) != 0 {
+				return nil, false, false, fmt.Errorf("%w: delete patch does not cover entire current file (%d bytes remain)", ErrNeedsRebase, len(rem))
+			}
+			return nil, true, usedFuzzy || shaDiverged, nil
 		}
 		return nil, true, false, nil
 	}
@@ -252,7 +382,25 @@ func ApplyUnifiedDiff(currentBytes []byte, existed bool, pd *ParsedDiff, baseSHA
 	return out, false, usedFuzzy || shaDiverged, nil
 }
 
+func detectDominantEOL(b []byte) string {
+	crlf, lfOnly := 0, 0
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\n' {
+			if i > 0 && b[i-1] == '\r' {
+				crlf++
+			} else {
+				lfOnly++
+			}
+		}
+	}
+	if crlf > lfOnly {
+		return "\r\n"
+	}
+	return "\n"
+}
+
 func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte, bool, error) {
+	eol := detectDominantEOL(currentBytes)
 	rawStr := strings.ReplaceAll(string(currentBytes), "\r\n", "\n")
 	hadTrailingNL := strings.HasSuffix(rawStr, "\n")
 	trimmed := strings.TrimSuffix(rawStr, "\n")
@@ -267,12 +415,15 @@ func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte,
 	}
 
 	offset := 0
+	minSearchIdx := 0
 	usedFuzzy := false
 	newNoNewline := !hadTrailingNL
 
 	for hi, h := range hunks {
 		var oldSeg, newSeg []string
+		var lastOp byte
 		for _, l := range h.Lines {
+			lastOp = l.Op
 			switch l.Op {
 			case ' ':
 				oldSeg = append(oldSeg, l.Text)
@@ -284,36 +435,44 @@ func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte,
 			}
 		}
 
-		// Expected 0-based start index.
-		expectedIdx := h.OldStart - 1 + offset
-		if expectedIdx < 0 {
-			expectedIdx = 0
-		}
-
-		matchIdx := -1
-		if sliceMatchesAt(docLines, oldSeg, expectedIdx) {
+		var matchIdx int
+		if len(oldSeg) == 0 {
+			// Zero-context insertion (-U0): unified diff OldStart is the 1-based
+			// line immediately preceding the insertion point (0 = top of file).
+			if allowFuzzy {
+				return nil, false, fmt.Errorf("%w: hunk #%d has no context lines for fuzzy apply", ErrNeedsRebase, hi+1)
+			}
+			expectedIdx := h.OldStart + offset
+			if expectedIdx < minSearchIdx || expectedIdx > len(docLines) {
+				return nil, false, fmt.Errorf("%w: hunk #%d zero-context insert index %d out of bounds [min=%d, len=%d]",
+					ErrNeedsRebase, hi+1, expectedIdx, minSearchIdx, len(docLines))
+			}
 			matchIdx = expectedIdx
-		} else if len(oldSeg) > 0 {
-			// Context-based offset search (3-way-style apply when unrelated lines shifted).
-			var matches []int
-			for pos := 0; pos <= len(docLines)-len(oldSeg); pos++ {
-				if sliceMatchesAt(docLines, oldSeg, pos) {
-					matches = append(matches, pos)
+		} else {
+			expectedIdx := h.OldStart - 1 + offset
+			if expectedIdx >= minSearchIdx && sliceMatchesAt(docLines, oldSeg, expectedIdx) {
+				matchIdx = expectedIdx
+			} else {
+				// Context-based offset search starting after the previous hunk's
+				// inserted lines so later hunks cannot match newly added text.
+				var matches []int
+				for pos := minSearchIdx; pos <= len(docLines)-len(oldSeg); pos++ {
+					if sliceMatchesAt(docLines, oldSeg, pos) {
+						matches = append(matches, pos)
+					}
+				}
+				if len(matches) == 1 {
+					matchIdx = matches[0]
+					usedFuzzy = true
+				} else if len(matches) > 1 {
+					return nil, false, fmt.Errorf("%w: hunk #%d context matched %d locations ambiguously", ErrNeedsRebase, hi+1, len(matches))
+				} else {
+					return nil, false, fmt.Errorf("%w: hunk #%d context not found in target file", ErrNeedsRebase, hi+1)
 				}
 			}
-			if len(matches) == 1 {
-				matchIdx = matches[0]
-				usedFuzzy = true
-			} else if len(matches) > 1 {
-				return nil, false, fmt.Errorf("%w: hunk #%d context matched %d locations ambiguously", ErrNeedsRebase, hi+1, len(matches))
-			} else {
-				return nil, false, fmt.Errorf("%w: hunk #%d context not found in target file", ErrNeedsRebase, hi+1)
-			}
-		} else if allowFuzzy {
-			return nil, false, fmt.Errorf("%w: hunk #%d has no context lines for fuzzy apply", ErrNeedsRebase, hi+1)
-		} else {
-			matchIdx = min(expectedIdx, len(docLines))
 		}
+
+		atEOF := matchIdx+len(oldSeg) == len(docLines)
 
 		// Splice newSeg in place of oldSeg at matchIdx.
 		updated := make([]string, 0, len(docLines)-len(oldSeg)+len(newSeg))
@@ -321,17 +480,29 @@ func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte,
 		updated = append(updated, newSeg...)
 		updated = append(updated, docLines[matchIdx+len(oldSeg):]...)
 		docLines = updated
-		offset = matchIdx - (h.OldStart - 1) + (len(newSeg) - len(oldSeg))
-		if hi == len(hunks)-1 && h.NewNoNewline {
-			newNoNewline = true
-		} else if hi == len(hunks)-1 && !h.NewNoNewline && hadTrailingNL {
-			newNoNewline = false
+
+		minSearchIdx = matchIdx + len(newSeg)
+		if len(oldSeg) == 0 {
+			offset = matchIdx - h.OldStart + len(newSeg)
+		} else {
+			offset = matchIdx - (h.OldStart - 1) + (len(newSeg) - len(oldSeg))
+		}
+
+		// Update EOF trailing-newline state only when this hunk touches EOF.
+		if atEOF {
+			if h.NewNoNewline {
+				newNoNewline = true
+			} else if h.OldNoNewline {
+				newNoNewline = false
+			} else if lastOp == '+' {
+				newNoNewline = false
+			}
 		}
 	}
 
-	res := strings.Join(docLines, "\n")
+	res := strings.Join(docLines, eol)
 	if len(docLines) > 0 && !newNoNewline {
-		res += "\n"
+		res += eol
 	}
 	return []byte(res), usedFuzzy, nil
 }

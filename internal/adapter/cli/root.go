@@ -557,7 +557,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// resolve
 	// -----------------------------------------------------------------------
-	var resApprove, resReject, resRevert, resApplyWrite bool
+	var resApprove, resReject, resRevert, resApplyWrite, resForce bool
 	var resReason, resActor string
 	resolveCmd := &cobra.Command{
 		Use:   "resolve <proposal-id>",
@@ -593,6 +593,7 @@ func NewRootCmd() *cobra.Command {
 				ProposalID: args[0],
 				Decision:   decision,
 				ApplyWrite: resApplyWrite,
+				Force:      resForce,
 				Reason:     resReason,
 				Actor:      resActor,
 			})
@@ -606,6 +607,7 @@ func NewRootCmd() *cobra.Command {
 	resolveCmd.Flags().BoolVar(&resReject, "reject", false, "Reject the proposal")
 	resolveCmd.Flags().BoolVar(&resRevert, "revert", false, "Revert an applied proposal using its pre-write snapshot")
 	resolveCmd.Flags().BoolVar(&resApplyWrite, "apply-write", false, "Write approved promote_to_target/file_patch content directly to the confined write_root file")
+	resolveCmd.Flags().BoolVar(&resForce, "force", false, "Bypass revert safety checks (status=applied and post_sha match)")
 	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution or revert note")
 	resolveCmd.Flags().StringVar(&resActor, "actor", "cli", "Resolver identity")
 	rootCmd.AddCommand(resolveCmd)
@@ -654,6 +656,7 @@ func NewRootCmd() *cobra.Command {
 	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))
 	// -----------------------------------------------------------------------
 	var revReason string
+	var revForce bool
 	revertCmd := &cobra.Command{
 		Use:   "revert <proposal-id>",
 		Short: "One-step rollback of an applied proposal using its pre-write snapshot",
@@ -669,6 +672,7 @@ func NewRootCmd() *cobra.Command {
 				Mode:       "single",
 				ProposalID: args[0],
 				Decision:   "revert",
+				Force:      revForce,
 				Reason:     revReason,
 				Actor:      "cli",
 			})
@@ -679,6 +683,7 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	revertCmd.Flags().StringVar(&revReason, "reason", "", "Reason for reverting")
+	revertCmd.Flags().BoolVar(&revForce, "force", false, "Force revert even if target file changed after apply or proposal status is not applied")
 	rootCmd.AddCommand(revertCmd)
 
 	// -----------------------------------------------------------------------

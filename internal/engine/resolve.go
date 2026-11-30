@@ -156,6 +156,22 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}, nil
 	}
 
+	// Serialize live file writes against overlapping curator/revert runs.
+	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if err != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("acquire write lock: %w", err)
+	}
+	defer func() { _ = unlock() }()
+
+	// Re-fetch proposal under lock to confirm it has not been concurrently resolved.
+	prop, err = e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if prop.Status != "pending" && prop.Status != "contested" {
+		return memory.ResolveResponse{}, fmt.Errorf("proposal %q is already %q", prop.ProposalID, prop.Status)
+	}
+
 	// Read pre-write bytes for snapshot.
 	curBytes, rerr := os.ReadFile(confined)
 	existed := rerr == nil
@@ -171,6 +187,9 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		if perr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("parse unified diff: %w", perr)
 		}
+		if verr := ValidateDiffTargetPath(pd, relPath); verr != nil {
+			return memory.ResolveResponse{}, verr
+		}
 		nb, del, _, aerr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA)
 		if aerr != nil {
 			return memory.ResolveResponse{}, aerr
@@ -178,7 +197,11 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		newBytes = nb
 		isDelete = del
 	} else if prop.ChangeKind == "delete" {
-		isDelete = true
+		_, del, _, aerr := ApplyUnifiedDiff(curBytes, existed, &ParsedDiff{IsDelete: true}, prop.BaseSHA)
+		if aerr != nil {
+			return memory.ResolveResponse{}, aerr
+		}
+		isDelete = del
 	} else if content, hasContent := stringField(prop.Payload, "content"); hasContent {
 		newBytes = []byte(content)
 	} else if appendText, hasAppend := stringField(prop.Payload, "append_text"); hasAppend {
@@ -208,7 +231,9 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 
 // applyPatchWithSnapshot captures a pre-write snapshot (both in SQLite and
 // mirrored in proposal_store/snapshots/ when configured), writes/deletes the
-// confined target atomically, updates proposal & promoted memories, and logs audit.
+// confined target atomically, updates proposal & promoted memories with a
+// guarded status CAS, rolls back disk changes if the DB tx fails, and syncs
+// the Markdown status back to disk.
 func (e *CoreEngine) applyPatchWithSnapshot(
 	ctx context.Context,
 	root memory.RootEntry,
@@ -220,6 +245,10 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 	isDelete bool,
 	actor string,
 ) (string, error) {
+	if isTerminalProposalStatus(prop.Status) {
+		return "", fmt.Errorf("refusing to apply proposal %q already in terminal status %q", prop.ProposalID, prop.Status)
+	}
+
 	nowStr := e.nowRFC3339()
 	snapID := e.newID("snap")
 	if preBytes == nil {
@@ -234,8 +263,8 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		postSHA = sha256Hex(newBytes)
 	}
 
-	// 1. Write snapshot mirror first so revert is possible even if DB is later rebuilt.
-	_, _ = e.writeSnapshotMirror(fileSnapshotDisk{
+	// 1. Write immutable pre-apply snapshot mirror first (never overwrites an existing mirror).
+	mirrorPath, merr := e.writeSnapshotMirror(fileSnapshotDisk{
 		SnapshotID:    snapID,
 		ProposalID:    prop.ProposalID,
 		RootID:        root.RootID,
@@ -246,28 +275,53 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		PreContentB64: base64.StdEncoding.EncodeToString(preBytes),
 		CreatedAt:     nowStr,
 	})
+	if merr != nil {
+		return "", fmt.Errorf("write snapshot mirror: %w", merr)
+	}
+
+	rollbackDisk := func() {
+		if existed {
+			_ = fsutil.EnsureDir(filepath.Dir(confined), 0o755)
+			_ = atomicWriteFile(confined, preBytes, 0o644)
+		} else {
+			_ = os.Remove(confined)
+		}
+		if mirrorPath != "" {
+			_ = os.Remove(mirrorPath)
+		}
+	}
 
 	// 2. Apply filesystem change atomically.
 	if isDelete {
 		if err := os.Remove(confined); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if mirrorPath != "" {
+				_ = os.Remove(mirrorPath)
+			}
 			return "", fmt.Errorf("remove target file: %w", err)
 		}
 	} else {
 		if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
+			if mirrorPath != "" {
+				_ = os.Remove(mirrorPath)
+			}
 			return "", fmt.Errorf("create target parent dir: %w", err)
 		}
 		if err := atomicWriteFile(confined, newBytes, 0o644); err != nil {
+			if mirrorPath != "" {
+				_ = os.Remove(mirrorPath)
+			}
 			return "", fmt.Errorf("atomic write target file: %w", err)
 		}
 	}
 
-	// 3. Persist snapshot + proposal state + evidence promotion + audit inside one tx.
+	// 3. Persist snapshot + guarded proposal status CAS + evidence promotion + audit inside one tx.
 	existedInt := 0
 	if existed {
 		existedInt = 1
 	}
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
+		rollbackDisk()
 		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -277,19 +331,27 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		snapID, prop.ProposalID, root.RootID, relPath, existedInt, preSHA, postSHA, preBytes, nowStr,
 	); err != nil {
+		rollbackDisk()
 		return "", fmt.Errorf("insert file_snapshot: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?
-		WHERE proposal_id = ?`,
+		WHERE proposal_id = ? AND status IN ('pending', 'contested', 'approved')`,
 		snapID, nowStr, actor, prop.ProposalID,
-	); err != nil {
+	)
+	if err != nil {
+		rollbackDisk()
 		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		rollbackDisk()
+		return "", fmt.Errorf("proposal %q is no longer open (concurrent status update)", prop.ProposalID)
 	}
 
 	for _, memID := range prop.EvidenceIDs {
 		if _, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'promoted', updated_at = ? WHERE id = ?`, nowStr, memID); err != nil {
+			rollbackDisk()
 			return "", err
 		}
 	}
@@ -298,17 +360,16 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		map[string]any{"status": prop.Status, "pre_sha": preSHA, "existed": existed},
 		map[string]any{"status": "applied", "snapshot_id": snapID, "post_sha": postSHA, "deleted": isDelete, "written_path": confined},
 	); err != nil {
+		rollbackDisk()
 		return "", err
 	}
 
 	if err := tx.Commit(); err != nil {
+		rollbackDisk()
 		return "", err
 	}
 
-	// 4. Sync proposal Markdown status and re-index target hash.
-	if updated, err := e.getProposalByID(ctx, prop.ProposalID); err == nil {
-		_, _ = e.writeProposalMarkdown(updated)
-	}
+	// 4. Re-index target hash and persist proposal Markdown status (surfacing any write error).
 	if isDelete {
 		_, _ = e.discoverMarkMissing(ctx, memory.DiscoverRequest{
 			Mode:    "mark_missing",
@@ -325,29 +386,79 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 			Actor:   actor,
 		})
 	}
+
+	updated, err := e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return snapID, fmt.Errorf("reload applied proposal %q: %w", prop.ProposalID, err)
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return snapID, fmt.Errorf("write applied status to proposal markdown: %w", merr)
+	}
 	return snapID, nil
 }
 
-// resolveRevert performs one-step rollback of an applied proposal using its
-// pre-write snapshot (from SQLite file_snapshots or proposal_store/snapshots/).
+// resolveRevert performs safe one-step rollback of an applied proposal using
+// its pre-write snapshot (from SQLite file_snapshots or proposal_store/snapshots/).
+// Unless req.Force is set, it requires status=="applied" and current file SHA == post_sha,
+// and always captures a pre-revert safety snapshot before overwriting the file.
 func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
 	actor := req.Actor
 	if actor == "" {
 		actor = "human"
 	}
 
-	var snapID, rootID, relPath, preSHA string
+	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if err != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("acquire revert lock: %w", err)
+	}
+	defer func() { _ = unlock() }()
+
+	// Sync Markdown proposal store first so reverting after a DB rebuild still
+	// finds the proposal row and writes status='reverted' back to Markdown.
+	if !req.SkipSync {
+		if _, _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals before revert: %w", err)
+		}
+	}
+
+	prop, err := e.getProposalByID(ctx, req.ProposalID)
+	if err != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("load proposal %q for revert: %w", req.ProposalID, err)
+	}
+	if !req.Force && prop.Status != "applied" {
+		return memory.ResolveResponse{}, fmt.Errorf("refusing to revert proposal %q with status %q (expected \"applied\"; pass force to override)", prop.ProposalID, prop.Status)
+	}
+
+	var snapID, rootID, relPath, preSHA, postSHA string
 	var existed bool
 	var preContent []byte
-
 	var existedInt int
-	err := e.handles.RO.QueryRowContext(ctx, `
-		SELECT snapshot_id, root_id, rel_path, existed, pre_sha, pre_content
-		FROM file_snapshots
-		WHERE proposal_id = ?
-		ORDER BY created_at DESC LIMIT 1`, req.ProposalID).Scan(
-		&snapID, &rootID, &relPath, &existedInt, &preSHA, &preContent,
-	)
+
+	querySnap := func() error {
+		if prop.SnapshotID != "" {
+			err := e.handles.RO.QueryRowContext(ctx, `
+				SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
+				FROM file_snapshots
+				WHERE snapshot_id = ?`, prop.SnapshotID).Scan(
+				&snapID, &rootID, &relPath, &existedInt, &preSHA, &postSHA, &preContent,
+			)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		return e.handles.RO.QueryRowContext(ctx, `
+			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
+			FROM file_snapshots
+			WHERE proposal_id = ?
+			ORDER BY created_at ASC LIMIT 1`, req.ProposalID).Scan(
+			&snapID, &rootID, &relPath, &existedInt, &preSHA, &postSHA, &preContent,
+		)
+	}
+
+	err = querySnap()
 	if err == nil {
 		existed = existedInt == 1
 	} else if errors.Is(err, sql.ErrNoRows) {
@@ -364,6 +475,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		relPath = mirror.RelPath
 		existed = mirror.Existed
 		preSHA = mirror.PreSHA
+		postSHA = mirror.PostSHA
 		preContent, _ = base64.StdEncoding.DecodeString(mirror.PreContentB64)
 	} else {
 		return memory.ResolveResponse{}, err
@@ -381,6 +493,51 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, err
 	}
 
+	// Inspect current file state to verify post_sha and capture a pre-revert safety snapshot.
+	curBytes, rerr := os.ReadFile(confined)
+	curExisted := rerr == nil
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return memory.ResolveResponse{}, fmt.Errorf("read current target before revert: %w", rerr)
+	}
+	if curBytes == nil {
+		curBytes = []byte{}
+	}
+	curSHA := ""
+	if curExisted {
+		curSHA = sha256Hex(curBytes)
+	}
+	if !req.Force && curSHA != postSHA {
+		return memory.ResolveResponse{}, fmt.Errorf(
+			"refusing to revert %q: target file %q changed after apply (current_sha=%q != post_sha=%q); pass force to overwrite",
+			req.ProposalID, relPath, curSHA, postSHA,
+		)
+	}
+
+	nowStr := e.nowRFC3339()
+	preRevSnapID := e.newID("snap_prerev")
+	if _, merr := e.writePreRevertSnapshotMirror(fileSnapshotDisk{
+		SnapshotID:    preRevSnapID,
+		ProposalID:    req.ProposalID,
+		RootID:        root.RootID,
+		RelPath:       relPath,
+		Existed:       curExisted,
+		PreSHA:        curSHA,
+		PostSHA:       preSHA,
+		PreContentB64: base64.StdEncoding.EncodeToString(curBytes),
+		CreatedAt:     nowStr,
+	}); merr != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("write pre-revert safety snapshot mirror: %w", merr)
+	}
+
+	rollbackRevertDisk := func() {
+		if curExisted {
+			_ = fsutil.EnsureDir(filepath.Dir(confined), 0o755)
+			_ = atomicWriteFile(confined, curBytes, 0o644)
+		} else {
+			_ = os.Remove(confined)
+		}
+	}
+
 	if existed {
 		if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
 			return memory.ResolveResponse{}, err
@@ -394,25 +551,48 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		}
 	}
 
-	nowStr := e.nowRFC3339()
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
+		rollbackRevertDisk()
 		return memory.ResolveResponse{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, _ = tx.ExecContext(ctx, `
+	curExistedInt := 0
+	if curExisted {
+		curExistedInt = 1
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO file_snapshots (snapshot_id, proposal_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		preRevSnapID, req.ProposalID, root.RootID, relPath, curExistedInt, curSHA, preSHA, curBytes, nowStr,
+	); err != nil {
+		rollbackRevertDisk()
+		return memory.ResolveResponse{}, fmt.Errorf("insert pre-revert snapshot: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'reverted', resolved_at = ?, resolved_by = ?, resolution_note = ?
 		WHERE proposal_id = ?`,
 		nowStr, actor, req.Reason, req.ProposalID,
 	)
+	if err != nil {
+		rollbackRevertDisk()
+		return memory.ResolveResponse{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		rollbackRevertDisk()
+		return memory.ResolveResponse{}, fmt.Errorf("proposal %q not found in SQLite during revert commit", req.ProposalID)
+	}
 	if err := e.logAudit(ctx, tx, "proposal.revert", "proposal", req.ProposalID, actor,
-		map[string]any{"snapshot_id": snapID},
+		map[string]any{"snapshot_id": snapID, "pre_revert_snapshot_id": preRevSnapID, "pre_revert_sha": curSHA, "force": req.Force},
 		map[string]any{"status": "reverted", "restored_existed": existed, "restored_sha": preSHA, "reason": req.Reason},
 	); err != nil {
+		rollbackRevertDisk()
 		return memory.ResolveResponse{}, err
 	}
 	if err := tx.Commit(); err != nil {
+		rollbackRevertDisk()
 		return memory.ResolveResponse{}, err
 	}
 
@@ -432,17 +612,22 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		})
 	}
 
-	var updatedPtr *memory.Proposal
-	if updated, err := e.getProposalByID(ctx, req.ProposalID); err == nil {
-		_, _ = e.writeProposalMarkdown(updated)
-		updatedPtr = &updated
+	updated, err := e.getProposalByID(ctx, req.ProposalID)
+	if err != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("reload reverted proposal %q: %w", req.ProposalID, err)
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("write reverted status to proposal markdown: %w", merr)
 	}
 	return memory.ResolveResponse{
 		Status:      "reverted",
-		Proposal:    updatedPtr,
+		Proposal:    &updated,
 		WrittenPath: confined,
 		SnapshotID:  snapID,
 		AffectedIDs: []string{req.ProposalID},
+		Meta: map[string]any{
+			"pre_revert_snapshot_id": preRevSnapID,
+		},
 	}, nil
 }
 

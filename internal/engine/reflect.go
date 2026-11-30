@@ -457,10 +457,16 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		payload[k] = v
 	}
 	if strings.TrimSpace(d.Patch) != "" {
-		if _, err := ParseUnifiedDiff(d.Patch); err != nil {
+		pd, err := ParseUnifiedDiff(d.Patch)
+		if err != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("invalid unified diff patch: %w", err)
 		}
-		payload["patch"] = d.Patch
+		if d.TargetPath != "" {
+			if err := ValidateDiffTargetPath(pd, d.TargetPath); err != nil {
+				return memory.ReflectResponse{}, err
+			}
+		}
+		payload["patch"] = FormatUnifiedDiff(pd)
 	}
 
 	id := strings.TrimSpace(d.ProposalID)
@@ -590,10 +596,25 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		payload[k] = v
 	}
 	if strings.TrimSpace(d.Patch) != "" {
-		if _, err := ParseUnifiedDiff(d.Patch); err != nil {
+		pd, err := ParseUnifiedDiff(d.Patch)
+		if err != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("invalid unified diff patch: %w", err)
 		}
-		payload["patch"] = d.Patch
+		targetPath := d.TargetPath
+		if targetPath == "" {
+			targetPath = oldProp.TargetPath
+		}
+		if targetPath == "" {
+			if _, rel, ok := splitTargetRef(oldProp); ok {
+				targetPath = rel
+			}
+		}
+		if targetPath != "" {
+			if err := ValidateDiffTargetPath(pd, targetPath); err != nil {
+				return memory.ReflectResponse{}, err
+			}
+		}
+		payload["patch"] = FormatUnifiedDiff(pd)
 	}
 
 	baseSHA := d.BaseSHA

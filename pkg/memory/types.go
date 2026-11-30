@@ -474,7 +474,8 @@ type ResolveRequest struct {
 	Scope      string         `json:"scope,omitempty" jsonschema:"Optional scope filter for mode=settle_quorum"`
 	RootID     string         `json:"root_id,omitempty" jsonschema:"Optional root_id filter for mode=settle_quorum"`
 	DryRun     bool           `json:"dry_run,omitempty" jsonschema:"For mode=settle_quorum: evaluate and report outcomes without writing files"`
-	SkipSync   bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before settle_quorum"`
+	SkipSync   bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before settle_quorum or revert"`
+	Force      bool           `json:"force,omitempty" jsonschema:"For decision=revert: bypass status=applied and post_sha divergence checks"`
 	ApplyWrite bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
 	Reason     string         `json:"reason,omitempty" jsonschema:"Optional resolution or revert note"`
 	Actor      string         `json:"actor,omitempty" jsonschema:"Resolver identity (e.g. human, guardian-agent, curator)"`

@@ -1,11 +1,13 @@
 package fsutil
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestAtomicWriteFileFallsBackOnChmodEINVAL(t *testing.T) {
@@ -120,5 +122,33 @@ func TestAtomicWriteFileSyncBehavior(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected no leftover temp files after sync EIO, found %d", len(entries))
+	}
+}
+
+func TestAcquireFileLockSerializesAndRespectsContext(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "sidera.db.lock")
+	unlock1, err := AcquireFileLock(context.Background(), lockPath)
+	if err != nil {
+		t.Fatalf("acquire lock 1: %v", err)
+	}
+
+	// Second acquisition with short timeout must block and fail with DeadlineExceeded.
+	ctxShort, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	if _, err := AcquireFileLock(ctxShort, lockPath); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while lock held, got: %v", err)
+	}
+
+	if err := unlock1(); err != nil {
+		t.Fatalf("unlock 1: %v", err)
+	}
+
+	// After release, acquisition succeeds immediately.
+	unlock2, err := AcquireFileLock(context.Background(), lockPath)
+	if err != nil {
+		t.Fatalf("acquire lock 2 after unlock: %v", err)
+	}
+	if err := unlock2(); err != nil {
+		t.Fatalf("unlock 2: %v", err)
 	}
 }

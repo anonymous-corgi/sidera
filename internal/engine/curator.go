@@ -10,12 +10,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
 // resolveSettleQuorum implements Resolve(mode="settle_quorum", dry_run) — the
 // deterministic quorum evaluator backing `sidera curator run [--dry-run]`.
 func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+	// Serialize live settlement runs across processes via an exclusive local flock.
+	if !req.DryRun {
+		unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+		if err != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("acquire settlement lock: %w", err)
+		}
+		defer func() { _ = unlock() }()
+	}
+
 	// 1. Sync Markdown proposal_store into local SQLite unless skipped.
 	if !req.SkipSync {
 		if _, _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
@@ -143,7 +153,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
-	// 2. Parse unified diff & run deterministic linter.
+	// 2. Parse unified diff, verify header path matches target, & run deterministic linter.
 	rawPatch, _ := stringField(prop.Payload, "patch")
 	var pd *ParsedDiff
 	if strings.TrimSpace(rawPatch) != "" {
@@ -154,9 +164,21 @@ func (e *CoreEngine) evaluateQuorumProposal(
 			out.Reason = "patch could not be parsed as unified diff"
 			return out, ""
 		}
+		if verr := ValidateDiffTargetPath(parsed, relPath); verr != nil {
+			out.Status = "lint_failed"
+			out.LintIssues = []string{verr.Error()}
+			out.Reason = "patch header path does not match target_ref"
+			return out, ""
+		}
 		pd = parsed
 		out.DiffLines = pd.DiffLines
 	} else if prop.ChangeKind == "delete" {
+		if strings.TrimSpace(prop.BaseSHA) == "" {
+			out.Status = "lint_failed"
+			out.LintIssues = []string{"missing_base_sha: delete proposal requires base_sha"}
+			out.Reason = "delete proposal missing base_sha"
+			return out, ""
+		}
 		pd = &ParsedDiff{IsDelete: true}
 	} else {
 		out.Status = "lint_failed"
@@ -190,37 +212,50 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
-	now := e.now()
+	now := e.now().UTC()
+
+	type timedEvidence struct {
+		ev memory.ProposalEvidence
+		ts time.Time
+	}
+	validEv := make([]timedEvidence, 0, len(evidence))
+	for _, ev := range evidence {
+		t, terr := time.Parse(time.RFC3339Nano, ev.CreatedAt)
+		if terr != nil {
+			// Reject unparseable timestamps rather than letting them bypass
+			// rolling windows, expiry, or latest-wins ordering.
+			continue
+		}
+		validEv = append(validEv, timedEvidence{ev: ev, ts: t.UTC()})
+	}
 
 	// Anchor rolling_window_days on the proposal's newest evidence timestamp so
 	// rare problems can keep accumulating votes; keep objection_timeout_days
 	// anchored on real wall-clock now().
 	windowAnchor := now
 	hasAnchor := false
-	for _, ev := range evidence {
-		if t, terr := time.Parse(time.RFC3339, ev.CreatedAt); terr == nil {
-			if !hasAnchor || t.After(windowAnchor) {
-				windowAnchor = t
-				hasAnchor = true
-			}
+	for _, item := range validEv {
+		if !hasAnchor || item.ts.After(windowAnchor) {
+			windowAnchor = item.ts
+			hasAnchor = true
 		}
 	}
 	if !hasAnchor && prop.LastEvidenceAt != "" {
-		if t, terr := time.Parse(time.RFC3339, prop.LastEvidenceAt); terr == nil {
-			windowAnchor = t
+		if t, terr := time.Parse(time.RFC3339Nano, prop.LastEvidenceAt); terr == nil {
+			windowAnchor = t.UTC()
 		}
 	}
 	windowCutoff := windowAnchor.AddDate(0, 0, -pol.RollingWindowDays)
 	objCutoff := now.AddDate(0, 0, -pol.ObjectionTimeoutDays)
 
-	// Sort chronologically with deterministic tie-breaker (hit < verified < failed)
-	// so latest-wins per (root_conv_id, task_id) is always predictable.
-	sortedEv := append([]memory.ProposalEvidence(nil), evidence...)
-	sort.SliceStable(sortedEv, func(i, j int) bool {
-		if sortedEv[i].CreatedAt != sortedEv[j].CreatedAt {
-			return sortedEv[i].CreatedAt < sortedEv[j].CreatedAt
+	// Sort chronologically by time.Time (never raw strings) with deterministic
+	// tie-breaker (hit < verified < failed) so latest-wins per (root_conv_id, task_id)
+	// handles timezone offsets and fractional seconds accurately.
+	sort.SliceStable(validEv, func(i, j int) bool {
+		if !validEv[i].ts.Equal(validEv[j].ts) {
+			return validEv[i].ts.Before(validEv[j].ts)
 		}
-		return evidenceKindOrder(sortedEv[i].Kind) < evidenceKindOrder(sortedEv[j].Kind)
+		return evidenceKindOrder(validEv[i].ev.Kind) < evidenceKindOrder(validEv[j].ev.Kind)
 	})
 
 	type sessionVote struct {
@@ -231,17 +266,17 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	hintSet := make(map[string]bool)
 	var activeObjections int
 
-	for _, ev := range sortedEv {
-		evTime, terr := time.Parse(time.RFC3339, ev.CreatedAt)
+	for _, item := range validEv {
+		ev := item.ev
 		if ev.Kind == "objection" {
-			if ev.PatchRev == prop.PatchRev && (terr != nil || !evTime.Before(objCutoff)) {
+			if ev.PatchRev == prop.PatchRev && !item.ts.Before(objCutoff) {
 				activeObjections++
 				hintSet[objectionHint(ev.ObjectionType)] = true
 			}
 			continue
 		}
 
-		if terr == nil && evTime.Before(windowCutoff) {
+		if item.ts.Before(windowCutoff) {
 			continue
 		}
 
@@ -389,11 +424,15 @@ func (e *CoreEngine) markProposalContested(ctx context.Context, prop memory.Prop
 		Kind:      "contested",
 		Body:      "Marked contested: " + reason,
 	})
-	_, err := e.handles.RW.ExecContext(ctx, `
-		UPDATE proposals SET status = 'contested', discussion_json = ? WHERE proposal_id = ?`,
+	res, err := e.handles.RW.ExecContext(ctx, `
+		UPDATE proposals SET status = 'contested', discussion_json = ?
+		WHERE proposal_id = ? AND status IN ('pending', 'contested')`,
 		marshalJSONString(disc, "[]"), prop.ProposalID,
 	)
 	if err != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
 		return
 	}
 	_ = e.logAudit(ctx, e.handles.RW, "proposal.contested", "proposal", prop.ProposalID, actor,
@@ -419,16 +458,35 @@ func evidenceKindOrder(kind string) int {
 }
 
 func (e *CoreEngine) targetInCooldown(ctx context.Context, rootID, relPath string, cooldownDays int) (bool, string) {
-	cutoff := e.now().AddDate(0, 0, -cooldownDays).Format(time.RFC3339)
-	var latest string
-	_ = e.handles.RO.QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(s.created_at), '')
+	cutoff := e.now().UTC().AddDate(0, 0, -cooldownDays)
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT s.created_at
 		FROM file_snapshots s
 		JOIN proposals p ON p.proposal_id = s.proposal_id
-		WHERE s.root_id = ? AND s.rel_path = ? AND p.status = 'applied' AND s.created_at > ?`,
-		rootID, relPath, cutoff,
-	).Scan(&latest)
-	return latest != "", latest
+		WHERE s.root_id = ? AND s.rel_path = ? AND p.status = 'applied' AND s.snapshot_id = p.snapshot_id`,
+		rootID, relPath,
+	)
+	if err != nil {
+		return false, ""
+	}
+	defer rows.Close()
+	var latest time.Time
+	hasLatest := false
+	for rows.Next() {
+		var ts string
+		if err := rows.Scan(&ts); err == nil {
+			if parsed, perr := time.Parse(time.RFC3339Nano, ts); perr == nil && parsed.After(cutoff) {
+				if !hasLatest || parsed.After(latest) {
+					latest = parsed.UTC()
+					hasLatest = true
+				}
+			}
+		}
+	}
+	if !hasLatest {
+		return false, ""
+	}
+	return true, latest.Format(time.RFC3339Nano)
 }
 
 func splitTargetRef(prop memory.Proposal) (rootID, relPath string, ok bool) {

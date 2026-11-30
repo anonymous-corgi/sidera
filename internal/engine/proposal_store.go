@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
@@ -156,7 +157,7 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 
 	b.WriteString(fmt.Sprintf("## Patch (rev %d)\n\n", max(p.PatchRev, 1)))
 	if patch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(patch) != "" {
-		patchBody := strings.TrimRight(patch, "\n")
+		patchBody := strings.TrimSuffix(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
 		fence := fenceForBlock(patchBody)
 		b.WriteString(fence + "diff\n")
 		b.WriteString(patchBody)
@@ -214,7 +215,7 @@ func (e *CoreEngine) writeEvidenceMarkdown(ev memory.ProposalEvidence, counterPa
 		b.WriteString("\n")
 	}
 	if strings.TrimSpace(counterPatch) != "" {
-		patchBody := strings.TrimRight(counterPatch, "\n")
+		patchBody := strings.TrimSuffix(strings.ReplaceAll(counterPatch, "\r\n", "\n"), "\n")
 		fence := fenceForBlock(patchBody)
 		b.WriteString("\n" + fence + "diff\n")
 		b.WriteString(patchBody)
@@ -241,11 +242,36 @@ func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) 
 	if err := fsutil.EnsureDir(snapDir, 0o755); err != nil {
 		return "", fmt.Errorf("create snapshots dir: %w", err)
 	}
+	dest := filepath.Join(snapDir, sanitizeFilePart(snap.ProposalID)+".json")
+	if _, statErr := os.Stat(dest); statErr == nil {
+		return dest, fmt.Errorf("snapshot mirror %q already exists; refusing to overwrite pre-apply snapshot", dest)
+	} else if !os.IsNotExist(statErr) {
+		return "", fmt.Errorf("stat snapshot mirror %q: %w", dest, statErr)
+	}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	dest := filepath.Join(snapDir, sanitizeFilePart(snap.ProposalID)+".json")
+	if err := atomicWriteFile(dest, data, 0o644); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+func (e *CoreEngine) writePreRevertSnapshotMirror(snap fileSnapshotDisk) (string, error) {
+	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return "", err
+	}
+	if err := fsutil.EnsureDir(snapDir, 0o755); err != nil {
+		return "", fmt.Errorf("create snapshots dir: %w", err)
+	}
+	name := fmt.Sprintf("%s--pre-revert-%s.json", sanitizeFilePart(snap.ProposalID), sanitizeFilePart(snap.SnapshotID))
+	dest := filepath.Join(snapDir, name)
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return "", err
+	}
 	if err := atomicWriteFile(dest, data, 0o644); err != nil {
 		return "", err
 	}
@@ -270,6 +296,27 @@ func (e *CoreEngine) loadSnapshotMirror(proposalID string) (*fileSnapshotDisk, e
 		return nil, err
 	}
 	return &snap, nil
+}
+
+func isTerminalProposalStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "applied", "reverted", "rejected":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeRFC3339UTC(raw, fallback string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fallback, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return "", fmt.Errorf("invalid RFC3339 timestamp %q: %w", raw, err)
+	}
+	return t.UTC().Format(time.RFC3339Nano), nil
 }
 
 // syncProposalsFromMarkdown ingests Markdown proposals, per-session evidence
@@ -312,17 +359,23 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 
 			// Preserve existing resolved metadata if already present in SQLite and frontmatter doesn't override.
 			var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote string
+			var existingPatchRev int
 			_ = tx.QueryRowContext(ctx, `
-				SELECT status, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,'')
+				SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,'')
 				FROM proposals WHERE proposal_id = ?`, p.ProposalID).Scan(
-				&existingStatus, &existingSnap, &existingResAt, &existingResBy, &existingResNote,
+				&existingStatus, &existingPatchRev, &existingSnap, &existingResAt, &existingResBy, &existingResNote,
 			)
+			incomingRev := max(p.PatchRev, 1)
 			if p.Status == "" {
 				if existingStatus != "" {
 					p.Status = existingStatus
 				} else {
 					p.Status = "pending"
 				}
+			} else if isTerminalProposalStatus(existingStatus) && !isTerminalProposalStatus(p.Status) && incomingRev <= existingPatchRev {
+				// Never downgrade a terminal DB status (applied/reverted/rejected) back to
+				// pending/contested if the Markdown write lagged at the same patch_rev.
+				p.Status = existingStatus
 			}
 			if p.SnapshotID == "" {
 				p.SnapshotID = existingSnap
@@ -351,7 +404,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 					discussion_json = excluded.discussion_json,
 					status = excluded.status`,
 				p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
-				p.BaseSHA, max(p.PatchRev, 1), p.Signature, p.Summary, p.Rationale,
+				p.BaseSHA, incomingRev, p.Signature, p.Summary, p.Rationale,
 				marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
 				marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedAt,
 				existingResAt, existingResBy, existingResNote,
@@ -363,6 +416,9 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		}
 	} else if os.IsNotExist(rerr) {
 		propDirScanned = true
+	} else {
+		// Abort on any non-ENOENT I/O error before pruning or settling.
+		return 0, 0, fmt.Errorf("read proposals dir %q: %w", propDir, rerr)
 	}
 
 	// Prune proposal rows whose Markdown source file belonged to propDir and was deleted.
@@ -401,7 +457,10 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			sub := filepath.Join(evDir, pd.Name())
 			files, ferr := os.ReadDir(sub)
 			if ferr != nil {
-				continue
+				if os.IsNotExist(ferr) {
+					continue
+				}
+				return 0, 0, fmt.Errorf("read evidence dir %q: %w", sub, ferr)
 			}
 			sort.Slice(files, func(i, j int) bool { return files[i].Name() < files[j].Name() })
 			for _, f := range files {
@@ -445,6 +504,8 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		}
 	} else if os.IsNotExist(rerr) {
 		evDirScanned = true
+	} else {
+		return 0, 0, fmt.Errorf("read evidence dir %q: %w", evDir, rerr)
 	}
 
 	// Prune evidence rows whose Markdown source file belonged to evDir and was deleted.
@@ -468,14 +529,31 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		}
 	}
 
-	// Recompute proposals.last_evidence_at accurately from remaining evidence rows.
+	// Recompute proposals.last_evidence_at accurately using time.Time (never raw string MAX).
 	for pid := range seenProposalIDs {
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE proposals
-			SET last_evidence_at = (SELECT MAX(created_at) FROM proposal_evidence WHERE proposal_id = ?)
-			WHERE proposal_id = ?`,
-			pid, pid,
-		)
+		tsRows, terr := tx.QueryContext(ctx, `SELECT created_at FROM proposal_evidence WHERE proposal_id = ?`, pid)
+		if terr != nil {
+			continue
+		}
+		var maxTime time.Time
+		hasMax := false
+		for tsRows.Next() {
+			var tsStr string
+			if err := tsRows.Scan(&tsStr); err == nil {
+				if parsed, perr := time.Parse(time.RFC3339Nano, tsStr); perr == nil {
+					if !hasMax || parsed.After(maxTime) {
+						maxTime = parsed.UTC()
+						hasMax = true
+					}
+				}
+			}
+		}
+		tsRows.Close()
+		if hasMax {
+			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET last_evidence_at = ? WHERE proposal_id = ?`, maxTime.Format(time.RFC3339Nano), pid)
+		} else {
+			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET last_evidence_at = NULL WHERE proposal_id = ?`, pid)
+		}
 	}
 
 	// 3. Ingest mirrored snapshots/<proposal_id>.json so revert survives DB rebuild.
@@ -486,7 +564,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			}
 			data, err := os.ReadFile(filepath.Join(snapDir, sf.Name()))
 			if err != nil {
-				continue
+				return 0, 0, fmt.Errorf("read snapshot mirror %q: %w", filepath.Join(snapDir, sf.Name()), err)
 			}
 			var snap fileSnapshotDisk
 			if err := json.Unmarshal(data, &snap); err != nil || snap.ProposalID == "" {
@@ -512,8 +590,12 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				snap.SnapshotID, snap.ProposalID, snap.RootID, snap.RelPath, existedInt,
 				snap.PreSHA, snap.PostSHA, preBytes, snap.CreatedAt,
 			)
-			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, snap.SnapshotID, snap.ProposalID)
+			if !strings.Contains(sf.Name(), "--pre-revert-") {
+				_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, snap.SnapshotID, snap.ProposalID)
+			}
 		}
+	} else if !os.IsNotExist(rerr) {
+		return 0, 0, fmt.Errorf("read snapshots dir %q: %w", snapDir, rerr)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -599,9 +681,9 @@ func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Prop
 	if patchRev <= 0 {
 		patchRev = 1
 	}
-	created := strings.TrimSpace(fm.Created)
-	if created == "" {
-		created = fallbackNow
+	created, err := normalizeRFC3339UTC(fm.Created, fallbackNow)
+	if err != nil {
+		return memory.Proposal{}, fmt.Errorf("proposal created timestamp: %w", err)
 	}
 
 	problemSec, patchSec, discSec := parseProposalBodySections(body)
@@ -669,9 +751,9 @@ func parseEvidenceMarkdown(path, fallbackProposalID, fallbackNow string) (memory
 	if patchRev <= 0 {
 		patchRev = 1
 	}
-	created := strings.TrimSpace(fm.Created)
-	if created == "" {
-		created = fallbackNow
+	created, err := normalizeRFC3339UTC(fm.Created, fallbackNow)
+	if err != nil {
+		return memory.ProposalEvidence{}, fmt.Errorf("evidence created timestamp: %w", err)
 	}
 
 	return memory.ProposalEvidence{
