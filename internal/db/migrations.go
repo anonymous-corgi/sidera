@@ -9,16 +9,17 @@ import (
 
 const coreSchemaSQL = `
 CREATE TABLE IF NOT EXISTS knowledge_roots (
-    root_id          TEXT PRIMARY KEY,
-    abs_path         TEXT NOT NULL UNIQUE,
-    access_mode      TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
-    default_role     TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-    promotion_policy TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum')),
-    policy_file      TEXT NOT NULL DEFAULT '',
-    origin           TEXT NOT NULL CHECK (origin IN ('config', 'presaturate', 'runtime')),
-    status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
+    root_id            TEXT PRIMARY KEY,
+    abs_path           TEXT NOT NULL UNIQUE,
+    access_mode        TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
+    default_role       TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
+    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum')),
+    policy_file        TEXT NOT NULL DEFAULT '',
+    exclude_paths_json TEXT NOT NULL DEFAULT '[]',
+    origin             TEXT NOT NULL CHECK (origin IN ('config', 'presaturate', 'runtime')),
+    status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_targets (
@@ -344,6 +345,9 @@ func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
 	if _, err := rw.ExecContext(ctx, coreSchemaSQL); err != nil {
 		return fmt.Errorf("apply core schema: %w", err)
 	}
+	if err := ensureRootExcludePathsColumn(ctx, rw); err != nil {
+		return fmt.Errorf("ensure knowledge_roots.exclude_paths_json: %w", err)
+	}
 	if enableTrigram {
 		var existed int
 		_ = rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'`).Scan(&existed)
@@ -537,4 +541,14 @@ func upgradeEvidenceUniqueV3IfNeeded(ctx context.Context, rw *sql.DB) error {
 		return fmt.Errorf("rebuild proposal_evidence: %w", err)
 	}
 	return tx.Commit()
+}
+
+func ensureRootExcludePathsColumn(ctx context.Context, rw *sql.DB) error {
+	var rootsSQL string
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
+	if rootsSQL == "" || strings.Contains(rootsSQL, "exclude_paths_json") {
+		return nil
+	}
+	_, err := rw.ExecContext(ctx, `ALTER TABLE knowledge_roots ADD COLUMN exclude_paths_json TEXT NOT NULL DEFAULT '[]'`)
+	return err
 }

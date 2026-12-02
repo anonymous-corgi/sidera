@@ -27,10 +27,10 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 	}
 
 	// 1. Sync Markdown proposal_store into local SQLite unless skipped.
-	var syncWarnings []string
+	var syncRep proposalSyncReport
 	if !req.SkipSync {
 		var err error
-		_, _, syncWarnings, err = e.syncProposalsFromMarkdown(ctx, "")
+		syncRep, err = e.syncProposalsFromMarkdown(ctx, "")
 		if err != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals: %w", err)
 		}
@@ -58,9 +58,9 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 		policies[r.RootID] = pol
 	}
 
-	// 3. Load open proposals (pending or contested).
+	// 3. Load open proposals (pending, contested, or human-approved awaiting apply).
 	rows, err := e.handles.RO.QueryContext(ctx,
-		`SELECT `+proposalSelectCols+` FROM proposals WHERE status IN ('pending', 'contested') ORDER BY created_at ASC`)
+		`SELECT `+proposalSelectCols+` FROM proposals WHERE status IN ('pending', 'contested', 'approved') ORDER BY created_at ASC`)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
@@ -95,7 +95,7 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 			continue
 		}
 		pol := policies[rootID]
-		outcome, appliedID := e.evaluateQuorumProposal(ctx, root, pol, prop, relPath, req.DryRun, actor)
+		outcome, appliedID := e.evaluateQuorumProposal(ctx, root, pol, prop, relPath, req.DryRun, actor, syncRep.SkipSettle[prop.ProposalID])
 		outcomes = append(outcomes, outcome)
 		if appliedID != "" {
 			affected = append(affected, appliedID)
@@ -107,8 +107,8 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 		status = "dry_run"
 	}
 	var meta map[string]any
-	if len(syncWarnings) > 0 {
-		meta = map[string]any{"sync_warnings": syncWarnings}
+	if len(syncRep.Warnings) > 0 {
+		meta = map[string]any{"sync_warnings": syncRep.Warnings}
 	}
 	return memory.ResolveResponse{
 		Status:      status,
@@ -127,6 +127,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	relPath string,
 	dryRun bool,
 	actor string,
+	syncSkipReason string,
 ) (memory.CuratorOutcome, string) {
 	// Zero DB or Markdown side effects whenever dryRun OR quorum_live_apply is false.
 	canMutate := !dryRun && e.cfg.Lifecycle.QuorumLiveApply
@@ -139,9 +140,44 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		PatchRev:   prop.PatchRev,
 	}
 
-	// 1. Resolve component-wise strictest effective rule across declared risk_class,
-	//    matching path_rules, and change_kind floors (e.g. delete floor).
-	rule, err := pol.ResolveRuleForChange(relPath, prop.RiskClass, prop.ChangeKind)
+	// #23 & #26: Never settle proposals whose Markdown source file failed to parse
+	// or collided on a duplicate ID.
+	if malMsg, ok := stringField(prop.Payload, "_malformed_source"); ok && malMsg != "" {
+		out.Status = "malformed_source"
+		out.Reason = malMsg
+		return out, ""
+	}
+	// #24: Never settle proposals that hit a sync rev/patch divergence in this run.
+	if syncSkipReason != "" {
+		out.Status = "skipped"
+		out.Reason = syncSkipReason
+		return out, ""
+	}
+
+	// 1. Parse unified diff BEFORE resolving policy so delete/add floors always
+	//    use the actual diff kind (never trusting a mislabelled change_kind).
+	rawPatch, _ := stringField(prop.Payload, "patch")
+	var pd *ParsedDiff
+	var parseErr error
+	var kindMismatchErr error
+	effectiveKind := strings.ToLower(strings.TrimSpace(prop.ChangeKind))
+
+	if strings.TrimSpace(rawPatch) != "" {
+		parsed, perr := ParseUnifiedDiff(rawPatch)
+		if perr != nil {
+			parseErr = perr
+		} else {
+			pd = parsed
+			out.DiffLines = pd.DiffLines
+			effectiveKind, kindMismatchErr = EffectiveChangeKind(pd, prop.ChangeKind)
+		}
+	} else if effectiveKind == "delete" {
+		pd = &ParsedDiff{IsDelete: true}
+	}
+
+	// 2. Resolve component-wise strictest effective rule across declared risk_class,
+	//    matching path_rules, and derived change_kind floors (e.g. delete floor).
+	rule, err := pol.ResolveRuleForChange(relPath, prop.RiskClass, effectiveKind)
 	if err != nil {
 		out.Status = "skipped"
 		out.Reason = err.Error()
@@ -151,7 +187,8 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	out.RequiredQuorum = rule.Quorum
 	out.RequiredVerified = rule.RequireVerified
 
-	if rule.Protected || rule.HumanOnly {
+	humanApproved := prop.Status == "approved"
+	if !humanApproved && (rule.Protected || rule.HumanOnly) {
 		out.Status = "human_required"
 		out.Hints = []string{"needs_human"}
 		if rule.Protected {
@@ -162,217 +199,41 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
-	// 2. Parse unified diff, verify header path matches target, & run deterministic linter.
-	rawPatch, _ := stringField(prop.Payload, "patch")
-	var pd *ParsedDiff
-	if strings.TrimSpace(rawPatch) != "" {
-		parsed, perr := ParseUnifiedDiff(rawPatch)
-		if perr != nil {
-			out.Status = "lint_failed"
-			out.LintIssues = []string{fmt.Sprintf("invalid_diff: %v", perr)}
-			out.Reason = "patch could not be parsed as unified diff"
-			return out, ""
-		}
-		if verr := ValidateDiffTargetPath(parsed, relPath); verr != nil {
-			out.Status = "lint_failed"
-			out.LintIssues = []string{verr.Error()}
-			out.Reason = "patch header path does not match target_ref"
-			return out, ""
-		}
-		pd = parsed
-		out.DiffLines = pd.DiffLines
-	} else if prop.ChangeKind == "delete" {
-		if strings.TrimSpace(prop.BaseSHA) == "" {
-			out.Status = "lint_failed"
-			out.LintIssues = []string{"missing_base_sha: delete proposal requires base_sha"}
-			out.Reason = "delete proposal missing base_sha"
-			return out, ""
-		}
-		pd = &ParsedDiff{IsDelete: true}
-	} else {
+	// 3. Enforce diff parse, path match, change_kind match, and deterministic linter.
+	if parseErr != nil {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{fmt.Sprintf("invalid_diff: %v", parseErr)}
+		out.Reason = "patch could not be parsed as unified diff"
+		return out, ""
+	}
+	if pd == nil {
 		out.Status = "lint_failed"
 		out.LintIssues = []string{"missing_patch: no unified diff found in proposal"}
 		out.Reason = "proposal has no unified diff patch"
 		return out, ""
 	}
-
-	if issues := LintPatchWithLimits(pd, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
-		out.Status = "lint_failed"
-		out.LintIssues = issues
-		out.Reason = fmt.Sprintf("failed %d lint check(s)", len(issues))
-		return out, ""
-	}
-
-	// 3. Cooldown check against recent applied snapshots on the same target path.
-	if rule.CooldownDays > 0 {
-		if inCooldown, lastApplied := e.targetInCooldown(ctx, root.RootID, relPath, rule.CooldownDays); inCooldown {
-			out.Status = "cooldown"
-			out.Reason = fmt.Sprintf("target %q was modified at %s (within %d-day cooldown)", relPath, lastApplied, rule.CooldownDays)
+	if strings.TrimSpace(rawPatch) != "" {
+		if verr := ValidateDiffTargetPath(pd, relPath); verr != nil {
+			out.Status = "lint_failed"
+			out.LintIssues = []string{verr.Error()}
+			out.Reason = "patch header path does not match target_ref"
 			return out, ""
 		}
-	}
-
-	// 4. Load ALL evidence (no 500-row cap), anchor rolling window on newest evidence,
-	//    resolve latest-wins vote per (root_conv_id, task_id), and check active objections.
-	evidence, err := e.listProposalEvidence(ctx, prop.ProposalID, 0)
-	if err != nil {
-		out.Status = "skipped"
-		out.Reason = fmt.Sprintf("load evidence: %v", err)
+		if kindMismatchErr != nil {
+			out.Status = "lint_failed"
+			out.LintIssues = []string{kindMismatchErr.Error()}
+			out.Reason = "declared change_kind conflicts with unified diff"
+			return out, ""
+		}
+	} else if pd.IsDelete && strings.TrimSpace(prop.BaseSHA) == "" {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{"missing_base_sha: delete proposal requires base_sha"}
+		out.Reason = "delete proposal missing base_sha"
 		return out, ""
 	}
 
-	now := e.now().UTC()
-
-	type timedEvidence struct {
-		ev memory.ProposalEvidence
-		ts time.Time
-	}
-	validEv := make([]timedEvidence, 0, len(evidence))
-	for _, ev := range evidence {
-		t, terr := time.Parse(time.RFC3339Nano, ev.CreatedAt)
-		if terr != nil {
-			// Reject unparseable timestamps rather than letting them bypass
-			// rolling windows, expiry, or latest-wins ordering.
-			continue
-		}
-		validEv = append(validEv, timedEvidence{ev: ev, ts: t.UTC()})
-	}
-
-	// Anchor rolling_window_days on the proposal's newest evidence timestamp so
-	// rare problems can keep accumulating votes; keep objection_timeout_days
-	// anchored on real wall-clock now().
-	windowAnchor := now
-	hasAnchor := false
-	for _, item := range validEv {
-		if !hasAnchor || item.ts.After(windowAnchor) {
-			windowAnchor = item.ts
-			hasAnchor = true
-		}
-	}
-	if !hasAnchor && prop.LastEvidenceAt != "" {
-		if t, terr := time.Parse(time.RFC3339Nano, prop.LastEvidenceAt); terr == nil {
-			windowAnchor = t.UTC()
-		}
-	}
-	windowCutoff := windowAnchor.AddDate(0, 0, -pol.RollingWindowDays)
-	objCutoff := now.AddDate(0, 0, -pol.ObjectionTimeoutDays)
-
-	// Sort chronologically by time.Time (never raw strings) with deterministic
-	// tie-breaker (hit < verified < failed) so latest-wins per (root_conv_id, task_id)
-	// handles timezone offsets and fractional seconds accurately.
-	sort.SliceStable(validEv, func(i, j int) bool {
-		if !validEv[i].ts.Equal(validEv[j].ts) {
-			return validEv[i].ts.Before(validEv[j].ts)
-		}
-		return evidenceKindOrder(validEv[i].ev.Kind) < evidenceKindOrder(validEv[j].ev.Kind)
-	})
-
-	type sessionVote struct {
-		kind           string // hit | verified | failed
-		verifiedCurRev bool
-		taskType       string
-	}
-	votesByKey := make(map[string]sessionVote)
-	hintSet := make(map[string]bool)
-	var activeObjections int
-
-	for _, item := range validEv {
-		ev := item.ev
-		if ev.Kind == "objection" {
-			if ev.PatchRev == prop.PatchRev && !item.ts.Before(objCutoff) {
-				activeObjections++
-				hintSet[objectionHint(ev.ObjectionType)] = true
-			}
-			continue
-		}
-
-		if item.ts.Before(windowCutoff) {
-			continue
-		}
-
-		voteKey := ev.RootConvID + "::" + ev.TaskID
-		cur := votesByKey[voteKey]
-		taskType := strings.TrimSpace(ev.TaskType)
-		if taskType == "" {
-			taskType = cur.taskType
-		}
-
-		switch ev.Kind {
-		case "hit":
-			// A subsequent hit does not downgrade an already-verified vote from the same session+task,
-			// but does supersede an earlier failed vote.
-			if cur.kind != "verified" {
-				votesByKey[voteKey] = sessionVote{kind: "hit", taskType: taskType}
-			} else if cur.taskType == "" && taskType != "" {
-				cur.taskType = taskType
-				votesByKey[voteKey] = cur
-			}
-		case "verified":
-			prevVerCur := cur.kind == "verified" && cur.verifiedCurRev
-			votesByKey[voteKey] = sessionVote{
-				kind:           "verified",
-				verifiedCurRev: prevVerCur || ev.PatchRev == prop.PatchRev,
-				taskType:       taskType,
-			}
-		case "failed":
-			// Latest failed vote cancels any earlier hit/verified (including verifiedCurRev) from this session+task.
-			votesByKey[voteKey] = sessionVote{
-				kind:           "failed",
-				verifiedCurRev: false,
-				taskType:       "",
-			}
-		}
-	}
-
-	var positiveVotes, failedVotes, verifiedCur int
-	distinctTaskTypes := make(map[string]bool)
-	for _, v := range votesByKey {
-		switch v.kind {
-		case "hit":
-			positiveVotes++
-			if v.taskType != "" {
-				distinctTaskTypes[v.taskType] = true
-			}
-		case "verified":
-			positiveVotes++
-			if v.verifiedCurRev {
-				verifiedCur++
-			}
-			if v.taskType != "" {
-				distinctTaskTypes[v.taskType] = true
-			}
-		case "failed":
-			failedVotes++
-		}
-	}
-
-	out.FailedVotes = failedVotes
-	out.NetVotes = positiveVotes - failedVotes
-	out.VerifiedCurrentRev = verifiedCur
-
-	if activeObjections > 0 {
-		hints := sortedKeys(hintSet)
-		out.Status = "contested"
-		out.Hints = hints
-		out.Reason = fmt.Sprintf("%d active objection(s) on patch_rev %d", activeObjections, prop.PatchRev)
-		if canMutate {
-			e.markProposalContested(ctx, prop, out.Reason, actor)
-		}
-		return out, ""
-	}
-
-	if out.NetVotes < rule.Quorum || out.VerifiedCurrentRev < rule.RequireVerified ||
-		(rule.MinDistinctTaskTypes > 0 && len(distinctTaskTypes) < rule.MinDistinctTaskTypes) {
-		out.Status = "not_yet"
-		out.Reason = fmt.Sprintf("net_votes=%d/%d, verified_current_rev=%d/%d",
-			out.NetVotes, rule.Quorum, out.VerifiedCurrentRev, rule.RequireVerified)
-		if rule.MinDistinctTaskTypes > 0 {
-			out.Reason += fmt.Sprintf(", distinct_task_types=%d/%d", len(distinctTaskTypes), rule.MinDistinctTaskTypes)
-		}
-		return out, ""
-	}
-
-	// 5. Verify path confinement and unified diff applicability (exact or 3-way context offset).
+	// Verify path confinement and read target file early so hunkless deletes
+	// count actual target lines against max_removed_lines / max_diff_lines (#29).
 	confined, err := confinedPath(root.AbsPath, relPath, true)
 	if err != nil {
 		out.Status = "lint_failed"
@@ -380,7 +241,6 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Reason = err.Error()
 		return out, ""
 	}
-
 	curBytes, rerr := os.ReadFile(confined)
 	existed := rerr == nil
 	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
@@ -389,6 +249,186 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
+	lintPD := pd
+	if pd.IsDelete && pd.RemovedLines == 0 && existed {
+		lineCount := countFileLines(curBytes)
+		cp := *pd
+		cp.RemovedLines = lineCount
+		if cp.DiffLines < lineCount {
+			cp.DiffLines = lineCount
+		}
+		lintPD = &cp
+		out.DiffLines = cp.DiffLines
+	}
+
+	if issues := LintPatchWithLimits(lintPD, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
+		out.Status = "lint_failed"
+		out.LintIssues = issues
+		out.Reason = fmt.Sprintf("failed %d lint check(s)", len(issues))
+		return out, ""
+	}
+
+	// 4. Cooldown & quorum vote checks (skipped when human already explicitly approved).
+	if !humanApproved {
+		if rule.CooldownDays > 0 {
+			if inCooldown, lastApplied := e.targetInCooldown(ctx, root.RootID, relPath, rule.CooldownDays); inCooldown {
+				out.Status = "cooldown"
+				out.Reason = fmt.Sprintf("target %q was modified at %s (within %d-day cooldown)", relPath, lastApplied, rule.CooldownDays)
+				return out, ""
+			}
+		}
+
+		// Load ALL evidence (no 500-row cap), anchor rolling window on newest evidence,
+		// resolve latest-wins vote per (root_conv_id, task_id), and check active objections.
+		evidence, err := e.listProposalEvidence(ctx, prop.ProposalID, 0)
+		if err != nil {
+			out.Status = "skipped"
+			out.Reason = fmt.Sprintf("load evidence: %v", err)
+			return out, ""
+		}
+
+		now := e.now().UTC()
+
+		type timedEvidence struct {
+			ev memory.ProposalEvidence
+			ts time.Time
+		}
+		validEv := make([]timedEvidence, 0, len(evidence))
+		for _, ev := range evidence {
+			t, terr := time.Parse(time.RFC3339Nano, ev.CreatedAt)
+			if terr != nil {
+				continue
+			}
+			validEv = append(validEv, timedEvidence{ev: ev, ts: t.UTC()})
+		}
+
+		windowAnchor := now
+		hasAnchor := false
+		for _, item := range validEv {
+			if !hasAnchor || item.ts.After(windowAnchor) {
+				windowAnchor = item.ts
+				hasAnchor = true
+			}
+		}
+		if !hasAnchor && prop.LastEvidenceAt != "" {
+			if t, terr := time.Parse(time.RFC3339Nano, prop.LastEvidenceAt); terr == nil {
+				windowAnchor = t.UTC()
+			}
+		}
+		windowCutoff := windowAnchor.AddDate(0, 0, -pol.RollingWindowDays)
+		objCutoff := now.AddDate(0, 0, -pol.ObjectionTimeoutDays)
+
+		sort.SliceStable(validEv, func(i, j int) bool {
+			if !validEv[i].ts.Equal(validEv[j].ts) {
+				return validEv[i].ts.Before(validEv[j].ts)
+			}
+			return evidenceKindOrder(validEv[i].ev.Kind) < evidenceKindOrder(validEv[j].ev.Kind)
+		})
+
+		type sessionVote struct {
+			kind           string // hit | verified | failed
+			verifiedCurRev bool
+			taskType       string
+		}
+		votesByKey := make(map[string]sessionVote)
+		hintSet := make(map[string]bool)
+		var activeObjections int
+
+		for _, item := range validEv {
+			ev := item.ev
+			if ev.Kind == "objection" {
+				if ev.PatchRev == prop.PatchRev && !item.ts.Before(objCutoff) {
+					activeObjections++
+					hintSet[objectionHint(ev.ObjectionType)] = true
+				}
+				continue
+			}
+
+			if item.ts.Before(windowCutoff) {
+				continue
+			}
+
+			voteKey := ev.RootConvID + "::" + ev.TaskID
+			cur := votesByKey[voteKey]
+			taskType := strings.TrimSpace(ev.TaskType)
+			if taskType == "" {
+				taskType = cur.taskType
+			}
+
+			switch ev.Kind {
+			case "hit":
+				if cur.kind != "verified" {
+					votesByKey[voteKey] = sessionVote{kind: "hit", taskType: taskType}
+				} else if cur.taskType == "" && taskType != "" {
+					cur.taskType = taskType
+					votesByKey[voteKey] = cur
+				}
+			case "verified":
+				prevVerCur := cur.kind == "verified" && cur.verifiedCurRev
+				votesByKey[voteKey] = sessionVote{
+					kind:           "verified",
+					verifiedCurRev: prevVerCur || ev.PatchRev == prop.PatchRev,
+					taskType:       taskType,
+				}
+			case "failed":
+				votesByKey[voteKey] = sessionVote{
+					kind:           "failed",
+					verifiedCurRev: false,
+					taskType:       "",
+				}
+			}
+		}
+
+		var positiveVotes, failedVotes, verifiedCur int
+		distinctTaskTypes := make(map[string]bool)
+		for _, v := range votesByKey {
+			switch v.kind {
+			case "hit":
+				positiveVotes++
+				if v.taskType != "" {
+					distinctTaskTypes[v.taskType] = true
+				}
+			case "verified":
+				positiveVotes++
+				if v.verifiedCurRev {
+					verifiedCur++
+				}
+				if v.taskType != "" {
+					distinctTaskTypes[v.taskType] = true
+				}
+			case "failed":
+				failedVotes++
+			}
+		}
+
+		out.FailedVotes = failedVotes
+		out.NetVotes = positiveVotes - failedVotes
+		out.VerifiedCurrentRev = verifiedCur
+
+		if activeObjections > 0 {
+			hints := sortedKeys(hintSet)
+			out.Status = "contested"
+			out.Hints = hints
+			out.Reason = fmt.Sprintf("%d active objection(s) on patch_rev %d", activeObjections, prop.PatchRev)
+			if canMutate {
+				e.markProposalContested(ctx, prop, out.Reason, actor)
+			}
+			return out, ""
+		}
+
+		if out.NetVotes < rule.Quorum || out.VerifiedCurrentRev < rule.RequireVerified ||
+			(rule.MinDistinctTaskTypes > 0 && len(distinctTaskTypes) < rule.MinDistinctTaskTypes) {
+			out.Status = "not_yet"
+			out.Reason = fmt.Sprintf("net_votes=%d/%d, verified_current_rev=%d/%d",
+				out.NetVotes, rule.Quorum, out.VerifiedCurrentRev, rule.RequireVerified)
+			if rule.MinDistinctTaskTypes > 0 {
+				out.Reason += fmt.Sprintf(", distinct_task_types=%d/%d", len(distinctTaskTypes), rule.MinDistinctTaskTypes)
+			}
+			return out, ""
+		}
+	}
+
+	// 5. Verify unified diff applicability (exact or 3-way context offset).
 	newBytes, isDelete, usedFuzzy, aerr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA)
 	if aerr != nil {
 		if errors.Is(aerr, ErrNeedsRebase) {
@@ -456,8 +496,8 @@ func (e *CoreEngine) markProposalContested(ctx context.Context, prop memory.Prop
 	})
 	res, err := e.handles.RW.ExecContext(ctx, `
 		UPDATE proposals SET status = 'contested', discussion_json = ?
-		WHERE proposal_id = ? AND status IN ('pending', 'contested')`,
-		marshalJSONString(disc, "[]"), prop.ProposalID,
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+		marshalJSONString(disc, "[]"), prop.ProposalID, prop.PatchRev,
 	)
 	if err != nil {
 		return

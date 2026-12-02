@@ -112,6 +112,7 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			DefaultRole:     r.DefaultRole,
 			PromotionPolicy: r.PromotionPolicy,
 			PolicyFile:      r.PolicyFile,
+			ExcludePaths:    r.ExcludePaths,
 		}, "config", "config"); err != nil {
 			return fmt.Errorf("register scan_root %q: %w", r.Path, err)
 		}
@@ -129,6 +130,7 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			DefaultRole:     r.DefaultRole,
 			PromotionPolicy: r.PromotionPolicy,
 			PolicyFile:      r.PolicyFile,
+			ExcludePaths:    r.ExcludePaths,
 		}, "config", "config"); err != nil {
 			return fmt.Errorf("register write_root %q: %w", r.Path, err)
 		}

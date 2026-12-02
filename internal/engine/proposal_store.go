@@ -169,9 +169,9 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 	b.WriteString("---\n\n")
 	b.WriteString("## Problem\n\n")
 	if strings.TrimSpace(p.Rationale) != "" {
-		b.WriteString(strings.TrimSpace(p.Rationale))
+		b.WriteString(sanitizeRationaleForMarkdown(strings.TrimSpace(p.Rationale)))
 	} else {
-		b.WriteString(strings.TrimSpace(p.Summary))
+		b.WriteString(sanitizeRationaleForMarkdown(strings.TrimSpace(p.Summary)))
 	}
 	b.WriteString("\n\n")
 
@@ -188,7 +188,9 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 
 	b.WriteString("## Discussion\n\n")
 	for _, note := range p.Discussion {
-		b.WriteString(fmt.Sprintf("- [%s] (%s): %s\n", note.Timestamp, note.Actor, note.Body))
+		bodyLine := strings.ReplaceAll(strings.ReplaceAll(note.Body, "\r\n", " "), "\n", " ")
+		actorLine := strings.ReplaceAll(strings.ReplaceAll(note.Actor, "\r\n", " "), "\n", " ")
+		b.WriteString(fmt.Sprintf("- [%s] (%s): %s\n", note.Timestamp, actorLine, bodyLine))
 	}
 
 	dest := filepath.Join(propDir, sanitizeFilePart(p.ProposalID)+".md")
@@ -357,19 +359,32 @@ type markdownParseError struct {
 func (e markdownParseError) Error() string { return e.err.Error() }
 func (e markdownParseError) Unwrap() error { return e.err }
 
+type proposalSyncReport struct {
+	SyncedProposals int
+	SyncedEvidence  int
+	Warnings        []string
+	// SkipSettle maps proposal_id -> reason for proposals that encountered a
+	// sync conflict (e.g. disk rev < DB rev or same-rev divergent patch) and
+	// must not be settled during the current run.
+	SkipSettle map[string]string
+}
+
 // syncProposalsFromMarkdown ingests Markdown proposals, per-session evidence
 // files, and mirrored snapshots from proposal_store into local SQLite.
 // All disk reads and parsing happen BEFORE opening the SQLite write transaction
 // so slow/network mounts never hold the SQLite write lock. Non-ENOENT I/O errors
-// abort before pruning; malformed individual files emit warnings without blocking
-// healthy proposals.
-func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir string) (syncedProposals, syncedEvidence int, warnings []string, err error) {
+// abort before pruning; malformed or duplicate-ID files emit warnings and
+// quarantine stale open DB rows without blocking healthy proposals.
+func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir string) (proposalSyncReport, error) {
+	rep := proposalSyncReport{
+		SkipSettle: make(map[string]string),
+	}
 	_, propDir, evDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
 	if err != nil {
-		return 0, 0, nil, err
+		return rep, err
 	}
 	if !enabled {
-		return 0, 0, nil, nil
+		return rep, nil
 	}
 
 	defaultRootID := e.defaultQuorumRootID(ctx)
@@ -382,9 +397,9 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		path string
 		prop memory.Proposal
 	}
-	var parsedProps []parsedPropItem
+	var rawProps []parsedPropItem
 	seenProposalFiles := make(map[string]bool)
-	seenProposalIDs := make(map[string]bool)
+	malformedProposalFiles := make(map[string]string) // cleanPath -> error
 	propDirScanned := false
 
 	if entries, rerr := os.ReadDir(propDir); rerr == nil {
@@ -400,18 +415,63 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			if perr != nil {
 				var pe markdownParseError
 				if errors.As(perr, &pe) {
-					warnings = append(warnings, fmt.Sprintf("skipped malformed proposal %q: %v", fullPath, pe.err))
+					msg := fmt.Sprintf("malformed proposal %q: %v", fullPath, pe.err)
+					rep.Warnings = append(rep.Warnings, "skipped "+msg)
+					malformedProposalFiles[fullPath] = msg
 					continue
 				}
-				return 0, 0, warnings, fmt.Errorf("read proposal %q: %w", fullPath, perr)
+				return rep, fmt.Errorf("read proposal %q: %w", fullPath, perr)
 			}
-			seenProposalIDs[p.ProposalID] = true
-			parsedProps = append(parsedProps, parsedPropItem{path: fullPath, prop: p})
+			rawProps = append(rawProps, parsedPropItem{path: fullPath, prop: p})
 		}
 	} else if os.IsNotExist(rerr) {
 		propDirScanned = true
 	} else {
-		return 0, 0, warnings, fmt.Errorf("read proposals dir %q: %w", propDir, rerr)
+		return rep, fmt.Errorf("read proposals dir %q: %w", propDir, rerr)
+	}
+
+	// #26: Detect duplicate frontmatter proposal IDs across files.
+	// If multiple files share an ID, prefer the canonical filename sanitizeFilePart(id)+".md"
+	// and skip the others with a warning; if none matches, quarantine the ID.
+	byPropID := make(map[string][]parsedPropItem)
+	var idOrder []string
+	for _, item := range rawProps {
+		id := item.prop.ProposalID
+		if _, ok := byPropID[id]; !ok {
+			idOrder = append(idOrder, id)
+		}
+		byPropID[id] = append(byPropID[id], item)
+	}
+
+	var parsedProps []parsedPropItem
+	seenProposalIDs := make(map[string]bool)
+	quarantinedIDs := make(map[string]string)
+	for _, id := range idOrder {
+		items := byPropID[id]
+		if len(items) == 1 {
+			parsedProps = append(parsedProps, items[0])
+			seenProposalIDs[id] = true
+			continue
+		}
+		canonicalName := sanitizeFilePart(id) + ".md"
+		var chosen *parsedPropItem
+		var skipped []string
+		for idx := range items {
+			if filepath.Base(items[idx].path) == canonicalName && chosen == nil {
+				chosen = &items[idx]
+			} else {
+				skipped = append(skipped, items[idx].path)
+			}
+		}
+		if chosen != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("duplicate proposal id %q: keeping canonical %q, skipping %v", id, chosen.path, skipped))
+			parsedProps = append(parsedProps, *chosen)
+			seenProposalIDs[id] = true
+		} else {
+			msg := fmt.Sprintf("duplicate proposal id %q across non-canonical files %v", id, skipped)
+			rep.Warnings = append(rep.Warnings, "quarantined "+msg)
+			quarantinedIDs[id] = msg
+		}
 	}
 
 	type parsedEvItem struct {
@@ -435,7 +495,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				if os.IsNotExist(ferr) {
 					continue
 				}
-				return 0, 0, warnings, fmt.Errorf("read evidence dir %q: %w", sub, ferr)
+				return rep, fmt.Errorf("read evidence dir %q: %w", sub, ferr)
 			}
 			sort.Slice(files, func(i, j int) bool { return files[i].Name() < files[j].Name() })
 			for _, f := range files {
@@ -448,10 +508,10 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				if eerr != nil {
 					var pe markdownParseError
 					if errors.As(eerr, &pe) {
-						warnings = append(warnings, fmt.Sprintf("skipped malformed evidence %q: %v", fullPath, pe.err))
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped malformed evidence %q: %v", fullPath, pe.err))
 						continue
 					}
-					return 0, 0, warnings, fmt.Errorf("read evidence %q: %w", fullPath, eerr)
+					return rep, fmt.Errorf("read evidence %q: %w", fullPath, eerr)
 				}
 				parsedEvs = append(parsedEvs, parsedEvItem{path: fullPath, ev: ev})
 			}
@@ -459,7 +519,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	} else if os.IsNotExist(rerr) {
 		evDirScanned = true
 	} else {
-		return 0, 0, warnings, fmt.Errorf("read evidence dir %q: %w", evDir, rerr)
+		return rep, fmt.Errorf("read evidence dir %q: %w", evDir, rerr)
 	}
 
 	type parsedSnapItem struct {
@@ -475,17 +535,17 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			fullPath := filepath.Join(snapDir, sf.Name())
 			data, err := os.ReadFile(fullPath)
 			if err != nil {
-				return 0, 0, warnings, fmt.Errorf("read snapshot mirror %q: %w", fullPath, err)
+				return rep, fmt.Errorf("read snapshot mirror %q: %w", fullPath, err)
 			}
 			var snap fileSnapshotDisk
 			if err := json.Unmarshal(data, &snap); err != nil || snap.ProposalID == "" {
-				warnings = append(warnings, fmt.Sprintf("skipped malformed snapshot mirror %q", fullPath))
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped malformed snapshot mirror %q", fullPath))
 				continue
 			}
 			parsedSnaps = append(parsedSnaps, parsedSnapItem{name: sf.Name(), snap: snap})
 		}
 	} else if !os.IsNotExist(rerr) {
-		return 0, 0, warnings, fmt.Errorf("read snapshots dir %q: %w", snapDir, rerr)
+		return rep, fmt.Errorf("read snapshots dir %q: %w", snapDir, rerr)
 	}
 
 	// -----------------------------------------------------------------------
@@ -493,21 +553,45 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	// -----------------------------------------------------------------------
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, warnings, err
+		return rep, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Upsert proposals.
+	// 1. Upsert proposals (preserving monotonic patch_rev and terminal statuses).
 	for _, item := range parsedProps {
 		p := item.prop
-		var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote string
+		var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote, existingPayloadJSON string
 		var existingPatchRev int
-		_ = tx.QueryRowContext(ctx, `
-			SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,'')
+		hasExisting := tx.QueryRowContext(ctx, `
+			SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,''), payload_json
 			FROM proposals WHERE proposal_id = ?`, p.ProposalID).Scan(
-			&existingStatus, &existingPatchRev, &existingSnap, &existingResAt, &existingResBy, &existingResNote,
-		)
+			&existingStatus, &existingPatchRev, &existingSnap, &existingResAt, &existingResBy, &existingResNote, &existingPayloadJSON,
+		) == nil
 		incomingRev := max(p.PatchRev, 1)
+
+		// #24: Never lower patch_rev during off-tx sync (protects against a
+		// concurrent local SUPERSEDE between Phase 1 read and Phase 2 upsert).
+		if hasExisting && incomingRev < existingPatchRev {
+			msg := fmt.Sprintf("sync kept DB row for %q: disk patch_rev %d < DB patch_rev %d", p.ProposalID, incomingRev, existingPatchRev)
+			rep.Warnings = append(rep.Warnings, msg)
+			rep.SkipSettle[p.ProposalID] = msg
+			continue
+		}
+
+		// #24: Same rev with divergent patch on an open proposal -> warn and do
+		// not settle in this run so a concurrent mid-flight edit isn't applied.
+		if hasExisting && incomingRev == existingPatchRev && (existingStatus == "pending" || existingStatus == "contested") {
+			existingPM := unmarshalMap(existingPayloadJSON)
+			existingPatch, _ := stringField(existingPM, "patch")
+			incomingPatch, _ := stringField(p.Payload, "patch")
+			if strings.TrimSpace(existingPatch) != "" && strings.TrimSpace(incomingPatch) != "" &&
+				strings.TrimRight(existingPatch, "\n") != strings.TrimRight(incomingPatch, "\n") {
+				msg := fmt.Sprintf("proposal %q patch diverged from DB at same patch_rev %d; synced from disk but skipping settlement in this run", p.ProposalID, incomingRev)
+				rep.Warnings = append(rep.Warnings, msg)
+				rep.SkipSettle[p.ProposalID] = msg
+			}
+		}
+
 		if p.Status == "" {
 			if existingStatus != "" {
 				p.Status = existingStatus
@@ -552,26 +636,50 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			existingResAt, existingResBy, existingResNote,
 		)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("skipped proposal %q (%q) on upsert: %v", p.ProposalID, item.path, err))
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped proposal %q (%q) on upsert: %v", p.ProposalID, item.path, err))
 			continue
 		}
-		syncedProposals++
+		rep.SyncedProposals++
 	}
 
-	// Prune proposal rows whose Markdown source file belonged to propDir and was deleted.
+	// #23 & #26: Quarantine open DB rows whose source Markdown failed to parse
+	// or collided on duplicate IDs so live curator never applies stale rows, and
+	// prune rows whose Markdown source file was deleted.
 	if propDirScanned {
-		pRows, perr := tx.QueryContext(ctx, `SELECT proposal_id, payload_json FROM proposals`)
+		pRows, perr := tx.QueryContext(ctx, `SELECT proposal_id, status, payload_json FROM proposals`)
 		if perr == nil {
 			var toDelete []string
+			type quarantineOp struct {
+				pid         string
+				payloadJSON string
+			}
+			var toQuarantine []quarantineOp
 			for pRows.Next() {
-				var pid, pJSON string
-				if err := pRows.Scan(&pid, &pJSON); err == nil {
+				var pid, pStatus, pJSON string
+				if err := pRows.Scan(&pid, &pStatus, &pJSON); err == nil {
 					if seenProposalIDs[pid] {
 						continue
 					}
 					pm := unmarshalMap(pJSON)
+					if pm == nil {
+						pm = make(map[string]any)
+					}
+					if qMsg, isQ := quarantinedIDs[pid]; isQ {
+						if !isTerminalProposalStatus(pStatus) {
+							pm["_malformed_source"] = qMsg
+							toQuarantine = append(toQuarantine, quarantineOp{pid: pid, payloadJSON: marshalJSONString(pm, "{}")})
+						}
+						continue
+					}
 					if sf, ok := stringField(pm, "source_file"); ok {
 						cleanSF := filepath.Clean(sf)
+						if mMsg, isMal := malformedProposalFiles[cleanSF]; isMal {
+							if !isTerminalProposalStatus(pStatus) {
+								pm["_malformed_source"] = mMsg
+								toQuarantine = append(toQuarantine, quarantineOp{pid: pid, payloadJSON: marshalJSONString(pm, "{}")})
+							}
+							continue
+						}
 						if isUnderDir(propDir, cleanSF) && !seenProposalFiles[cleanSF] {
 							toDelete = append(toDelete, pid)
 						}
@@ -579,18 +687,22 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				}
 			}
 			pRows.Close()
+			for _, q := range toQuarantine {
+				_, _ = tx.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, q.payloadJSON, q.pid)
+			}
 			for _, pid := range toDelete {
 				_, _ = tx.ExecContext(ctx, `DELETE FROM proposals WHERE proposal_id = ?`, pid)
 			}
 		}
 	}
 
-	// 2. Upsert evidence.
+	// 2. Upsert evidence (emitting a warning for orphaned evidence whose proposal has no DB row).
 	for _, item := range parsedEvs {
 		ev := item.ev
 		var exists int
 		_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM proposals WHERE proposal_id = ?`, ev.ProposalID).Scan(&exists)
 		if exists == 0 {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("orphaned evidence %q references missing or malformed proposal %q", item.path, ev.ProposalID))
 			continue
 		}
 		_, err := tx.ExecContext(ctx, `
@@ -609,10 +721,10 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			ev.TaskType, ev.Identity, ev.ObjectionType, ev.Note, item.path, ev.CreatedAt,
 		)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("skipped evidence %q on upsert: %v", item.path, err))
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped evidence %q on upsert: %v", item.path, err))
 			continue
 		}
-		syncedEvidence++
+		rep.SyncedEvidence++
 	}
 
 	// Prune evidence rows whose Markdown source file belonged to evDir and was deleted.
@@ -692,9 +804,9 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, 0, warnings, err
+		return rep, err
 	}
-	return syncedProposals, syncedEvidence, warnings, nil
+	return rep, nil
 }
 
 func (e *CoreEngine) defaultQuorumRootID(ctx context.Context) string {
@@ -740,7 +852,9 @@ func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Prop
 		propKind = changeKind
 		changeKind = ""
 	case "":
-		changeKind = "modify"
+		// Leave empty here; if a patch is present, EffectiveChangeKind derives
+		// add/modify/delete from the unified diff instead of trusting a default (#20).
+		changeKind = ""
 	default:
 		return memory.Proposal{}, markdownParseError{fmt.Errorf("invalid proposal kind %q", fm.Kind)}
 	}
@@ -792,6 +906,9 @@ func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Prop
 
 	problemSec, patchSec, discSec := parseProposalBodySections(body)
 	patchText := extractFirstFencedBlock(patchSec)
+	if propKind == "file_patch" && changeKind == "" && patchText == "" {
+		changeKind = "modify"
+	}
 	summary := strings.TrimSpace(fm.Signature)
 	if summary == "" {
 		summary = firstNonEmptyLine(problemSec)
@@ -981,6 +1098,47 @@ func isColumn0SectionHeading(line, heading string) bool {
 	}
 }
 
+// sanitizeRationaleForMarkdown prevents free-form rationale text from corrupting
+// the surrounding proposal Markdown structure:
+//   - Column-0 "## Problem" / "## Patch" / "## Discussion" outside code fences
+//     are downgraded to "### ..." so they cannot hijack section splitting.
+//   - Any code fence left unclosed in the rationale is automatically closed at
+//     the end so it cannot swallow "## Patch (rev N)".
+func sanitizeRationaleForMarkdown(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	inFence := false
+	var fenceChar byte
+	var fenceLen int
+	out := make([]string, 0, len(lines)+1)
+	for _, line := range lines {
+		if inFence {
+			if isClosingFence(line, fenceChar, fenceLen) {
+				inFence = false
+			}
+			out = append(out, line)
+			continue
+		}
+		if ch, n, ok := parseOpeningFence(line); ok {
+			inFence = true
+			fenceChar = ch
+			fenceLen = n
+			out = append(out, line)
+			continue
+		}
+		if isColumn0SectionHeading(line, "## problem") ||
+			isColumn0SectionHeading(line, "## patch") ||
+			isColumn0SectionHeading(line, "## discussion") {
+			out = append(out, "#"+line)
+			continue
+		}
+		out = append(out, line)
+	}
+	if inFence {
+		out = append(out, strings.Repeat(string(fenceChar), fenceLen))
+	}
+	return strings.Join(out, "\n")
+}
+
 func parseProposalBodySections(body string) (problem, patchSec, discussion string) {
 	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
 	cur := "problem"
@@ -1002,7 +1160,10 @@ func parseProposalBodySections(body string) (problem, patchSec, discussion strin
 				cur = "problem"
 				continue
 			} else if isColumn0SectionHeading(line, "## patch") {
+				// Always take the LAST "## Patch" section so any quoted heading
+				// earlier in prose cannot hijack the actual patch block.
 				cur = "patch"
+				patchLines = nil
 				continue
 			} else if isColumn0SectionHeading(line, "## discussion") {
 				cur = "discussion"

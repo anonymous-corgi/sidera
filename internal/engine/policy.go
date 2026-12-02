@@ -275,9 +275,9 @@ func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind st
 		return EffectiveRule{}, fmt.Errorf("proposal has no risk_class and no matching path_rule for %q", normPath)
 	}
 
-	merged := EffectiveRule{
-		MaxDiffLines: p.MaxDiffLinesDefault,
-	}
+	// Merge component-wise across matched classes; fall back to MaxDiffLinesDefault
+	// ONLY when none of the matched classes specifies an explicit max_diff_lines.
+	merged := EffectiveRule{}
 	primaryClass := ""
 	primaryQuorum := -1
 	primaryHumanOnly := false
@@ -327,6 +327,9 @@ func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind st
 		}
 	}
 
+	if merged.MaxDiffLines == 0 {
+		merged.MaxDiffLines = p.MaxDiffLinesDefault
+	}
 	merged.RiskClass = primaryClass
 	return merged, nil
 }

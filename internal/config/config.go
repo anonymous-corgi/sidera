@@ -68,12 +68,13 @@ type ProposalStoreConfig struct {
 }
 
 type RootConfig struct {
-	ID              string `yaml:"id"`
-	Path            string `yaml:"path"`
-	AccessMode      string `yaml:"access_mode,omitempty"`
-	DefaultRole     string `yaml:"default_role,omitempty"`
-	PromotionPolicy string `yaml:"promotion_policy,omitempty"` // human_review | pr_only | auto | read_only | quorum
-	PolicyFile      string `yaml:"policy_file,omitempty"`      // relative or absolute YAML/Markdown-frontmatter policy file (used by quorum)
+	ID              string   `yaml:"id"`
+	Path            string   `yaml:"path"`
+	AccessMode      string   `yaml:"access_mode,omitempty"`
+	DefaultRole     string   `yaml:"default_role,omitempty"`
+	PromotionPolicy string   `yaml:"promotion_policy,omitempty"` // human_review | pr_only | auto | read_only | quorum
+	PolicyFile      string   `yaml:"policy_file,omitempty"`      // relative or absolute YAML/Markdown-frontmatter policy file (used by quorum)
+	ExcludePaths    []string `yaml:"exclude_paths,omitempty"`    // relative path prefixes or /** globs excluded from presaturate & check_drift
 }
 
 type ExternalSourceConf struct {

@@ -40,12 +40,26 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		return memory.ResolveResponse{}, fmt.Errorf("invalid decision %q (expected approve, reject, or revert)", req.Decision)
 	}
 
+	// Serialize single-proposal state transitions against concurrent curator/revert/SUPERSEDE runs (#22).
+	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if err != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("acquire resolve lock: %w", err)
+	}
+	defer func() { _ = unlock() }()
+
 	prop, err := e.getProposalByID(ctx, req.ProposalID)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
-	if prop.Status != "pending" && prop.Status != "contested" {
+	allowApprovedApply := decision == "approve" && req.ApplyWrite &&
+		(prop.Kind == "promote_to_target" || prop.Kind == "file_patch")
+	if prop.Status != "pending" && prop.Status != "contested" && !(allowApprovedApply && prop.Status == "approved") {
 		return memory.ResolveResponse{}, fmt.Errorf("proposal %q is already %q", prop.ProposalID, prop.Status)
+	}
+	if decision == "approve" {
+		if malMsg, ok := stringField(prop.Payload, "_malformed_source"); ok && malMsg != "" {
+			return memory.ResolveResponse{}, fmt.Errorf("refusing to approve proposal %q: malformed source (%s)", prop.ProposalID, malMsg)
+		}
 	}
 
 	actor := req.Actor
@@ -55,20 +69,28 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 	nowStr := e.nowRFC3339()
 
 	if decision == "reject" {
-		_, err := e.handles.RW.ExecContext(ctx, `
+		res, err := e.handles.RW.ExecContext(ctx, `
 			UPDATE proposals SET status = 'rejected', resolved_at = ?, resolved_by = ?, resolution_note = ?
-			WHERE proposal_id = ?`,
-			nowStr, actor, req.Reason, prop.ProposalID,
+			WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+			nowStr, actor, req.Reason, prop.ProposalID, prop.PatchRev,
 		)
 		if err != nil {
 			return memory.ResolveResponse{}, err
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
+		}
 		_ = e.logAudit(ctx, e.handles.RW, "proposal.reject", "proposal", prop.ProposalID, actor,
-			map[string]any{"status": prop.Status},
+			map[string]any{"status": prop.Status, "patch_rev": prop.PatchRev},
 			map[string]any{"status": "rejected", "reason": req.Reason},
 		)
-		updated, _ := e.getProposalByID(ctx, prop.ProposalID)
-		_, _ = e.writeProposalMarkdown(updated)
+		updated, err := e.getProposalByID(ctx, prop.ProposalID)
+		if err != nil {
+			return memory.ResolveResponse{}, err
+		}
+		if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("write rejected status to proposal markdown: %w", merr)
+		}
 		return memory.ResolveResponse{
 			Status:   "rejected",
 			Proposal: &updated,
@@ -116,6 +138,76 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, err
 	}
 
+	// Read current target bytes up front so quorum policy checks (including
+	// hunkless delete line counting #29) and apply share a consistent view.
+	curBytes, rerr := os.ReadFile(confined)
+	existed := rerr == nil
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return memory.ResolveResponse{}, fmt.Errorf("read target file: %w", rerr)
+	}
+
+	rawPatch, hasPatch := stringField(prop.Payload, "patch")
+	hasPatch = hasPatch && strings.TrimSpace(rawPatch) != ""
+	var pd *ParsedDiff
+	effectiveKind := strings.ToLower(strings.TrimSpace(prop.ChangeKind))
+
+	if hasPatch {
+		parsed, perr := ParseUnifiedDiff(rawPatch)
+		if perr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("parse unified diff: %w", perr)
+		}
+		if verr := ValidateDiffTargetPath(parsed, relPath); verr != nil {
+			return memory.ResolveResponse{}, verr
+		}
+		ek, merr := EffectiveChangeKind(parsed, prop.ChangeKind)
+		if merr != nil {
+			return memory.ResolveResponse{}, merr
+		}
+		pd = parsed
+		effectiveKind = ek
+	} else if effectiveKind == "delete" {
+		pd = &ParsedDiff{IsDelete: true}
+	}
+
+	// On quorum roots, single-proposal approve MUST enforce the root's policy,
+	// deterministic lint, hunkless-delete line counts, and protected/human_only guard (#20, #29, #30).
+	if root.PromotionPolicy == "quorum" {
+		pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
+		if perr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("load quorum policy for root %q: %w", root.RootID, perr)
+		}
+		rule, rerr := pol.ResolveRuleForChange(relPath, prop.RiskClass, effectiveKind)
+		if rerr != nil {
+			return memory.ResolveResponse{}, rerr
+		}
+		if (rule.Protected || rule.HumanOnly) && !req.AllowProtected {
+			kindLabel := fmt.Sprintf("risk_class %q (human_only)", rule.RiskClass)
+			if rule.Protected {
+				kindLabel = fmt.Sprintf("protected path %q", relPath)
+			}
+			return memory.ResolveResponse{}, fmt.Errorf("refusing to approve %s without explicit override (pass --allow-protected / allow_protected=true)", kindLabel)
+		}
+		if pd == nil {
+			return memory.ResolveResponse{}, fmt.Errorf("quorum proposal %q has no unified diff patch", prop.ProposalID)
+		}
+		if pd.IsDelete && strings.TrimSpace(prop.BaseSHA) == "" {
+			return memory.ResolveResponse{}, fmt.Errorf("missing_base_sha: delete proposal requires base_sha")
+		}
+		lintPD := pd
+		if pd.IsDelete && pd.RemovedLines == 0 && existed {
+			lineCount := countFileLines(curBytes)
+			cp := *pd
+			cp.RemovedLines = lineCount
+			if cp.DiffLines < lineCount {
+				cp.DiffLines = lineCount
+			}
+			lintPD = &cp
+		}
+		if issues := LintPatchWithLimits(lintPD, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
+			return memory.ResolveResponse{}, fmt.Errorf("quorum policy lint_failed: %s", strings.Join(issues, "; "))
+		}
+	}
+
 	shouldWrite := req.ApplyWrite || root.PromotionPolicy == "auto"
 	if !shouldWrite {
 		tx, err := e.handles.RW.BeginTx(ctx, nil)
@@ -124,12 +216,16 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE proposals SET status = 'approved', resolved_at = ?, resolved_by = ?, resolution_note = ?
-			WHERE proposal_id = ?`,
-			nowStr, actor, req.Reason, prop.ProposalID,
-		); err != nil {
+			WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+			nowStr, actor, req.Reason, prop.ProposalID, prop.PatchRev,
+		)
+		if err != nil {
 			return memory.ResolveResponse{}, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
 		}
 		var affected []string
 		for _, memID := range prop.EvidenceIDs {
@@ -139,16 +235,21 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			affected = append(affected, memID)
 		}
 		if err := e.logAudit(ctx, tx, "proposal.approve", "proposal", prop.ProposalID, actor,
-			map[string]any{"status": prop.Status},
-			map[string]any{"status": "approved", "promoted_memories": affected},
+			map[string]any{"status": prop.Status, "patch_rev": prop.PatchRev},
+			map[string]any{"status": "approved", "promoted_memories": affected, "allow_protected": req.AllowProtected},
 		); err != nil {
 			return memory.ResolveResponse{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return memory.ResolveResponse{}, err
 		}
-		updated, _ := e.getProposalByID(ctx, prop.ProposalID)
-		_, _ = e.writeProposalMarkdown(updated)
+		updated, err := e.getProposalByID(ctx, prop.ProposalID)
+		if err != nil {
+			return memory.ResolveResponse{}, err
+		}
+		if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("write approved status to proposal markdown: %w", merr)
+		}
 		return memory.ResolveResponse{
 			Status:      "approved",
 			Proposal:    &updated,
@@ -156,51 +257,15 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}, nil
 	}
 
-	// Serialize live file writes against overlapping curator/revert runs.
-	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
-	if err != nil {
-		return memory.ResolveResponse{}, fmt.Errorf("acquire write lock: %w", err)
-	}
-	defer func() { _ = unlock() }()
-
-	// Re-fetch proposal under lock to confirm it has not been concurrently resolved.
-	prop, err = e.getProposalByID(ctx, prop.ProposalID)
-	if err != nil {
-		return memory.ResolveResponse{}, err
-	}
-	if prop.Status != "pending" && prop.Status != "contested" {
-		return memory.ResolveResponse{}, fmt.Errorf("proposal %q is already %q", prop.ProposalID, prop.Status)
-	}
-
-	// Read pre-write bytes for snapshot.
-	curBytes, rerr := os.ReadFile(confined)
-	existed := rerr == nil
-	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-		return memory.ResolveResponse{}, fmt.Errorf("read target file: %w", rerr)
-	}
-
 	var newBytes []byte
 	var isDelete bool
 
-	if rawPatch, hasPatch := stringField(prop.Payload, "patch"); hasPatch && strings.TrimSpace(rawPatch) != "" {
-		pd, perr := ParseUnifiedDiff(rawPatch)
-		if perr != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("parse unified diff: %w", perr)
-		}
-		if verr := ValidateDiffTargetPath(pd, relPath); verr != nil {
-			return memory.ResolveResponse{}, verr
-		}
+	if pd != nil {
 		nb, del, _, aerr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA)
 		if aerr != nil {
 			return memory.ResolveResponse{}, aerr
 		}
 		newBytes = nb
-		isDelete = del
-	} else if prop.ChangeKind == "delete" {
-		_, del, _, aerr := ApplyUnifiedDiff(curBytes, existed, &ParsedDiff{IsDelete: true}, prop.BaseSHA)
-		if aerr != nil {
-			return memory.ResolveResponse{}, aerr
-		}
 		isDelete = del
 	} else if content, hasContent := stringField(prop.Payload, "content"); hasContent {
 		newBytes = []byte(content)
@@ -337,8 +402,8 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?
-		WHERE proposal_id = ? AND status IN ('pending', 'contested', 'approved')`,
-		snapID, nowStr, actor, prop.ProposalID,
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
+		snapID, nowStr, actor, prop.ProposalID, prop.PatchRev,
 	)
 	if err != nil {
 		rollbackDisk()
@@ -346,7 +411,7 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		rollbackDisk()
-		return "", fmt.Errorf("proposal %q is no longer open (concurrent status update)", prop.ProposalID)
+		return "", fmt.Errorf("proposal %q (rev %d) is no longer open or was superseded concurrently", prop.ProposalID, prop.PatchRev)
 	}
 
 	for _, memID := range prop.EvidenceIDs {
@@ -416,7 +481,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	// Sync Markdown proposal store first so reverting after a DB rebuild still
 	// finds the proposal row and writes status='reverted' back to Markdown.
 	if !req.SkipSync {
-		if _, _, _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
+		if _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals before revert: %w", err)
 		}
 	}
@@ -679,12 +744,16 @@ func (e *CoreEngine) resolveMergeMemories(
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	propRes, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE proposal_id = ?`,
-		nowStr, actor, req.Reason, prop.ProposalID,
-	); err != nil {
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+		nowStr, actor, req.Reason, prop.ProposalID, prop.PatchRev,
+	)
+	if err != nil {
 		return memory.ResolveResponse{}, err
+	}
+	if n, _ := propRes.RowsAffected(); n == 0 {
+		return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
 	}
 
 	if err := e.logAudit(ctx, tx, "proposal.approve_merge", "proposal", prop.ProposalID, actor,
@@ -726,12 +795,16 @@ func (e *CoreEngine) resolveRetireSource(
 		return memory.ResolveResponse{}, fmt.Errorf("source %q not found", prop.TargetRef)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	propRes, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE proposal_id = ?`,
-		nowStr, actor, req.Reason, prop.ProposalID,
-	); err != nil {
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+		nowStr, actor, req.Reason, prop.ProposalID, prop.PatchRev,
+	)
+	if err != nil {
 		return memory.ResolveResponse{}, err
+	}
+	if n, _ := propRes.RowsAffected(); n == 0 {
+		return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
 	}
 
 	if err := e.logAudit(ctx, tx, "proposal.approve_retire_source", "source", prop.TargetRef, actor, nil, map[string]any{"status": "retired"}); err != nil {
@@ -770,12 +843,16 @@ func (e *CoreEngine) resolveFlagSuspect(
 		affected = append(affected, prop.TargetRef)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	propRes, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE proposal_id = ?`,
-		nowStr, actor, req.Reason, prop.ProposalID,
-	); err != nil {
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+		nowStr, actor, req.Reason, prop.ProposalID, prop.PatchRev,
+	)
+	if err != nil {
 		return memory.ResolveResponse{}, err
+	}
+	if n, _ := propRes.RowsAffected(); n == 0 {
+		return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
 	}
 
 	if err := e.logAudit(ctx, tx, "proposal.approve_suspect", "proposal", prop.ProposalID, actor, nil, map[string]any{"affected": affected}); err != nil {
@@ -800,13 +877,16 @@ func (e *CoreEngine) resolveSimpleApprove(
 	req memory.ResolveRequest,
 	actor, nowStr, status string,
 ) (memory.ResolveResponse, error) {
-	_, err := e.handles.RW.ExecContext(ctx, `
+	res, err := e.handles.RW.ExecContext(ctx, `
 		UPDATE proposals SET status = ?, resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE proposal_id = ?`,
-		status, nowStr, actor, req.Reason, prop.ProposalID,
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+		status, nowStr, actor, req.Reason, prop.ProposalID, prop.PatchRev,
 	)
 	if err != nil {
 		return memory.ResolveResponse{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
 	}
 	_ = e.logAudit(ctx, e.handles.RW, "proposal.approve", "proposal", prop.ProposalID, actor, nil, map[string]any{"status": status, "reason": req.Reason})
 	updated, _ := e.getProposalByID(ctx, prop.ProposalID)

@@ -54,6 +54,7 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 	var curHunk *DiffHunk
 	var lastOp byte
 	var hunkIdx int
+	sawDiffGit := false
 
 	finalizeHunk := func(h *DiffHunk) error {
 		if h == nil {
@@ -72,7 +73,17 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
 		if curHunk == nil {
+			if strings.HasPrefix(line, "diff --git ") {
+				if sawDiffGit || pd.OldPath != "" || pd.NewPath != "" || len(pd.Hunks) > 0 {
+					return nil, fmt.Errorf("multi-file git diff is not supported; submit one file per proposal")
+				}
+				sawDiffGit = true
+				continue
+			}
 			if strings.HasPrefix(line, "--- ") {
+				if pd.OldPath != "" || len(pd.Hunks) > 0 {
+					return nil, fmt.Errorf("multi-file diff detected: multiple --- file headers are not supported")
+				}
 				pd.OldPath = strings.TrimSpace(strings.TrimPrefix(line, "--- "))
 				if pd.OldPath == "/dev/null" {
 					pd.IsAdd = true
@@ -80,11 +91,18 @@ func ParseUnifiedDiff(raw string) (*ParsedDiff, error) {
 				continue
 			}
 			if strings.HasPrefix(line, "+++ ") {
+				if pd.NewPath != "" || len(pd.Hunks) > 0 {
+					return nil, fmt.Errorf("multi-file diff detected: multiple +++ file headers are not supported")
+				}
 				pd.NewPath = strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
 				if pd.NewPath == "/dev/null" {
 					pd.IsDelete = true
 				}
 				continue
+			}
+		} else if hunkComplete(*curHunk) {
+			if strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+				return nil, fmt.Errorf("multi-file diff detected: submit one file per proposal")
 			}
 		}
 
@@ -273,6 +291,40 @@ func headerMatchesTarget(raw, gitPrefix, normTarget string) (display string, ok 
 	return rawNorm, false
 }
 
+// EffectiveChangeKind derives the actual file change kind ("add", "modify", or
+// "delete") from a parsed unified diff and validates that any explicitly declared
+// change_kind matches it (preventing a +++ /dev/null delete from masquerading as
+// a modify to bypass delete quorum floors).
+func EffectiveChangeKind(pd *ParsedDiff, declared string) (string, error) {
+	decl := strings.ToLower(strings.TrimSpace(declared))
+	if pd == nil {
+		return decl, nil
+	}
+	derived := "modify"
+	if pd.IsDelete {
+		derived = "delete"
+	} else if pd.IsAdd {
+		derived = "add"
+	}
+	if decl != "" && decl != derived {
+		return derived, fmt.Errorf("change_kind_mismatch: declared change_kind %q conflicts with unified diff (%s)", decl, derived)
+	}
+	return derived, nil
+}
+
+// countFileLines returns the logical line count of b (0 for empty content).
+func countFileLines(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	norm := strings.ReplaceAll(string(b), "\r\n", "\n")
+	trimmed := strings.TrimSuffix(norm, "\n")
+	if trimmed == "" {
+		return 1
+	}
+	return strings.Count(trimmed, "\n") + 1
+}
+
 // ValidateDiffTargetPath verifies that the unified diff's ---/+++ headers match
 // targetRelPath so a patch written for another file cannot be applied by mistake.
 func ValidateDiffTargetPath(pd *ParsedDiff, targetRelPath string) error {
@@ -375,7 +427,11 @@ func ApplyUnifiedDiff(currentBytes []byte, existed bool, pd *ParsedDiff, baseSHA
 	}
 
 	shaDiverged := baseSHA != "" && sha256Hex(currentBytes) != baseSHA
-	out, usedFuzzy, err := applyHunks(currentBytes, pd.Hunks, shaDiverged)
+	// Treat an empty base_sha as potentially diverged for zero-context (-U0)
+	// hunks so pure insertions without context can never splice blindly at a
+	// stale line number, while normal context hunks (-U3) still match by context.
+	requireContextForZeroCtx := strings.TrimSpace(baseSHA) == "" || shaDiverged
+	out, usedFuzzy, err := applyHunks(currentBytes, pd.Hunks, requireContextForZeroCtx)
 	if err != nil {
 		return nil, false, false, err
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
@@ -335,7 +336,7 @@ func (e *CoreEngine) reflectPropose(ctx context.Context, req memory.ReflectReque
 		d.ChangeKind = d.Kind
 		d.Kind = "file_patch"
 	}
-	if d.Kind == "file_patch" && d.ChangeKind == "" {
+	if d.Kind == "file_patch" && d.ChangeKind == "" && strings.TrimSpace(d.Patch) == "" {
 		d.ChangeKind = "modify"
 	}
 
@@ -461,6 +462,11 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		if err != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("invalid unified diff patch: %w", err)
 		}
+		effKind, kerr := EffectiveChangeKind(pd, d.ChangeKind)
+		if kerr != nil {
+			return memory.ReflectResponse{}, kerr
+		}
+		d.ChangeKind = effKind
 		if d.TargetPath != "" {
 			if err := ValidateDiffTargetPath(pd, d.TargetPath); err != nil {
 				return memory.ReflectResponse{}, err
@@ -579,12 +585,19 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	if targetID == "" {
 		return memory.ReflectResponse{}, fmt.Errorf("target_proposal_id is required for proposal SUPERSEDE")
 	}
+
+	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if err != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("acquire supersede lock: %w", err)
+	}
+	defer func() { _ = unlock() }()
+
 	oldProp, err := e.getProposalByID(ctx, targetID)
 	if err != nil {
 		return memory.ReflectResponse{}, err
 	}
-	if oldProp.Status == "applied" || oldProp.Status == "rejected" || oldProp.Status == "reverted" {
-		return memory.ReflectResponse{}, fmt.Errorf("cannot SUPERSEDE proposal %q in terminal status %q", targetID, oldProp.Status)
+	if oldProp.Status != "pending" && oldProp.Status != "contested" {
+		return memory.ReflectResponse{}, fmt.Errorf("cannot SUPERSEDE proposal %q in status %q (expected pending or contested)", targetID, oldProp.Status)
 	}
 
 	newRev := oldProp.PatchRev + 1
@@ -595,11 +608,17 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	for k, v := range d.Payload {
 		payload[k] = v
 	}
+	changeKind := d.ChangeKind
 	if strings.TrimSpace(d.Patch) != "" {
 		pd, err := ParseUnifiedDiff(d.Patch)
 		if err != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("invalid unified diff patch: %w", err)
 		}
+		effKind, kerr := EffectiveChangeKind(pd, changeKind)
+		if kerr != nil {
+			return memory.ReflectResponse{}, kerr
+		}
+		changeKind = effKind
 		targetPath := d.TargetPath
 		if targetPath == "" {
 			targetPath = oldProp.TargetPath
@@ -615,6 +634,9 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 			}
 		}
 		payload["patch"] = FormatUnifiedDiff(pd)
+	}
+	if changeKind == "" {
+		changeKind = oldProp.ChangeKind
 	}
 
 	baseSHA := d.BaseSHA
@@ -637,10 +659,6 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	if riskClass == "" {
 		riskClass = oldProp.RiskClass
 	}
-	changeKind := d.ChangeKind
-	if changeKind == "" {
-		changeKind = oldProp.ChangeKind
-	}
 
 	nowStr := e.nowRFC3339()
 	disc := append([]memory.DiscussionNote{}, oldProp.Discussion...)
@@ -651,16 +669,19 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		Body:      fmt.Sprintf("Superseded to patch_rev %d: %s", newRev, summary),
 	})
 
-	_, err = e.handles.RW.ExecContext(ctx, `
+	res, err := e.handles.RW.ExecContext(ctx, `
 		UPDATE proposals
 		SET change_kind = ?, risk_class = ?, base_sha = ?, patch_rev = ?, signature = ?,
 		    summary = ?, rationale = ?, payload_json = ?, discussion_json = ?, status = 'pending'
-		WHERE proposal_id = ?`,
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
 		changeKind, riskClass, baseSHA, newRev, signature,
-		summary, rationale, marshalJSONString(payload, "{}"), marshalJSONString(disc, "[]"), targetID,
+		summary, rationale, marshalJSONString(payload, "{}"), marshalJSONString(disc, "[]"), targetID, oldProp.PatchRev,
 	)
 	if err != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("supersede proposal: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return memory.ReflectResponse{}, fmt.Errorf("cannot SUPERSEDE proposal %q: concurrent status or patch_rev change", targetID)
 	}
 
 	_ = e.logAudit(ctx, e.handles.RW, "proposal.supersede", "proposal", targetID, actor,

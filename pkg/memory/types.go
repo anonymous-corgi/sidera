@@ -14,16 +14,17 @@ type ScopeSummary struct {
 
 // RootEntry describes a registered filesystem root (scan_only, write_target, or read_write).
 type RootEntry struct {
-	RootID          string `json:"root_id"`
-	AbsPath         string `json:"abs_path"`
-	AccessMode      string `json:"access_mode"`           // scan_only | write_target | read_write
-	DefaultRole     string `json:"default_role"`          // skill | rule | knowledge | memory | domain | reference | custom
-	PromotionPolicy string `json:"promotion_policy"`      // human_review | pr_only | auto | read_only | quorum
-	PolicyFile      string `json:"policy_file,omitempty"` // optional declarative policy file (YAML or Markdown frontmatter)
-	Origin          string `json:"origin"`                // config | presaturate | runtime
-	Status          string `json:"status"`                // active | disabled
-	CreatedAt       string `json:"created_at"`
-	UpdatedAt       string `json:"updated_at"`
+	RootID          string   `json:"root_id"`
+	AbsPath         string   `json:"abs_path"`
+	AccessMode      string   `json:"access_mode"`              // scan_only | write_target | read_write
+	DefaultRole     string   `json:"default_role"`             // skill | rule | knowledge | memory | domain | reference | custom
+	PromotionPolicy string   `json:"promotion_policy"`         // human_review | pr_only | auto | read_only | quorum
+	PolicyFile      string   `json:"policy_file,omitempty"`    // optional declarative policy file (YAML or Markdown frontmatter)
+	ExcludePaths    []string `json:"exclude_paths,omitempty"`  // relative path prefixes or /** globs excluded from presaturate & drift
+	Origin          string   `json:"origin"`                   // config | presaturate | runtime
+	Status          string   `json:"status"`                   // active | disabled
+	CreatedAt       string   `json:"created_at"`
+	UpdatedAt       string   `json:"updated_at"`
 }
 
 // TargetSummary is a compact discovery card for an indexed host file/asset
@@ -275,12 +276,13 @@ type RecordResponse struct {
 
 // RootSpec defines a directory root to register for scanning or writing.
 type RootSpec struct {
-	RootID          string `json:"root_id,omitempty" jsonschema:"Optional stable ID; derived from directory name if omitted"`
-	Path            string `json:"path" jsonschema:"Absolute or ~-prefixed path to the directory"`
-	AccessMode      string `json:"access_mode,omitempty" jsonschema:"scan_only (default), write_target, or read_write"`
-	DefaultRole     string `json:"default_role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference (default), or custom"`
-	PromotionPolicy string `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, read_only, or quorum"`
-	PolicyFile      string `json:"policy_file,omitempty" jsonschema:"Optional path to declarative policy file (YAML or Markdown frontmatter) for quorum roots"`
+	RootID          string   `json:"root_id,omitempty" jsonschema:"Optional stable ID; derived from directory name if omitted"`
+	Path            string   `json:"path" jsonschema:"Absolute or ~-prefixed path to the directory"`
+	AccessMode      string   `json:"access_mode,omitempty" jsonschema:"scan_only (default), write_target, or read_write"`
+	DefaultRole     string   `json:"default_role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference (default), or custom"`
+	PromotionPolicy string   `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, read_only, or quorum"`
+	PolicyFile      string   `json:"policy_file,omitempty" jsonschema:"Optional path to declarative policy file (YAML or Markdown frontmatter) for quorum roots"`
+	ExcludePaths    []string `json:"exclude_paths,omitempty" jsonschema:"Optional relative path prefixes or /** globs excluded from presaturate and check_drift"`
 }
 
 // SourceSpec registers or updates an external/self-managed table or dataset.
@@ -473,10 +475,11 @@ type ResolveRequest struct {
 	Decision   string         `json:"decision,omitempty" jsonschema:"For mode=single: approve, reject, or revert"`
 	Scope      string         `json:"scope,omitempty" jsonschema:"Optional scope filter for mode=settle_quorum"`
 	RootID     string         `json:"root_id,omitempty" jsonschema:"Optional root_id filter for mode=settle_quorum"`
-	DryRun     bool           `json:"dry_run,omitempty" jsonschema:"For mode=settle_quorum: evaluate and report outcomes without writing files"`
-	SkipSync   bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before settle_quorum or revert"`
-	Force      bool           `json:"force,omitempty" jsonschema:"For decision=revert: bypass status=applied and post_sha divergence checks"`
-	ApplyWrite bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
+	DryRun         bool           `json:"dry_run,omitempty" jsonschema:"For mode=settle_quorum: evaluate and report outcomes without writing files"`
+	SkipSync       bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before settle_quorum or revert"`
+	Force          bool           `json:"force,omitempty" jsonschema:"For decision=revert: bypass status=applied and post_sha divergence checks"`
+	AllowProtected bool           `json:"allow_protected,omitempty" jsonschema:"For decision=approve with apply_write on quorum roots: explicitly authorize modifying protected or human_only paths"`
+	ApplyWrite     bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
 	Reason     string         `json:"reason,omitempty" jsonschema:"Optional resolution or revert note"`
 	Actor      string         `json:"actor,omitempty" jsonschema:"Resolver identity (e.g. human, guardian-agent, curator)"`
 	Options    map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`

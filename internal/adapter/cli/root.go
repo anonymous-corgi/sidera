@@ -336,7 +336,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// discover
 	// -----------------------------------------------------------------------
-	var discPresat []string
+	var discPresat, discExcludes []string
 	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discPromoPolicy, discPolicyFile string
 	var discCheckDrift, discUntracked, discSyncProposals bool
 	var discMaxDepth int
@@ -365,6 +365,7 @@ func NewRootCmd() *cobra.Command {
 					DefaultRole:     discRole,
 					PromotionPolicy: discPromoPolicy,
 					PolicyFile:      discPolicyFile,
+					ExcludePaths:    discExcludes,
 				}
 			case discCheckDrift:
 				req.Mode = "check_drift"
@@ -373,12 +374,14 @@ func NewRootCmd() *cobra.Command {
 				req.IncludeUntracked = discUntracked
 				req.ManifestPath = discManifest
 				req.MaxDepth = discMaxDepth
+				req.IgnoreGlobs = discExcludes
 			default:
 				req.Mode = "presaturate"
 				req.RootPaths = discPresat
 				req.AccessMode = discAccessMode
 				req.Role = discRole
 				req.MaxDepth = discMaxDepth
+				req.IgnoreGlobs = discExcludes
 			}
 
 			resp, err := eng.Discover(cmd.Context(), req)
@@ -401,6 +404,8 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().StringVar(&discPropDir, "proposal-store-dir", "", "Override proposal_store directory for --sync-proposals")
 	discoverCmd.Flags().StringVar(&discRootID, "root-id", "", "Root ID for --register-root or --check-drift")
 	discoverCmd.Flags().StringVar(&discScope, "scope", "", "Filter drift check by scope")
+	discoverCmd.Flags().StringSliceVar(&discExcludes, "exclude", nil, "Relative path prefixes or /** globs to exclude (for presaturate, check-drift, or register-root)")
+	discoverCmd.Flags().StringSliceVar(&discExcludes, "ignore", nil, "Alias for --exclude")
 	discoverCmd.Flags().IntVar(&discMaxDepth, "max-depth", 5, "Max recursion depth")
 	rootCmd.AddCommand(discoverCmd)
 
@@ -585,7 +590,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// resolve
 	// -----------------------------------------------------------------------
-	var resApprove, resReject, resRevert, resApplyWrite, resForce bool
+	var resApprove, resReject, resRevert, resApplyWrite, resForce, resAllowProtected bool
 	var resReason, resActor string
 	resolveCmd := &cobra.Command{
 		Use:   "resolve <proposal-id>",
@@ -617,13 +622,14 @@ func NewRootCmd() *cobra.Command {
 			defer eng.Close()
 
 			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
-				Mode:       "single",
-				ProposalID: args[0],
-				Decision:   decision,
-				ApplyWrite: resApplyWrite,
-				Force:      resForce,
-				Reason:     resReason,
-				Actor:      resActor,
+				Mode:           "single",
+				ProposalID:     args[0],
+				Decision:       decision,
+				ApplyWrite:     resApplyWrite,
+				Force:          resForce,
+				AllowProtected: resAllowProtected,
+				Reason:         resReason,
+				Actor:          resActor,
 			})
 			if err != nil {
 				return err
@@ -636,6 +642,7 @@ func NewRootCmd() *cobra.Command {
 	resolveCmd.Flags().BoolVar(&resRevert, "revert", false, "Revert an applied proposal using its pre-write snapshot")
 	resolveCmd.Flags().BoolVar(&resApplyWrite, "apply-write", false, "Write approved promote_to_target/file_patch content directly to the confined write_root file")
 	resolveCmd.Flags().BoolVar(&resForce, "force", false, "Bypass revert safety checks (status=applied and post_sha match)")
+	resolveCmd.Flags().BoolVar(&resAllowProtected, "allow-protected", false, "Explicitly authorize --approve --apply-write on protected or human_only quorum paths")
 	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution or revert note")
 	resolveCmd.Flags().StringVar(&resActor, "actor", "cli", "Resolver identity")
 	rootCmd.AddCommand(resolveCmd)

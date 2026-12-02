@@ -150,7 +150,7 @@ func (e *CoreEngine) countPendingProposals(ctx context.Context) (int, error) {
 }
 
 func (e *CoreEngine) listRoots(ctx context.Context, includeDisabled bool) (scanRoots, writeRoots []memory.RootEntry, err error) {
-	query := `SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at FROM knowledge_roots`
+	query := `SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at FROM knowledge_roots`
 	if !includeDisabled {
 		query += ` WHERE status = 'active'`
 	}
@@ -164,9 +164,11 @@ func (e *CoreEngine) listRoots(ctx context.Context, includeDisabled bool) (scanR
 
 	for rows.Next() {
 		var r memory.RootEntry
-		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		var excludeJSON string
+		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, nil, err
 		}
+		r.ExcludePaths = unmarshalStringSlice(excludeJSON)
 		if r.AccessMode == "scan_only" {
 			scanRoots = append(scanRoots, r)
 		} else {

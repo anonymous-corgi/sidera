@@ -59,18 +59,18 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 	case "mark_missing":
 		return e.discoverMarkMissing(ctx, req)
 	case "sync_proposals":
-		pCount, eCount, warnings, err := e.syncProposalsFromMarkdown(ctx, req.ProposalStoreDir)
+		rep, err := e.syncProposalsFromMarkdown(ctx, req.ProposalStoreDir)
 		if err != nil {
 			return memory.DiscoverResponse{}, err
 		}
 		var meta map[string]any
-		if len(warnings) > 0 {
-			meta = map[string]any{"warnings": warnings}
+		if len(rep.Warnings) > 0 {
+			meta = map[string]any{"warnings": rep.Warnings}
 		}
 		return memory.DiscoverResponse{
 			Status:          "ok",
-			SyncedProposals: pCount,
-			SyncedEvidence:  eCount,
+			SyncedProposals: rep.SyncedProposals,
+			SyncedEvidence:  rep.SyncedEvidence,
 			Meta:            meta,
 		}, nil
 	case "register_source":
@@ -124,28 +124,33 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 	}
 
 	policyFile := strings.TrimSpace(spec.PolicyFile)
+	excludeJSON := marshalJSONString(cleanExcludeList(spec.ExcludePaths), "[]")
 
 	// Look up existing roots by abs_path AND by requested root_id so we can:
 	// (a) skip no-op writes/audit rows on read-only CLI startup, and
 	// (b) cleanly handle changing a root's path when keeping the same root_id.
 	var byPath memory.RootEntry
+	var byPathExcludeJSON string
 	hasByPath := e.handles.RO.QueryRowContext(ctx, `
-		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at
 		FROM knowledge_roots WHERE abs_path = ?`, absPath).Scan(
 		&byPath.RootID, &byPath.AbsPath, &byPath.AccessMode, &byPath.DefaultRole,
-		&byPath.PromotionPolicy, &byPath.PolicyFile, &byPath.Origin, &byPath.Status, &byPath.CreatedAt, &byPath.UpdatedAt,
+		&byPath.PromotionPolicy, &byPath.PolicyFile, &byPathExcludeJSON, &byPath.Origin, &byPath.Status, &byPath.CreatedAt, &byPath.UpdatedAt,
 	) == nil
+	byPath.ExcludePaths = unmarshalStringSlice(byPathExcludeJSON)
 
 	reqID := strings.TrimSpace(spec.RootID)
 	var byID memory.RootEntry
+	var byIDExcludeJSON string
 	hasByID := false
 	if reqID != "" {
 		hasByID = e.handles.RO.QueryRowContext(ctx, `
-			SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at
+			SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at
 			FROM knowledge_roots WHERE root_id = ?`, reqID).Scan(
 			&byID.RootID, &byID.AbsPath, &byID.AccessMode, &byID.DefaultRole,
-			&byID.PromotionPolicy, &byID.PolicyFile, &byID.Origin, &byID.Status, &byID.CreatedAt, &byID.UpdatedAt,
+			&byID.PromotionPolicy, &byID.PolicyFile, &byIDExcludeJSON, &byID.Origin, &byID.Status, &byID.CreatedAt, &byID.UpdatedAt,
 		) == nil
+		byID.ExcludePaths = unmarshalStringSlice(byIDExcludeJSON)
 	}
 
 	if hasByPath && hasByID && byPath.RootID != byID.RootID {
@@ -159,10 +164,15 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		if effPolicyFile == "" {
 			effPolicyFile = byPath.PolicyFile
 		}
+		effExcludeJSON := excludeJSON
+		if len(spec.ExcludePaths) == 0 && origin != "config" {
+			effExcludeJSON = byPathExcludeJSON
+		}
 		if byPath.AccessMode == accessMode &&
 			byPath.DefaultRole == role &&
 			byPath.PromotionPolicy == policy &&
 			byPath.PolicyFile == effPolicyFile &&
+			byPathExcludeJSON == effExcludeJSON &&
 			byPath.Status == "active" {
 			return byPath, nil
 		}
@@ -177,12 +187,16 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		if effPolicyFile == "" {
 			effPolicyFile = byID.PolicyFile
 		}
+		effExcludeJSON := excludeJSON
+		if len(spec.ExcludePaths) == 0 && origin != "config" {
+			effExcludeJSON = byIDExcludeJSON
+		}
 		_, err = e.handles.RW.ExecContext(ctx, `
 			UPDATE knowledge_roots
 			SET abs_path = ?, access_mode = ?, default_role = ?, promotion_policy = ?,
-			    policy_file = ?, status = 'active', updated_at = ?
+			    policy_file = ?, exclude_paths_json = ?, status = 'active', updated_at = ?
 			WHERE root_id = ?`,
-			absPath, accessMode, role, policy, effPolicyFile, nowStr, byID.RootID,
+			absPath, accessMode, role, policy, effPolicyFile, effExcludeJSON, nowStr, byID.RootID,
 		)
 		if err != nil {
 			return memory.RootEntry{}, fmt.Errorf("relocate knowledge_root %q: %w", byID.RootID, err)
@@ -207,17 +221,23 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		rootID = deriveRootID(absPath)
 	}
 
+	effExcludeForInsert := excludeJSON
+	if hasByPath && len(spec.ExcludePaths) == 0 && origin != "config" {
+		effExcludeForInsert = byPathExcludeJSON
+	}
+
 	_, err = e.handles.RW.ExecContext(ctx, `
-		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
 		ON CONFLICT(abs_path) DO UPDATE SET
 			access_mode = excluded.access_mode,
 			default_role = excluded.default_role,
 			promotion_policy = excluded.promotion_policy,
 			policy_file = CASE WHEN excluded.policy_file != '' THEN excluded.policy_file ELSE knowledge_roots.policy_file END,
+			exclude_paths_json = excluded.exclude_paths_json,
 			status = 'active',
 			updated_at = excluded.updated_at`,
-		rootID, absPath, accessMode, role, policy, policyFile, origin, nowStr, nowStr,
+		rootID, absPath, accessMode, role, policy, policyFile, effExcludeForInsert, origin, nowStr, nowStr,
 	)
 	if err != nil {
 		return memory.RootEntry{}, fmt.Errorf("upsert knowledge_root: %w", err)
@@ -236,14 +256,16 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 
 func (e *CoreEngine) getRootByID(ctx context.Context, rootID string) (memory.RootEntry, error) {
 	var r memory.RootEntry
+	var excludeJSON string
 	err := e.handles.RO.QueryRowContext(ctx, `
-		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at
 		FROM knowledge_roots WHERE root_id = ?`, rootID).Scan(
-		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
+		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		return r, fmt.Errorf("load root %q: %w", rootID, err)
 	}
+	r.ExcludePaths = unmarshalStringSlice(excludeJSON)
 	return r, nil
 }
 
@@ -287,6 +309,7 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		if err != nil || !info.IsDir() {
 			continue
 		}
+		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "")
 
 		err = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -299,10 +322,12 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			if err != nil {
 				return nil
 			}
-			depth := strings.Count(filepath.ToSlash(rel), "/") + 1
+			relSlash := filepath.ToSlash(rel)
+			depth := strings.Count(relSlash, "/") + 1
 
 			if d.IsDir() {
-				if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > maxDepth {
+				if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > maxDepth ||
+					isPathExcluded(path, relSlash, true, exclPatterns, skipAbs) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -310,16 +335,9 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			if depth > maxDepth {
 				return nil
 			}
-			if skipFileNames[d.Name()] || strings.HasPrefix(d.Name(), ".") {
+			if skipFileNames[d.Name()] || strings.HasPrefix(d.Name(), ".") ||
+				isPathExcluded(path, relSlash, false, exclPatterns, skipAbs) {
 				return nil
-			}
-			for _, pat := range req.IgnoreGlobs {
-				if ok, _ := filepath.Match(pat, d.Name()); ok {
-					return nil
-				}
-				if ok, _ := filepath.Match(pat, filepath.ToSlash(rel)); ok {
-					return nil
-				}
 			}
 
 			ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -518,15 +536,15 @@ func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.Discover
 	if maxDepth <= 0 {
 		maxDepth = 5
 	}
-	drift, entries, err := e.computeDriftDetailed(ctx, req.RootID, req.Scope, true, req.IncludeUntracked, maxDepth, req.IgnoreGlobs)
-	if err != nil {
-		return memory.DiscoverResponse{}, err
-	}
-
 	manifestOut := strings.TrimSpace(req.ManifestPath)
 	if manifestOut == "" {
 		manifestOut = strings.TrimSpace(e.cfg.ProposalStore.ManifestPath)
 	}
+	drift, entries, err := e.computeDriftDetailed(ctx, req.RootID, req.Scope, true, req.IncludeUntracked, maxDepth, req.IgnoreGlobs, manifestOut)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+
 	var writtenManifest string
 	if manifestOut != "" {
 		exp, err := config.ExpandPath(manifestOut)
@@ -564,8 +582,104 @@ func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.Discover
 // computeDrift compares stored target hashes against disk. When markMissing is
 // false, it is strictly read-only (used by Reflect).
 func (e *CoreEngine) computeDrift(ctx context.Context, rootID, scopePrefix string, markMissing bool) ([]memory.DriftItem, error) {
-	drift, _, err := e.computeDriftDetailed(ctx, rootID, scopePrefix, markMissing, true, 5, nil)
+	drift, _, err := e.computeDriftDetailed(ctx, rootID, scopePrefix, markMissing, true, 5, nil, "")
 	return drift, err
+}
+
+func cleanExcludeList(raw []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, s := range raw {
+		c := cleanGlobPattern(s)
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
+}
+
+func resolveAbsForExclusion(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	exp, err := config.ExpandPath(raw)
+	if err != nil {
+		return ""
+	}
+	abs, err := filepath.Abs(exp)
+	if err != nil {
+		return ""
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(eval)
+	}
+	// If the leaf doesn't exist yet (e.g. manifest.json), resolve its parent symlink if possible.
+	if evalParent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Clean(filepath.Join(evalParent, filepath.Base(abs)))
+	}
+	return filepath.Clean(abs)
+}
+
+// effectiveExclusionsForRoot returns (glob/prefix patterns, internal abs paths)
+// to exclude during presaturate and check_drift. Sidera automatically skips its
+// own proposal_store directory, manifest_path, and .sidera-tmp-* files when
+// they reside inside a root, in addition to any user-configured exclude_paths.
+func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlobs []string, extraManifest string) (patterns []string, skipAbs []string) {
+	patterns = append(patterns, cleanExcludeList(root.ExcludePaths)...)
+	patterns = append(patterns, cleanExcludeList(extraGlobs)...)
+
+	if base, _, _, _, enabled, err := e.resolveProposalStoreDirs(""); err == nil && enabled && base != "" {
+		if p := resolveAbsForExclusion(base); p != "" {
+			skipAbs = append(skipAbs, p)
+		}
+	}
+	if mp := strings.TrimSpace(e.cfg.ProposalStore.ManifestPath); mp != "" {
+		if p := resolveAbsForExclusion(mp); p != "" {
+			skipAbs = append(skipAbs, p)
+		}
+	}
+	if mp := strings.TrimSpace(extraManifest); mp != "" {
+		if p := resolveAbsForExclusion(mp); p != "" {
+			skipAbs = append(skipAbs, p)
+		}
+	}
+	return patterns, skipAbs
+}
+
+func isPathExcluded(fullPath, relSlash string, isDir bool, patterns []string, skipAbs []string) bool {
+	baseName := filepath.Base(relSlash)
+	if strings.HasPrefix(baseName, ".sidera-tmp-") {
+		return true
+	}
+	if fullPath != "" && len(skipAbs) > 0 {
+		cleanFull := filepath.Clean(fullPath)
+		for _, s := range skipAbs {
+			if cleanFull == s || isUnderDir(s, cleanFull) {
+				return true
+			}
+		}
+	}
+	cleanRel := cleanRelPath(relSlash)
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if cleanRel == pat || strings.HasPrefix(cleanRel, pat+"/") {
+			return true
+		}
+		if matchGlob(pat, cleanRel) || matchGlob(pat, baseName) {
+			return true
+		}
+		if isDir && strings.HasSuffix(pat, "/**") {
+			dirPat := strings.TrimSuffix(pat, "/**")
+			if dirPat != "" && (cleanRel == dirPat || matchGlob(dirPat, cleanRel)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *CoreEngine) computeDriftDetailed(
@@ -574,9 +688,10 @@ func (e *CoreEngine) computeDriftDetailed(
 	markMissing, includeUntracked bool,
 	maxDepth int,
 	ignoreGlobs []string,
+	manifestOut string,
 ) ([]memory.DriftItem, []manifestEntry, error) {
 	query := `
-		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.role, t.scope, t.content_hash, t.status
+		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, r.exclude_paths_json, t.role, t.scope, t.content_hash, t.status
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
 		WHERE t.status IN ('active', 'missing')`
@@ -591,13 +706,13 @@ func (e *CoreEngine) computeDriftDetailed(
 		return nil, nil, err
 	}
 	type row struct {
-		targetID, rootID, relPath, rootAbs, role, scope, hash, status string
+		targetID, rootID, relPath, rootAbs, exclJSON, role, scope, hash, status string
 	}
 	var targets []row
 	trackedSet := make(map[string]bool)
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.role, &r.scope, &r.hash, &r.status); err != nil {
+		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.exclJSON, &r.role, &r.scope, &r.hash, &r.status); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -612,7 +727,32 @@ func (e *CoreEngine) computeDriftDetailed(
 	var manifest []manifestEntry
 	nowStr := e.nowRFC3339()
 
+	exclCache := make(map[string]struct {
+		patterns []string
+		skipAbs  []string
+	})
+	getExcl := func(rid, rAbs, exclJSON string) ([]string, []string) {
+		if c, ok := exclCache[rid]; ok {
+			return c.patterns, c.skipAbs
+		}
+		p, s := e.effectiveExclusionsForRoot(memory.RootEntry{
+			RootID:       rid,
+			AbsPath:      rAbs,
+			ExcludePaths: unmarshalStringSlice(exclJSON),
+		}, ignoreGlobs, manifestOut)
+		exclCache[rid] = struct {
+			patterns []string
+			skipAbs  []string
+		}{patterns: p, skipAbs: s}
+		return p, s
+	}
+
 	for _, t := range targets {
+		pats, skipAbs := getExcl(t.rootID, t.rootAbs, t.exclJSON)
+		fullGuess := filepath.Join(t.rootAbs, filepath.FromSlash(t.relPath))
+		if isPathExcluded(fullGuess, t.relPath, false, pats, skipAbs) {
+			continue
+		}
 		confined, err := confinedPath(t.rootAbs, t.relPath, false)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -694,6 +834,7 @@ func (e *CoreEngine) computeDriftDetailed(
 			if err != nil || !info.IsDir() {
 				continue
 			}
+			exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, ignoreGlobs, manifestOut)
 			_ = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil || path == root.AbsPath {
 					return nil
@@ -705,21 +846,15 @@ func (e *CoreEngine) computeDriftDetailed(
 				relSlash := filepath.ToSlash(rel)
 				depth := strings.Count(relSlash, "/") + 1
 				if d.IsDir() {
-					if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > maxDepth {
+					if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > maxDepth ||
+						isPathExcluded(path, relSlash, true, exclPatterns, skipAbs) {
 						return filepath.SkipDir
 					}
 					return nil
 				}
-				if depth > maxDepth || skipFileNames[d.Name()] || strings.HasPrefix(d.Name(), ".") {
+				if depth > maxDepth || skipFileNames[d.Name()] || strings.HasPrefix(d.Name(), ".") ||
+					isPathExcluded(path, relSlash, false, exclPatterns, skipAbs) {
 					return nil
-				}
-				for _, pat := range ignoreGlobs {
-					if ok, _ := filepath.Match(pat, d.Name()); ok {
-						return nil
-					}
-					if ok, _ := filepath.Match(pat, relSlash); ok {
-						return nil
-					}
 				}
 				ext := strings.ToLower(filepath.Ext(d.Name()))
 				if !indexableExts[ext] {
