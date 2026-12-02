@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     target_path       TEXT NOT NULL DEFAULT '',
     base_sha          TEXT NOT NULL DEFAULT '',
     patch_rev         INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
+    patch_sha         TEXT NOT NULL DEFAULT '',
     signature         TEXT NOT NULL DEFAULT '',
     summary           TEXT NOT NULL,
     rationale         TEXT NOT NULL,
@@ -123,6 +124,7 @@ CREATE TABLE IF NOT EXISTS proposal_evidence (
     proposal_id    TEXT NOT NULL REFERENCES proposals(proposal_id) ON DELETE CASCADE,
     kind           TEXT NOT NULL CHECK (kind IN ('hit', 'verified', 'failed', 'objection')),
     patch_rev      INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
+    patch_sha      TEXT NOT NULL DEFAULT '',
     root_conv_id   TEXT NOT NULL,
     task_id        TEXT NOT NULL,
     task_type      TEXT NOT NULL DEFAULT '',
@@ -348,6 +350,9 @@ func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
 	if err := ensureRootExcludePathsColumn(ctx, rw); err != nil {
 		return fmt.Errorf("ensure knowledge_roots.exclude_paths_json: %w", err)
 	}
+	if err := ensurePatchSHAColumns(ctx, rw); err != nil {
+		return fmt.Errorf("ensure patch_sha columns: %w", err)
+	}
 	if enableTrigram {
 		var existed int
 		_ = rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'`).Scan(&existed)
@@ -551,4 +556,22 @@ func ensureRootExcludePathsColumn(ctx context.Context, rw *sql.DB) error {
 	}
 	_, err := rw.ExecContext(ctx, `ALTER TABLE knowledge_roots ADD COLUMN exclude_paths_json TEXT NOT NULL DEFAULT '[]'`)
 	return err
+}
+
+func ensurePatchSHAColumns(ctx context.Context, rw *sql.DB) error {
+	var propsSQL string
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
+	if propsSQL != "" && !strings.Contains(propsSQL, "patch_sha") {
+		if _, err := rw.ExecContext(ctx, `ALTER TABLE proposals ADD COLUMN patch_sha TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	var evSQL string
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evSQL)
+	if evSQL != "" && !strings.Contains(evSQL, "patch_sha") {
+		if _, err := rw.ExecContext(ctx, `ALTER TABLE proposal_evidence ADD COLUMN patch_sha TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }

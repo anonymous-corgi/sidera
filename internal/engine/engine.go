@@ -89,6 +89,19 @@ func (e *CoreEngine) nowRFC3339() string {
 	return e.now().Format(time.RFC3339)
 }
 
+func (e *CoreEngine) attachConfigMeta(meta map[string]any) map[string]any {
+	if meta == nil {
+		meta = make(map[string]any)
+	}
+	if _, exists := meta["config_path"]; !exists {
+		meta["config_path"] = e.cfg.LoadedFrom
+	}
+	if _, exists := meta["proposal_store"]; !exists {
+		meta["proposal_store"] = e.cfg.ProposalStore.Dir
+	}
+	return meta
+}
+
 func (e *CoreEngine) newID(prefix string) string {
 	e.ulidMu.Lock()
 	id := ulid.MustNew(ulid.Timestamp(e.now()), e.ulidEntropy).String()

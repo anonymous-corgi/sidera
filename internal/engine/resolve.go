@@ -14,6 +14,10 @@ import (
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
+// ErrMarkdownWriteBack indicates the live disk+DB commit succeeded, but
+// persisting the updated proposal status to Markdown failed (#36).
+var ErrMarkdownWriteBack = errors.New("markdown write-back failed after commit")
+
 // Resolve implements memory.Engine.Resolve: the governance execution gate
 // supporting (1) Human operator, (2) Guardian background agent session within
 // policy bounds, (3) Deterministic quorum settlement (mode="settle_quorum"),
@@ -46,6 +50,14 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		return memory.ResolveResponse{}, fmt.Errorf("acquire resolve lock: %w", err)
 	}
 	defer func() { _ = unlock() }()
+
+	// #31: Refresh this proposal from Markdown under the lock so approve/reject
+	// never acts on a stale local DB revision when disk has a newer SUPERSEDE.
+	if !req.SkipSync {
+		if err := e.syncSingleProposalFromDisk(ctx, req.ProposalID); err != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("sync proposal %q from markdown: %w", req.ProposalID, err)
+		}
+	}
 
 	prop, err := e.getProposalByID(ctx, req.ProposalID)
 	if err != nil {
@@ -94,6 +106,7 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		return memory.ResolveResponse{
 			Status:   "rejected",
 			Proposal: &updated,
+			Meta:     e.attachConfigMeta(nil),
 		}, nil
 	}
 
@@ -254,6 +267,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			Status:      "approved",
 			Proposal:    &updated,
 			AffectedIDs: affected,
+			Meta:        e.attachConfigMeta(nil),
 		}, nil
 	}
 
@@ -281,6 +295,17 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 
 	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, actor)
 	if err != nil {
+		if errors.Is(err, ErrMarkdownWriteBack) {
+			updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+			return memory.ResolveResponse{
+				Status:      "applied_unsynced",
+				Proposal:    &updated,
+				WrittenPath: confined,
+				SnapshotID:  snapID,
+				AffectedIDs: prop.EvidenceIDs,
+				Meta:        e.attachConfigMeta(map[string]any{"writeback_error": err.Error()}),
+			}, nil
+		}
 		return memory.ResolveResponse{}, err
 	}
 
@@ -291,6 +316,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		WrittenPath: confined,
 		SnapshotID:  snapID,
 		AffectedIDs: prop.EvidenceIDs,
+		Meta:        e.attachConfigMeta(nil),
 	}, nil
 }
 
@@ -313,6 +339,7 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 	if isTerminalProposalStatus(prop.Status) {
 		return "", fmt.Errorf("refusing to apply proposal %q already in terminal status %q", prop.ProposalID, prop.Status)
 	}
+	relPath = cleanRelPath(relPath)
 
 	nowStr := e.nowRFC3339()
 	snapID := e.newID("snap")
@@ -328,7 +355,7 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		postSHA = sha256Hex(newBytes)
 	}
 
-	// 1. Write immutable pre-apply snapshot mirror first (never overwrites an existing mirror).
+	// 1. Write immutable pre-apply snapshot mirror first (O_EXCL; never overwrites an existing mirror).
 	mirrorPath, merr := e.writeSnapshotMirror(fileSnapshotDisk{
 		SnapshotID:    snapID,
 		ProposalID:    prop.ProposalID,
@@ -354,6 +381,27 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		if mirrorPath != "" {
 			_ = os.Remove(mirrorPath)
 		}
+	}
+
+	// #33: Re-check target file right before mutating disk so a concurrent external
+	// edit (or accidental second writer) triggers needs_rebase instead of silent overwrite.
+	latestBytes, lrerr := os.ReadFile(confined)
+	latestExisted := lrerr == nil
+	if lrerr != nil && !errors.Is(lrerr, os.ErrNotExist) {
+		if mirrorPath != "" {
+			_ = os.Remove(mirrorPath)
+		}
+		return "", fmt.Errorf("re-read target file before write: %w", lrerr)
+	}
+	latestSHA := ""
+	if latestExisted {
+		latestSHA = sha256Hex(latestBytes)
+	}
+	if latestExisted != existed || latestSHA != preSHA {
+		if mirrorPath != "" {
+			_ = os.Remove(mirrorPath)
+		}
+		return "", fmt.Errorf("%w: target file %q changed before write (expected pre_sha=%q, found %q)", ErrNeedsRebase, relPath, preSHA, latestSHA)
 	}
 
 	// 2. Apply filesystem change atomically.
@@ -454,10 +502,10 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 
 	updated, err := e.getProposalByID(ctx, prop.ProposalID)
 	if err != nil {
-		return snapID, fmt.Errorf("reload applied proposal %q: %w", prop.ProposalID, err)
+		return snapID, fmt.Errorf("%w: reload applied proposal %q: %v", ErrMarkdownWriteBack, prop.ProposalID, err)
 	}
 	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
-		return snapID, fmt.Errorf("write applied status to proposal markdown: %w", merr)
+		return snapID, fmt.Errorf("%w: %v", ErrMarkdownWriteBack, merr)
 	}
 	return snapID, nil
 }
@@ -722,13 +770,18 @@ func (e *CoreEngine) resolveMergeMemories(
 		}
 	}
 
+	newSummary, hasSummary := stringField(prop.Payload, "merged_summary")
+	if strings.TrimSpace(keepID) == "" || (len(supersedeIDs) == 0 && (!hasSummary || strings.TrimSpace(newSummary) == "")) {
+		return memory.ResolveResponse{}, fmt.Errorf("merge_memories proposal %q has no actionable payload (requires keep_id plus supersede_ids or merged_summary)", prop.ProposalID)
+	}
+
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if newSummary, ok := stringField(prop.Payload, "merged_summary"); ok && newSummary != "" {
+	if hasSummary && strings.TrimSpace(newSummary) != "" {
 		if _, err := tx.ExecContext(ctx, `UPDATE memories SET summary = ?, updated_at = ? WHERE id = ?`, newSummary, nowStr, keepID); err != nil {
 			return memory.ResolveResponse{}, err
 		}
@@ -767,11 +820,18 @@ func (e *CoreEngine) resolveMergeMemories(
 		return memory.ResolveResponse{}, err
 	}
 
-	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+	updated, err := e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("write applied status to proposal markdown: %w", merr)
+	}
 	return memory.ResolveResponse{
 		Status:      "applied",
 		Proposal:    &updated,
 		AffectedIDs: supersedeIDs,
+		Meta:        e.attachConfigMeta(nil),
 	}, nil
 }
 
@@ -815,11 +875,18 @@ func (e *CoreEngine) resolveRetireSource(
 		return memory.ResolveResponse{}, err
 	}
 
-	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+	updated, err := e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("write applied status to proposal markdown: %w", merr)
+	}
 	return memory.ResolveResponse{
 		Status:      "applied",
 		Proposal:    &updated,
 		AffectedIDs: []string{prop.TargetRef},
+		Meta:        e.attachConfigMeta(nil),
 	}, nil
 }
 
@@ -829,19 +896,25 @@ func (e *CoreEngine) resolveFlagSuspect(
 	req memory.ResolveRequest,
 	actor, nowStr string,
 ) (memory.ResolveResponse, error) {
+	archive, ok := prop.Payload["archive"].(bool)
+	if !ok || !archive {
+		return memory.ResolveResponse{}, fmt.Errorf("flag_suspect proposal %q has no actionable payload (set payload.archive=true to archive target memory)", prop.ProposalID)
+	}
+
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var affected []string
-	if archive, ok := prop.Payload["archive"].(bool); ok && archive {
-		if _, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?`, nowStr, prop.TargetRef); err != nil {
-			return memory.ResolveResponse{}, err
-		}
-		affected = append(affected, prop.TargetRef)
+	res, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?`, nowStr, prop.TargetRef)
+	if err != nil {
+		return memory.ResolveResponse{}, err
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return memory.ResolveResponse{}, fmt.Errorf("memory %q not found", prop.TargetRef)
+	}
+	affected := []string{prop.TargetRef}
 
 	propRes, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', resolved_at = ?, resolved_by = ?, resolution_note = ?
@@ -863,11 +936,18 @@ func (e *CoreEngine) resolveFlagSuspect(
 		return memory.ResolveResponse{}, err
 	}
 
-	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+	updated, err := e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("write applied status to proposal markdown: %w", merr)
+	}
 	return memory.ResolveResponse{
 		Status:      "applied",
 		Proposal:    &updated,
 		AffectedIDs: affected,
+		Meta:        e.attachConfigMeta(nil),
 	}, nil
 }
 
@@ -889,8 +969,18 @@ func (e *CoreEngine) resolveSimpleApprove(
 		return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
 	}
 	_ = e.logAudit(ctx, e.handles.RW, "proposal.approve", "proposal", prop.ProposalID, actor, nil, map[string]any{"status": status, "reason": req.Reason})
-	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
-	return memory.ResolveResponse{Status: status, Proposal: &updated}, nil
+	updated, err := e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("write %s status to proposal markdown: %w", status, merr)
+	}
+	return memory.ResolveResponse{
+		Status:   status,
+		Proposal: &updated,
+		Meta:     e.attachConfigMeta(nil),
+	}, nil
 }
 
 func stringField(m map[string]any, key string) (string, bool) {

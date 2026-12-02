@@ -24,6 +24,7 @@ func NewRootCmd() *cobra.Command {
 	var cfgPath string
 	var dbOverride string
 	var allowNetworkFS bool
+	var rootCmd *cobra.Command
 
 	openEngine := func(ctx context.Context) (*engine.CoreEngine, config.Config, error) {
 		cfg, err := config.Load(cfgPath)
@@ -36,6 +37,9 @@ func NewRootCmd() *cobra.Command {
 		if allowNetworkFS {
 			cfg.Database.AllowNetworkFS = true
 		}
+		if cfg.LoadedFrom == "" && dbOverride == "" && os.Getenv("SIDERA_DB") == "" {
+			fmt.Fprintf(rootCmd.ErrOrStderr(), "sidera: notice: no memory.yaml loaded; using default DB %s (pass -c / set SIDERA_CONFIG, or set SIDERA_REQUIRE_CONFIG=1 to fail closed)\n", cfg.Database.Path)
+		}
 		eng, err := engine.Open(ctx, cfg)
 		if err != nil {
 			return nil, cfg, err
@@ -43,7 +47,7 @@ func NewRootCmd() *cobra.Command {
 		return eng, cfg, nil
 	}
 
-	rootCmd := &cobra.Command{
+	rootCmd = &cobra.Command{
 		Use:     "sidera",
 		Short:   "Sidera — Host-agnostic, federated agent memory & knowledge atlas",
 		Version: Version,

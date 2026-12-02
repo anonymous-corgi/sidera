@@ -13,7 +13,7 @@ import (
 
 const proposalSelectCols = `
 	proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
-	base_sha, patch_rev, signature, summary, rationale, payload_json,
+	base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
 	evidence_ids_json, discussion_json, snapshot_id, status,
 	created_at, COALESCE(last_evidence_at, ''), COALESCE(resolved_at, ''),
 	COALESCE(resolved_by, ''), COALESCE(resolution_note, '')`
@@ -192,7 +192,12 @@ func (e *CoreEngine) aggregateScopes(ctx context.Context, prefix string) ([]memo
 		return entry
 	}
 
-	if rows, err := e.handles.RO.QueryContext(ctx, `SELECT scope, count(*) FROM memories WHERE status IN ('active', 'candidate') GROUP BY scope`); err == nil {
+	nowStr := e.nowRFC3339()
+	if rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT scope, count(*) FROM memories
+		WHERE status IN ('active', 'candidate')
+		  AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+		GROUP BY scope`, nowStr); err == nil {
 		for rows.Next() {
 			var s string
 			var c int
@@ -375,7 +380,7 @@ func (e *CoreEngine) listProposals(ctx context.Context, scopePrefix, status stri
 
 func (e *CoreEngine) listProposalEvidence(ctx context.Context, proposalID string, limit int) ([]memory.ProposalEvidence, error) {
 	query := `
-		SELECT evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
+		SELECT evidence_id, proposal_id, kind, patch_rev, patch_sha, root_conv_id, task_id,
 		       task_type, identity, objection_type, note, source_file, created_at
 		FROM proposal_evidence
 		WHERE 1=1`
@@ -404,7 +409,7 @@ func (e *CoreEngine) listProposalEvidence(ctx context.Context, proposalID string
 	for rows.Next() {
 		var ev memory.ProposalEvidence
 		if err := rows.Scan(
-			&ev.EvidenceID, &ev.ProposalID, &ev.Kind, &ev.PatchRev, &ev.RootConvID, &ev.TaskID,
+			&ev.EvidenceID, &ev.ProposalID, &ev.Kind, &ev.PatchRev, &ev.PatchSHA, &ev.RootConvID, &ev.TaskID,
 			&ev.TaskType, &ev.Identity, &ev.ObjectionType, &ev.Note, &ev.SourceFile, &ev.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -429,7 +434,7 @@ func scanProposal(scanner interface {
 	var payloadJSON, evidenceJSON, discussionJSON string
 	err := scanner.Scan(
 		&p.ProposalID, &p.Kind, &p.ChangeKind, &p.RiskClass, &p.Scope, &p.TargetRef, &p.TargetPath,
-		&p.BaseSHA, &p.PatchRev, &p.Signature, &p.Summary, &p.Rationale, &payloadJSON,
+		&p.BaseSHA, &p.PatchRev, &p.PatchSHA, &p.Signature, &p.Summary, &p.Rationale, &payloadJSON,
 		&evidenceJSON, &discussionJSON, &p.SnapshotID, &p.Status,
 		&p.CreatedAt, &p.LastEvidenceAt, &p.ResolvedAt, &p.ResolvedBy, &p.ResolutionNote,
 	)

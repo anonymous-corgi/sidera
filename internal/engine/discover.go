@@ -153,9 +153,13 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		byID.ExcludePaths = unmarshalStringSlice(byIDExcludeJSON)
 	}
 
-	if hasByPath && hasByID && byPath.RootID != byID.RootID {
-		return memory.RootEntry{}, fmt.Errorf("root conflict: path %q is already registered under root_id %q while %q points to %q",
-			absPath, byPath.RootID, byID.RootID, byID.AbsPath)
+	if hasByPath && reqID != "" && byPath.RootID != reqID {
+		if hasByID {
+			return memory.RootEntry{}, fmt.Errorf("root conflict: path %q is already registered under root_id %q while %q points to %q",
+				absPath, byPath.RootID, byID.RootID, byID.AbsPath)
+		}
+		return memory.RootEntry{}, fmt.Errorf("root_id conflict: path %q is already registered under root_id %q (cannot silently rename to %q)",
+			absPath, byPath.RootID, reqID)
 	}
 
 	// Skip no-op DB writes and redundant root.register audit rows when nothing changed.
@@ -523,11 +527,14 @@ type manifestEntry struct {
 	SHA256  string `json:"sha256"`
 	Role    string `json:"role,omitempty"`
 	Scope   string `json:"scope,omitempty"`
-	Status  string `json:"status"` // tracked | modified | missing | untracked
+	Status  string `json:"status"` // tracked | modified | missing | untracked | unreadable | escapes_root
 }
 
 type manifestDoc struct {
 	GeneratedAt string          `json:"generated_at"`
+	RootID      string          `json:"root_id,omitempty"`
+	Scope       string          `json:"scope,omitempty"`
+	Partial     bool            `json:"partial,omitempty"`
 	Entries     []manifestEntry `json:"entries"`
 }
 
@@ -536,8 +543,11 @@ func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.Discover
 	if maxDepth <= 0 {
 		maxDepth = 5
 	}
+	isUnfiltered := strings.TrimSpace(req.RootID) == "" && strings.TrimSpace(req.Scope) == "" && req.IncludeUntracked
 	manifestOut := strings.TrimSpace(req.ManifestPath)
-	if manifestOut == "" {
+	// #46: Only write to the configured proposal_store.manifest_path on unfiltered
+	// runs that include untracked files so scoped checks never overwrite the full manifest.
+	if manifestOut == "" && isUnfiltered {
 		manifestOut = strings.TrimSpace(e.cfg.ProposalStore.ManifestPath)
 	}
 	drift, entries, err := e.computeDriftDetailed(ctx, req.RootID, req.Scope, true, req.IncludeUntracked, maxDepth, req.IgnoreGlobs, manifestOut)
@@ -559,6 +569,9 @@ func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.Discover
 		})
 		doc := manifestDoc{
 			GeneratedAt: e.nowRFC3339(),
+			RootID:      strings.TrimSpace(req.RootID),
+			Scope:       strings.TrimSpace(req.Scope),
+			Partial:     !isUnfiltered,
 			Entries:     entries,
 		}
 		data, err := json.MarshalIndent(doc, "", "  ")
@@ -769,6 +782,19 @@ func (e *CoreEngine) computeDriftDetailed(
 				if markMissing && t.status != "missing" {
 					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
 				}
+			} else {
+				// #45: Report confinement / symlink-escape failures explicitly instead of silently omitting.
+				drift = append(drift, memory.DriftItem{
+					TargetID: t.targetID,
+					RootID:   t.rootID,
+					RelPath:  t.relPath,
+					Kind:     "escapes_root",
+					OldHash:  t.hash,
+					Error:    err.Error(),
+				})
+				manifest = append(manifest, manifestEntry{
+					RootID: t.rootID, RelPath: t.relPath, SHA256: t.hash, Role: t.role, Scope: t.scope, Status: "escapes_root",
+				})
 			}
 			continue
 		}
@@ -788,6 +814,19 @@ func (e *CoreEngine) computeDriftDetailed(
 				if markMissing && t.status != "missing" {
 					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`, nowStr, t.targetID)
 				}
+			} else {
+				// #45: Report EACCES/EISDIR/EIO read failures explicitly instead of silently dropping.
+				drift = append(drift, memory.DriftItem{
+					TargetID: t.targetID,
+					RootID:   t.rootID,
+					RelPath:  t.relPath,
+					Kind:     "unreadable",
+					OldHash:  t.hash,
+					Error:    err.Error(),
+				})
+				manifest = append(manifest, manifestEntry{
+					RootID: t.rootID, RelPath: t.relPath, SHA256: t.hash, Role: t.role, Scope: t.scope, Status: "unreadable",
+				})
 			}
 			continue
 		}
@@ -796,6 +835,36 @@ func (e *CoreEngine) computeDriftDetailed(
 		}
 		newHash := sha256Hex(data)
 		if newHash != t.hash {
+			// #34: Check if the new file hash matches the latest applied proposal
+			// snapshot for this target (e.g. applied by another host sharing proposal_store).
+			var appliedPropID, appliedPostSHA string
+			snapErr := e.handles.RO.QueryRowContext(ctx, `
+				SELECT fs.proposal_id, fs.post_sha
+				FROM file_snapshots fs
+				JOIN proposals p ON p.proposal_id = fs.proposal_id
+				WHERE fs.root_id = ? AND fs.rel_path = ? AND p.status = 'applied'
+				  AND (p.snapshot_id = '' OR fs.snapshot_id = p.snapshot_id)
+				ORDER BY fs.created_at DESC LIMIT 1`,
+				t.rootID, cleanRelPath(t.relPath),
+			).Scan(&appliedPropID, &appliedPostSHA)
+			if snapErr == nil && appliedPostSHA != "" && appliedPostSHA == newHash {
+				if markMissing {
+					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET content_hash = ?, updated_at = ? WHERE target_id = ?`, newHash, nowStr, t.targetID)
+				}
+				drift = append(drift, memory.DriftItem{
+					TargetID:   t.targetID,
+					RootID:     t.rootID,
+					RelPath:    t.relPath,
+					Kind:       "applied_elsewhere",
+					OldHash:    t.hash,
+					NewHash:    newHash,
+					ProposalID: appliedPropID,
+				})
+				manifest = append(manifest, manifestEntry{
+					RootID: t.rootID, RelPath: t.relPath, SHA256: newHash, Role: t.role, Scope: t.scope, Status: "tracked",
+				})
+				continue
+			}
 			drift = append(drift, memory.DriftItem{
 				TargetID: t.targetID,
 				RootID:   t.rootID,

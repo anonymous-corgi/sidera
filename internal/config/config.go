@@ -25,6 +25,7 @@ type Config struct {
 	ScanRoots       []RootConfig         `yaml:"scan_roots"`
 	WriteRoots      []RootConfig         `yaml:"write_roots"`
 	ExternalSources []ExternalSourceConf `yaml:"external_sources"`
+	LoadedFrom      string               `yaml:"-"`
 }
 
 type DatabaseConfig struct {
@@ -141,6 +142,10 @@ func Load(path string) (Config, error) {
 		}
 	}
 
+	if path == "" && (strings.EqualFold(os.Getenv("SIDERA_REQUIRE_CONFIG"), "true") || os.Getenv("SIDERA_REQUIRE_CONFIG") == "1") {
+		return cfg, fmt.Errorf("SIDERA_REQUIRE_CONFIG is set but no memory.yaml config file was found (pass -c or set SIDERA_CONFIG)")
+	}
+
 	if path != "" {
 		expanded, err := ExpandPath(path)
 		if err != nil {
@@ -156,6 +161,11 @@ func Load(path string) (Config, error) {
 			if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 				return cfg, fmt.Errorf("parse config %q: %w", expanded, err)
 			}
+		}
+		if abs, aerr := filepath.Abs(expanded); aerr == nil {
+			cfg.LoadedFrom = abs
+		} else {
+			cfg.LoadedFrom = expanded
 		}
 	}
 

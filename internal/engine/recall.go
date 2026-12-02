@@ -76,6 +76,22 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 	return resp, nil
 }
 
+func escapeSQLLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+func scopeSQLFilter(col, scope string) (string, []any) {
+	if scope == "" {
+		return "", nil
+	}
+	esc := escapeSQLLike(scope)
+	return fmt.Sprintf("(%s = ? OR %s = 'global' OR %s LIKE ? ESCAPE '\\' OR %s LIKE ? ESCAPE '\\')", col, col, col, col),
+		[]any{scope, esc + ":%", esc + "/%"}
+}
+
 func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallRequest, limit int) ([]memory.MemoryCard, error) {
 	// L2 Direct fetch by IDs.
 	if len(req.IDs) > 0 {
@@ -101,12 +117,50 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 		return out, rows.Err()
 	}
 
+	nowStr := e.nowRFC3339()
+
+	// Build shared status/expiry/scope SQL predicates so FTS5 queries apply
+	// them BEFORE LIMIT 100 (#51) and expired memories are filtered out (#52).
+	var filterWhere []string
+	var filterArgs []any
+
+	if req.AsOf != "" {
+		// Bi-temporal point-in-time query ignores current superseded/archived status
+		// and checks reality validity interval [valid_from, valid_until) and expires_at.
+		filterWhere = append(filterWhere, "m.valid_from <= ? AND (m.valid_until IS NULL OR m.valid_until > ?) AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)")
+		filterArgs = append(filterArgs, req.AsOf, req.AsOf, req.AsOf)
+	} else if req.IncludeArchived {
+		filterWhere = append(filterWhere, "m.status IN ('active', 'candidate', 'archived') AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)")
+		filterArgs = append(filterArgs, nowStr)
+	} else {
+		filterWhere = append(filterWhere, "m.status IN ('active', 'candidate') AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)")
+		filterArgs = append(filterArgs, nowStr)
+	}
+
+	if req.SourceID != "" {
+		filterWhere = append(filterWhere, "m.source_id = ?")
+		filterArgs = append(filterArgs, req.SourceID)
+	}
+
+	if len(req.MemoryTypes) > 0 {
+		ph := strings.TrimRight(strings.Repeat("?,", len(req.MemoryTypes)), ",")
+		filterWhere = append(filterWhere, "m.memory_type IN ("+ph+")")
+		for _, mt := range req.MemoryTypes {
+			filterArgs = append(filterArgs, mt)
+		}
+	}
+
+	if scClause, scArgs := scopeSQLFilter("m.scope", req.Scope); scClause != "" {
+		filterWhere = append(filterWhere, scClause)
+		filterArgs = append(filterArgs, scArgs...)
+	}
+
 	// Candidate BM25 scores keyed by memory ID.
 	bm25Scores := make(map[string]float64)
 	hasQuery := strings.TrimSpace(req.Query) != ""
 
 	if hasQuery {
-		if err := e.searchMemoriesFTS(ctx, req.Query, bm25Scores); err != nil {
+		if err := e.searchMemoriesFTS(ctx, req.Query, filterWhere, filterArgs, bm25Scores); err != nil {
 			return nil, err
 		}
 		if len(bm25Scores) == 0 {
@@ -115,9 +169,8 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 	}
 
 	// Load full rows for matched IDs (or all filtered rows if no query).
-	var where []string
-	var args []any
-
+	where := make([]string, 0, len(filterWhere)+1)
+	args := make([]any, 0, len(filterArgs)+len(bm25Scores))
 	if hasQuery {
 		placeholders := strings.TrimRight(strings.Repeat("?,", len(bm25Scores)), ",")
 		where = append(where, "m.id IN ("+placeholders+")")
@@ -125,30 +178,8 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 			args = append(args, id)
 		}
 	}
-
-	if req.AsOf != "" {
-		// Bi-temporal point-in-time query ignores current superseded/archived status
-		// and checks reality validity interval [valid_from, valid_until).
-		where = append(where, "m.valid_from <= ? AND (m.valid_until IS NULL OR m.valid_until > ?)")
-		args = append(args, req.AsOf, req.AsOf)
-	} else if req.IncludeArchived {
-		where = append(where, "m.status IN ('active', 'candidate', 'archived')")
-	} else {
-		where = append(where, "m.status IN ('active', 'candidate')")
-	}
-
-	if req.SourceID != "" {
-		where = append(where, "m.source_id = ?")
-		args = append(args, req.SourceID)
-	}
-
-	if len(req.MemoryTypes) > 0 {
-		ph := strings.TrimRight(strings.Repeat("?,", len(req.MemoryTypes)), ",")
-		where = append(where, "m.memory_type IN ("+ph+")")
-		for _, mt := range req.MemoryTypes {
-			args = append(args, mt)
-		}
-	}
+	where = append(where, filterWhere...)
+	args = append(args, filterArgs...)
 
 	sqlQuery := `SELECT ` + memorySelectCols + ` FROM memories m WHERE ` + strings.Join(where, " AND ")
 	rows, err := e.handles.RO.QueryContext(ctx, sqlQuery, args...)
@@ -240,16 +271,24 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 	return out, nil
 }
 
-func (e *CoreEngine) searchMemoriesFTS(ctx context.Context, query string, scores map[string]float64) error {
-	// 1. Primary unicode61 FTS5 query.
+func (e *CoreEngine) searchMemoriesFTS(ctx context.Context, query string, filterWhere []string, filterArgs []any, scores map[string]float64) error {
+	extraSQL := ""
+	if len(filterWhere) > 0 {
+		extraSQL = " AND " + strings.Join(filterWhere, " AND ")
+	}
+
+	// 1. Primary unicode61 FTS5 query (filtered BEFORE LIMIT 100, #51).
 	if ftsQ := buildUnicode61Query(query); ftsQ != "" {
+		qArgs := make([]any, 0, 1+len(filterArgs))
+		qArgs = append(qArgs, ftsQ)
+		qArgs = append(qArgs, filterArgs...)
 		rows, err := e.handles.RO.QueryContext(ctx, `
 			SELECT m.id, -bm25(memories_fts) AS score
 			FROM memories_fts
 			JOIN memories m ON m.rowid = memories_fts.rowid
-			WHERE memories_fts MATCH ?
+			WHERE memories_fts MATCH ?`+extraSQL+`
 			ORDER BY bm25(memories_fts)
-			LIMIT 100`, ftsQ)
+			LIMIT 100`, qArgs...)
 		if err != nil {
 			return fmt.Errorf("memories_fts query: %w", err)
 		}
@@ -268,13 +307,16 @@ func (e *CoreEngine) searchMemoriesFTS(ctx context.Context, query string, scores
 	// 2. CJK / substring trigram FTS5 query (if enabled).
 	if e.cfg.Search.EnableTrigram {
 		if triQ := buildTrigramQuery(query); triQ != "" {
+			qArgs := make([]any, 0, 1+len(filterArgs))
+			qArgs = append(qArgs, triQ)
+			qArgs = append(qArgs, filterArgs...)
 			rows, err := e.handles.RO.QueryContext(ctx, `
 				SELECT m.id, -bm25(memories_fts_trigram) AS score
 				FROM memories_fts_trigram
 				JOIN memories m ON m.rowid = memories_fts_trigram.rowid
-				WHERE memories_fts_trigram MATCH ?
+				WHERE memories_fts_trigram MATCH ?`+extraSQL+`
 				ORDER BY bm25(memories_fts_trigram)
-				LIMIT 100`, triQ)
+				LIMIT 100`, qArgs...)
 			if err == nil {
 				for rows.Next() {
 					var id string
@@ -293,10 +335,13 @@ func (e *CoreEngine) searchMemoriesFTS(ctx context.Context, query string, scores
 	// 3. Short CJK (1-2 rune) parameterized LIKE fallback.
 	for _, term := range extractShortTerms(query) {
 		like := "%" + term + "%"
+		qArgs := make([]any, 0, 4+len(filterArgs))
+		qArgs = append(qArgs, like, like, like, like)
+		qArgs = append(qArgs, filterArgs...)
 		rows, err := e.handles.RO.QueryContext(ctx, `
-			SELECT id FROM memories
-			WHERE title LIKE ? OR summary LIKE ? OR tags_json LIKE ? OR entities_json LIKE ?
-			LIMIT 100`, like, like, like, like)
+			SELECT m.id FROM memories m
+			WHERE (m.title LIKE ? OR m.summary LIKE ? OR m.tags_json LIKE ? OR m.entities_json LIKE ?)`+extraSQL+`
+			LIMIT 100`, qArgs...)
 		if err == nil {
 			for rows.Next() {
 				var id string
@@ -315,15 +360,21 @@ func (e *CoreEngine) searchMemoriesFTS(ctx context.Context, query string, scores
 func (e *CoreEngine) recallTargets(ctx context.Context, scope, query string, limit int) ([]memory.TargetSummary, error) {
 	hasQuery := strings.TrimSpace(query) != ""
 	scores := make(map[string]float64)
+	scClause, scArgs := scopeSQLFilter("t.scope", scope)
+	extraScope := ""
+	if scClause != "" {
+		extraScope = " AND " + scClause
+	}
 
 	if hasQuery {
 		if ftsQ := buildUnicode61Query(query); ftsQ != "" {
+			qArgs := append([]any{ftsQ}, scArgs...)
 			rows, err := e.handles.RO.QueryContext(ctx, `
 				SELECT t.target_id, -bm25(targets_fts) AS score
 				FROM targets_fts
 				JOIN knowledge_targets t ON t.rowid = targets_fts.rowid
-				WHERE targets_fts MATCH ? AND t.status = 'active'
-				LIMIT 50`, ftsQ)
+				WHERE targets_fts MATCH ? AND t.status = 'active'`+extraScope+`
+				LIMIT 50`, qArgs...)
 			if err == nil {
 				for rows.Next() {
 					var id string
@@ -337,12 +388,13 @@ func (e *CoreEngine) recallTargets(ctx context.Context, scope, query string, lim
 		}
 		if e.cfg.Search.EnableTrigram {
 			if triQ := buildTrigramQuery(query); triQ != "" {
+				qArgs := append([]any{triQ}, scArgs...)
 				rows, err := e.handles.RO.QueryContext(ctx, `
 					SELECT t.target_id, -bm25(targets_fts_trigram) AS score
 					FROM targets_fts_trigram
 					JOIN knowledge_targets t ON t.rowid = targets_fts_trigram.rowid
-					WHERE targets_fts_trigram MATCH ? AND t.status = 'active'
-					LIMIT 50`, triQ)
+					WHERE targets_fts_trigram MATCH ? AND t.status = 'active'`+extraScope+`
+					LIMIT 50`, qArgs...)
 				if err == nil {
 					for rows.Next() {
 						var id string
@@ -357,10 +409,11 @@ func (e *CoreEngine) recallTargets(ctx context.Context, scope, query string, lim
 		}
 		for _, term := range extractShortTerms(query) {
 			like := "%" + term + "%"
+			qArgs := append([]any{like, like, like, like}, scArgs...)
 			rows, err := e.handles.RO.QueryContext(ctx, `
-				SELECT target_id FROM knowledge_targets
-				WHERE status = 'active' AND (title LIKE ? OR summary LIKE ? OR tags_json LIKE ? OR rel_path LIKE ?)
-				LIMIT 50`, like, like, like, like)
+				SELECT t.target_id FROM knowledge_targets t
+				WHERE t.status = 'active' AND (t.title LIKE ? OR t.summary LIKE ? OR t.tags_json LIKE ? OR t.rel_path LIKE ?)`+extraScope+`
+				LIMIT 50`, qArgs...)
 			if err == nil {
 				for rows.Next() {
 					var id string
@@ -440,15 +493,21 @@ func (e *CoreEngine) recallTargets(ctx context.Context, scope, query string, lim
 func (e *CoreEngine) recallSources(ctx context.Context, scope, query string, limit int) ([]memory.SourceEntry, error) {
 	hasQuery := strings.TrimSpace(query) != ""
 	scores := make(map[string]float64)
+	scClause, scArgs := scopeSQLFilter("s.scope", scope)
+	extraScope := ""
+	if scClause != "" {
+		extraScope = " AND " + scClause
+	}
 
 	if hasQuery {
 		if ftsQ := buildUnicode61Query(query); ftsQ != "" {
+			qArgs := append([]any{ftsQ}, scArgs...)
 			rows, err := e.handles.RO.QueryContext(ctx, `
 				SELECT s.source_id, -bm25(sources_fts) AS score
 				FROM sources_fts
 				JOIN source_registry s ON s.rowid = sources_fts.rowid
-				WHERE sources_fts MATCH ? AND s.status = 'active'
-				LIMIT 50`, ftsQ)
+				WHERE sources_fts MATCH ? AND s.status = 'active'`+extraScope+`
+				LIMIT 50`, qArgs...)
 			if err == nil {
 				for rows.Next() {
 					var id string
@@ -462,12 +521,13 @@ func (e *CoreEngine) recallSources(ctx context.Context, scope, query string, lim
 		}
 		if e.cfg.Search.EnableTrigram {
 			if triQ := buildTrigramQuery(query); triQ != "" {
+				qArgs := append([]any{triQ}, scArgs...)
 				rows, err := e.handles.RO.QueryContext(ctx, `
 					SELECT s.source_id, -bm25(sources_fts_trigram) AS score
 					FROM sources_fts_trigram
 					JOIN source_registry s ON s.rowid = sources_fts_trigram.rowid
-					WHERE sources_fts_trigram MATCH ? AND s.status = 'active'
-					LIMIT 50`, triQ)
+					WHERE sources_fts_trigram MATCH ? AND s.status = 'active'`+extraScope+`
+					LIMIT 50`, qArgs...)
 				if err == nil {
 					for rows.Next() {
 						var id string
@@ -482,10 +542,11 @@ func (e *CoreEngine) recallSources(ctx context.Context, scope, query string, lim
 		}
 		for _, term := range extractShortTerms(query) {
 			like := "%" + term + "%"
+			qArgs := append([]any{like, like, like, like, like}, scArgs...)
 			rows, err := e.handles.RO.QueryContext(ctx, `
-				SELECT source_id FROM source_registry
-				WHERE status = 'active' AND (source_id LIKE ? OR description LIKE ? OR when_to_use LIKE ? OR field_spec_json LIKE ? OR location LIKE ?)
-				LIMIT 50`, like, like, like, like, like)
+				SELECT s.source_id FROM source_registry s
+				WHERE s.status = 'active' AND (s.source_id LIKE ? OR s.description LIKE ? OR s.when_to_use LIKE ? OR s.field_spec_json LIKE ? OR s.location LIKE ?)`+extraScope+`
+				LIMIT 50`, qArgs...)
 			if err == nil {
 				for rows.Next() {
 					var id string

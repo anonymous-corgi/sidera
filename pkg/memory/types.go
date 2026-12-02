@@ -114,6 +114,7 @@ type Proposal struct {
 	TargetPath     string           `json:"target_path,omitempty"`
 	BaseSHA        string           `json:"base_sha,omitempty"`
 	PatchRev       int              `json:"patch_rev"`
+	PatchSHA       string           `json:"patch_sha,omitempty"`
 	Signature      string           `json:"signature,omitempty"`
 	Summary        string           `json:"summary"`
 	Rationale      string           `json:"rationale"`
@@ -135,6 +136,7 @@ type ProposalEvidence struct {
 	ProposalID    string `json:"proposal_id"`
 	Kind          string `json:"kind"` // hit | verified | failed | objection
 	PatchRev      int    `json:"patch_rev"`
+	PatchSHA      string `json:"patch_sha,omitempty"`
 	RootConvID    string `json:"root_conv_id"`
 	TaskID        string `json:"task_id"`
 	TaskType      string `json:"task_type,omitempty"`
@@ -310,12 +312,14 @@ type FilePreview struct {
 
 // DriftItem captures a detected filesystem change against stored target hashes.
 type DriftItem struct {
-	TargetID string `json:"target_id,omitempty"`
-	RootID   string `json:"root_id"`
-	RelPath  string `json:"rel_path"`
-	Kind     string `json:"kind"` // modified | missing | untracked
-	OldHash  string `json:"old_hash,omitempty"`
-	NewHash  string `json:"new_hash,omitempty"`
+	TargetID   string `json:"target_id,omitempty"`
+	RootID     string `json:"root_id"`
+	RelPath    string `json:"rel_path"`
+	Kind       string `json:"kind"` // modified | missing | untracked | applied_elsewhere | unreadable | escapes_root
+	OldHash    string `json:"old_hash,omitempty"`
+	NewHash    string `json:"new_hash,omitempty"`
+	ProposalID string `json:"proposal_id,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 type DiscoverRequest struct {
@@ -407,6 +411,7 @@ type EvidenceInput struct {
 	ProposalID    string `json:"proposal_id,omitempty" jsonschema:"Proposal ID this evidence applies to (optional when nested in ProposalDraft)"`
 	Kind          string `json:"kind,omitempty" jsonschema:"hit, verified, failed, or objection (defaults to hit on REINFORCE)"`
 	PatchRev      int    `json:"patch_rev,omitempty" jsonschema:"Target patch_rev (defaults to proposal's current patch_rev)"`
+	PatchSHA      string `json:"patch_sha,omitempty" jsonschema:"Optional canonical SHA-256 of the target patch (defaults to proposal's current patch_sha)"`
 	RootConvID    string `json:"root_conv_id" jsonschema:"Root conversation/session identifier for vote independence"`
 	TaskID        string `json:"task_id" jsonschema:"Task identifier for vote independence"`
 	TaskType      string `json:"task_type,omitempty" jsonschema:"Optional task category"`

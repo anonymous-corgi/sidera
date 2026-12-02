@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +12,12 @@ import (
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
+
+type simTargetState struct {
+	bytes      []byte
+	existed    bool
+	proposalID string
+}
 
 // resolveSettleQuorum implements Resolve(mode="settle_quorum", dry_run) — the
 // deterministic quorum evaluator backing `sidera curator run [--dry-run]`.
@@ -36,15 +41,34 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 		}
 	}
 
-	// 2. Load active quorum roots.
-	_, writeRoots, err := e.listRoots(ctx, false)
+	canMutate := !req.DryRun && e.cfg.Lifecycle.QuorumLiveApply
+
+	// #36: Retry any lagging Markdown write-backs for already-committed terminal proposals.
+	if canMutate && len(syncRep.NeedsWriteBack) > 0 {
+		for _, pid := range syncRep.NeedsWriteBack {
+			if p, perr := e.getProposalByID(ctx, pid); perr == nil {
+				if _, werr := e.writeProposalMarkdown(p); werr != nil {
+					syncRep.Warnings = append(syncRep.Warnings, fmt.Sprintf("retry markdown write-back for %q failed: %v", pid, werr))
+				}
+			}
+		}
+	}
+
+	// 2. Load active roots (both scan & write) so we can distinguish non-quorum
+	//    roots from unregistered/unknown root_ids (#44).
+	scanRoots, writeRoots, err := e.listRoots(ctx, true)
 	if err != nil {
 		return memory.ResolveResponse{}, err
+	}
+	knownRoots := make(map[string]bool)
+	for _, r := range scanRoots {
+		knownRoots[r.RootID] = true
 	}
 	quorumRoots := make(map[string]memory.RootEntry)
 	policies := make(map[string]QuorumPolicy)
 	for _, r := range writeRoots {
-		if r.PromotionPolicy != "quorum" {
+		knownRoots[r.RootID] = true
+		if r.Status != "active" || r.PromotionPolicy != "quorum" {
 			continue
 		}
 		if req.RootID != "" && r.RootID != req.RootID {
@@ -82,6 +106,13 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 		actor = "curator"
 	}
 
+	// #38: Per-run overlay for dry-run / non-mutating runs so multiple proposals
+	// targeting the same file see simulated cooldown or simulated patched bytes.
+	var simOverlay map[string]simTargetState
+	if !canMutate {
+		simOverlay = make(map[string]simTargetState)
+	}
+
 	var outcomes []memory.CuratorOutcome
 	var affected []string
 
@@ -90,12 +121,28 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 		if !ok {
 			continue
 		}
+		if req.RootID != "" && rootID != req.RootID {
+			continue
+		}
 		root, isQuorum := quorumRoots[rootID]
 		if !isQuorum {
+			// #44: Emit an explicit skipped outcome if the root_id is unknown
+			// (e.g. root renamed in memory.yaml or forgotten -c) instead of silently dropping it.
+			if !knownRoots[rootID] && (prop.Kind == "file_patch" || prop.Kind == "promote_to_target") {
+				outcomes = append(outcomes, memory.CuratorOutcome{
+					ProposalID: prop.ProposalID,
+					TargetRef:  prop.TargetRef,
+					TargetPath: relPath,
+					RiskClass:  prop.RiskClass,
+					PatchRev:   prop.PatchRev,
+					Status:     "skipped",
+					Reason:     fmt.Sprintf("unknown root_id %q (not registered in knowledge_roots)", rootID),
+				})
+			}
 			continue
 		}
 		pol := policies[rootID]
-		outcome, appliedID := e.evaluateQuorumProposal(ctx, root, pol, prop, relPath, req.DryRun, actor, syncRep.SkipSettle[prop.ProposalID])
+		outcome, appliedID := e.evaluateQuorumProposal(ctx, root, pol, prop, relPath, req.DryRun, actor, syncRep.SkipSettle[prop.ProposalID], simOverlay)
 		outcomes = append(outcomes, outcome)
 		if appliedID != "" {
 			affected = append(affected, appliedID)
@@ -106,9 +153,9 @@ func (e *CoreEngine) resolveSettleQuorum(ctx context.Context, req memory.Resolve
 	if req.DryRun {
 		status = "dry_run"
 	}
-	var meta map[string]any
+	meta := e.attachConfigMeta(nil)
 	if len(syncRep.Warnings) > 0 {
-		meta = map[string]any{"sync_warnings": syncRep.Warnings}
+		meta["sync_warnings"] = syncRep.Warnings
 	}
 	return memory.ResolveResponse{
 		Status:      status,
@@ -128,6 +175,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	dryRun bool,
 	actor string,
 	syncSkipReason string,
+	simOverlay map[string]simTargetState,
 ) (memory.CuratorOutcome, string) {
 	// Zero DB or Markdown side effects whenever dryRun OR quorum_live_apply is false.
 	canMutate := !dryRun && e.cfg.Lifecycle.QuorumLiveApply
@@ -241,12 +289,26 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Reason = err.Error()
 		return out, ""
 	}
-	curBytes, rerr := os.ReadFile(confined)
-	existed := rerr == nil
-	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-		out.Status = "skipped"
-		out.Reason = fmt.Sprintf("read target file: %v", rerr)
-		return out, ""
+	targetKey := root.RootID + ":" + relPath
+	var curBytes []byte
+	var existed bool
+	var sameTargetHint string
+	if simOverlay != nil {
+		if st, hasOverlay := simOverlay[targetKey]; hasOverlay {
+			curBytes = st.bytes
+			existed = st.existed
+			sameTargetHint = "same_target_as:" + st.proposalID
+		}
+	}
+	if sameTargetHint == "" {
+		b, rerr := os.ReadFile(confined)
+		existed = rerr == nil
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			out.Status = "skipped"
+			out.Reason = fmt.Sprintf("read target file: %v", rerr)
+			return out, ""
+		}
+		curBytes = b
 	}
 
 	lintPD := pd
@@ -269,8 +331,18 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	}
 
 	// 4. Cooldown & quorum vote checks (skipped when human already explicitly approved).
+	propPatchSHA := strings.TrimSpace(prop.PatchSHA)
+	if propPatchSHA == "" && strings.TrimSpace(rawPatch) != "" {
+		propPatchSHA = canonicalPatchSHA(rawPatch)
+	}
 	if !humanApproved {
 		if rule.CooldownDays > 0 {
+			if sameTargetHint != "" {
+				out.Status = "cooldown"
+				out.Hints = []string{sameTargetHint}
+				out.Reason = fmt.Sprintf("target %q would be modified earlier in this run by %s (within %d-day cooldown)", relPath, strings.TrimPrefix(sameTargetHint, "same_target_as:"), rule.CooldownDays)
+				return out, ""
+			}
 			if inCooldown, lastApplied := e.targetInCooldown(ctx, root.RootID, relPath, rule.CooldownDays); inCooldown {
 				out.Status = "cooldown"
 				out.Reason = fmt.Sprintf("target %q was modified at %s (within %d-day cooldown)", relPath, lastApplied, rule.CooldownDays)
@@ -336,6 +408,12 @@ func (e *CoreEngine) evaluateQuorumProposal(
 
 		for _, item := range validEv {
 			ev := item.ev
+			// #31: When both proposal and evidence carry patch_sha at the same
+			// patch_rev, require them to match so a reused rev number can never
+			// transfer votes to a different patch body.
+			if ev.PatchRev == prop.PatchRev && ev.PatchSHA != "" && propPatchSHA != "" && ev.PatchSHA != propPatchSHA {
+				continue
+			}
 			if ev.Kind == "objection" {
 				if ev.PatchRev == prop.PatchRev && !item.ts.Before(objCutoff) {
 					activeObjections++
@@ -418,6 +496,14 @@ func (e *CoreEngine) evaluateQuorumProposal(
 
 		if out.NetVotes < rule.Quorum || out.VerifiedCurrentRev < rule.RequireVerified ||
 			(rule.MinDistinctTaskTypes > 0 && len(distinctTaskTypes) < rule.MinDistinctTaskTypes) {
+			// #37: If a previously contested proposal now has zero active objections,
+			// clear contested -> pending when mutating so agents don't keep re-adjudicating it.
+			if canMutate && prop.Status == "contested" {
+				// Only clear if the patch itself does not still fail rebase.
+				if _, _, _, checkErr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA); checkErr == nil {
+					e.clearProposalContested(ctx, prop, "active objection/conflict cleared", actor)
+				}
+			}
 			out.Status = "not_yet"
 			out.Reason = fmt.Sprintf("net_votes=%d/%d, verified_current_rev=%d/%d",
 				out.NetVotes, rule.Quorum, out.VerifiedCurrentRev, rule.RequireVerified)
@@ -433,7 +519,11 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	if aerr != nil {
 		if errors.Is(aerr, ErrNeedsRebase) {
 			out.Status = "contested"
-			out.Hints = []string{"needs_rebase"}
+			hints := []string{"needs_rebase"}
+			if sameTargetHint != "" {
+				hints = append(hints, sameTargetHint)
+			}
+			out.Hints = hints
 			out.Reason = aerr.Error()
 			if canMutate {
 				e.markProposalContested(ctx, prop, out.Reason, actor)
@@ -448,23 +538,50 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	// 6. Dry-run vs live-apply gate.
 	if dryRun {
 		out.Status = "would_apply"
+		if sameTargetHint != "" {
+			out.Hints = []string{sameTargetHint}
+		}
 		if usedFuzzy {
 			out.Reason = "quorum met; patch applies cleanly via 3-way context offset (dry-run)"
 		} else {
 			out.Reason = "quorum met; patch applies cleanly (dry-run)"
+		}
+		if simOverlay != nil {
+			simOverlay[targetKey] = simTargetState{bytes: newBytes, existed: !isDelete, proposalID: prop.ProposalID}
 		}
 		return out, ""
 	}
 
 	if !canMutate {
 		out.Status = "blocked_by_config"
+		if sameTargetHint != "" {
+			out.Hints = []string{sameTargetHint}
+		}
 		out.Reason = "quorum met, but lifecycle.quorum_live_apply is false (enable explicitly in memory.yaml for live writes)"
+		if simOverlay != nil {
+			simOverlay[targetKey] = simTargetState{bytes: newBytes, existed: !isDelete, proposalID: prop.ProposalID}
+		}
 		return out, ""
 	}
 
 	// 7. Live apply with pre-write snapshot + atomic write + target re-index + audit.
 	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, actor)
 	if err != nil {
+		// #36: Distinguish committed apply whose Markdown write-back failed from a failed apply.
+		if errors.Is(err, ErrMarkdownWriteBack) {
+			out.Status = "applied_unsynced"
+			out.WrittenPath = confined
+			out.SnapshotID = snapID
+			out.Reason = fmt.Sprintf("applied to disk & DB, but markdown write-back failed: %v", err)
+			return out, prop.ProposalID
+		}
+		if errors.Is(err, ErrNeedsRebase) {
+			out.Status = "contested"
+			out.Hints = []string{"needs_rebase"}
+			out.Reason = err.Error()
+			e.markProposalContested(ctx, prop, out.Reason, actor)
+			return out, ""
+		}
 		out.Status = "skipped"
 		out.Reason = fmt.Sprintf("apply failed: %v", err)
 		return out, ""
@@ -479,6 +596,39 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Reason = "applied cleanly with pre-write snapshot"
 	}
 	return out, prop.ProposalID
+}
+
+// clearProposalContested transitions contested -> pending when no active objection
+// or rebase conflict remains, and persists the update back to Markdown (#37).
+func (e *CoreEngine) clearProposalContested(ctx context.Context, prop memory.Proposal, reason, actor string) {
+	if prop.Status != "contested" {
+		return
+	}
+	disc := append([]memory.DiscussionNote{}, prop.Discussion...)
+	disc = append(disc, memory.DiscussionNote{
+		Timestamp: e.nowRFC3339(),
+		Actor:     defaultActor(actor),
+		Kind:      "uncontested",
+		Body:      "Cleared contested status: " + reason,
+	})
+	res, err := e.handles.RW.ExecContext(ctx, `
+		UPDATE proposals SET status = 'pending', discussion_json = ?
+		WHERE proposal_id = ? AND patch_rev = ? AND status = 'contested'`,
+		marshalJSONString(disc, "[]"), prop.ProposalID, prop.PatchRev,
+	)
+	if err != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "proposal.uncontested", "proposal", prop.ProposalID, actor,
+		map[string]any{"status": "contested"},
+		map[string]any{"status": "pending", "reason": reason},
+	)
+	if updated, err := e.getProposalByID(ctx, prop.ProposalID); err == nil {
+		_, _ = e.writeProposalMarkdown(updated)
+	}
 }
 
 // markProposalContested updates SQLite status='contested' AND writes the status
@@ -528,6 +678,7 @@ func evidenceKindOrder(kind string) int {
 }
 
 func (e *CoreEngine) targetInCooldown(ctx context.Context, rootID, relPath string, cooldownDays int) (bool, string) {
+	relPath = cleanRelPath(relPath)
 	cutoff := e.now().UTC().AddDate(0, 0, -cooldownDays)
 	rows, err := e.handles.RO.QueryContext(ctx, `
 		SELECT s.created_at
@@ -561,8 +712,11 @@ func (e *CoreEngine) targetInCooldown(ctx context.Context, rootID, relPath strin
 
 func splitTargetRef(prop memory.Proposal) (rootID, relPath string, ok bool) {
 	parts := strings.SplitN(prop.TargetRef, ":", 2)
-	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-		return parts[0], filepath.ToSlash(strings.TrimPrefix(parts[1], "./")), true
+	if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+		rel := cleanRelPath(parts[1])
+		if rel != "" && rel != "." {
+			return strings.TrimSpace(parts[0]), rel, true
+		}
 	}
 	return "", "", false
 }

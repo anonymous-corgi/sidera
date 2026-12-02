@@ -172,5 +172,5 @@ func scopePrefixMatch(scope, prefix string) bool {
 	if prefix == "" {
 		return true
 	}
-	return scope == prefix || strings.HasPrefix(scope, prefix+":") || strings.HasPrefix(scope, prefix+"/") || strings.HasPrefix(scope, prefix)
+	return scope == prefix || strings.HasPrefix(scope, prefix+":") || strings.HasPrefix(scope, prefix+"/")
 }

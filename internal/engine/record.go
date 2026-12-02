@@ -3,20 +3,107 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
+// normalizeExpiresAt validates and normalizes an optional expiration timestamp
+// into UTC RFC3339Nano (accepting full RFC3339 or YYYY-MM-DD date) (#52).
+func normalizeExpiresAt(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) == 10 {
+		if t, err := time.Parse("2006-01-02", s); err == nil {
+			return t.UTC().Add(24*time.Hour - time.Nanosecond).Format(time.RFC3339Nano), nil
+		}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return "", fmt.Errorf("invalid expires_at %q (expected RFC3339 timestamp or YYYY-MM-DD): %w", raw, err)
+	}
+	return t.UTC().Format(time.RFC3339Nano), nil
+}
+
+func validateRecordItem(item memory.RecordItem) error {
+	if item.Op != "" {
+		op := strings.ToLower(strings.TrimSpace(item.Op))
+		switch op {
+		case "override", "pin", "unpin", "archive", "restore":
+		default:
+			return fmt.Errorf("unsupported op %q (expected override, pin, unpin, archive, or restore)", item.Op)
+		}
+		targetID := item.TargetID
+		if targetID == "" && op == "override" {
+			targetID = item.OverrideTargetID
+		}
+		if strings.TrimSpace(targetID) == "" {
+			return fmt.Errorf("target_id is required for op %q", op)
+		}
+		return nil
+	}
+	if _, err := normalizeExpiresAt(item.ExpiresAt); err != nil {
+		return err
+	}
+	decision := strings.ToUpper(strings.TrimSpace(item.Decision))
+	switch decision {
+	case "":
+		mode := strings.ToLower(strings.TrimSpace(item.Mode))
+		if mode == "force" {
+			if strings.TrimSpace(item.Scope) == "" || strings.TrimSpace(item.Title) == "" || strings.TrimSpace(item.Summary) == "" {
+				return fmt.Errorf("scope, title, and summary are required for ADD")
+			}
+		} else if strings.TrimSpace(item.Scope) == "" || strings.TrimSpace(item.Title) == "" {
+			return fmt.Errorf("scope and title are required for record")
+		}
+	case "ADD":
+		if strings.TrimSpace(item.Scope) == "" || strings.TrimSpace(item.Title) == "" || strings.TrimSpace(item.Summary) == "" {
+			return fmt.Errorf("scope, title, and summary are required for ADD")
+		}
+	case "REINFORCE":
+		if strings.TrimSpace(item.TargetID) == "" {
+			return fmt.Errorf("target_id is required for REINFORCE")
+		}
+	case "SUPERSEDE":
+		if strings.TrimSpace(item.TargetID) == "" {
+			return fmt.Errorf("target_id is required for SUPERSEDE")
+		}
+		if strings.TrimSpace(item.Summary) == "" {
+			return fmt.Errorf("summary is required for SUPERSEDE")
+		}
+	case "NOOP":
+	default:
+		return fmt.Errorf("invalid decision %q (expected ADD, REINFORCE, SUPERSEDE, or NOOP)", item.Decision)
+	}
+	return nil
+}
+
 // Record implements memory.Engine.Record: 4-way memory admission, state
-// mutations (override/pin/unpin/archive/restore), and batch writes.
+// mutations (override/pin/unpin/archive/restore), and atomic batch writes (#53).
 func (e *CoreEngine) Record(ctx context.Context, req memory.RecordRequest) (memory.RecordResponse, error) {
 	if len(req.Batch) > 0 {
+		// #53: Pre-validate all items up front and execute the entire batch in
+		// one SQLite transaction so a failure mid-batch rolls back cleanly.
+		for i, item := range req.Batch {
+			if err := validateRecordItem(item); err != nil {
+				return memory.RecordResponse{}, fmt.Errorf("batch item %d: %w", i, err)
+			}
+		}
+		tx, err := e.handles.RW.BeginTx(ctx, nil)
+		if err != nil {
+			return memory.RecordResponse{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
+
 		results := make([]memory.RecordResult, 0, len(req.Batch))
 		for i, item := range req.Batch {
-			res, err := e.recordOne(ctx, item)
+			res, err := e.recordOneTx(ctx, tx, item)
 			if err != nil {
 				return memory.RecordResponse{}, fmt.Errorf("batch item %d: %w", i, err)
 			}
@@ -29,17 +116,47 @@ func (e *CoreEngine) Record(ctx context.Context, req memory.RecordRequest) (memo
 				Meta:       res.Meta,
 			})
 		}
+		if err := tx.Commit(); err != nil {
+			return memory.RecordResponse{}, err
+		}
+		for i := range results {
+			if results[i].MemoryID != "" && results[i].Memory == nil {
+				results[i].Memory, _ = e.getMemoryByID(ctx, results[i].MemoryID)
+			}
+		}
 		return memory.RecordResponse{
 			Status:  "batch_complete",
 			Results: results,
+			Meta:    e.attachConfigMeta(nil),
 		}, nil
 	}
-	return e.recordOne(ctx, req.RecordItem)
+
+	if err := validateRecordItem(req.RecordItem); err != nil {
+		return memory.RecordResponse{}, err
+	}
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return memory.RecordResponse{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := e.recordOneTx(ctx, tx, req.RecordItem)
+	if err != nil {
+		return memory.RecordResponse{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return memory.RecordResponse{}, err
+	}
+	if res.MemoryID != "" && res.Memory == nil {
+		res.Memory, _ = e.getMemoryByID(ctx, res.MemoryID)
+	}
+	res.Meta = e.attachConfigMeta(res.Meta)
+	return res, nil
 }
 
-func (e *CoreEngine) recordOne(ctx context.Context, item memory.RecordItem) (memory.RecordResponse, error) {
+func (e *CoreEngine) recordOneTx(ctx context.Context, tx *sql.Tx, item memory.RecordItem) (memory.RecordResponse, error) {
 	if item.Op != "" {
-		return e.recordStateOp(ctx, item)
+		return e.recordStateOpTx(ctx, tx, item)
 	}
 
 	decision := strings.ToUpper(strings.TrimSpace(item.Decision))
@@ -74,17 +191,19 @@ func (e *CoreEngine) recordOne(ctx context.Context, item memory.RecordItem) (mem
 
 	switch decision {
 	case "ADD":
-		return e.recordAdd(ctx, item)
+		return e.recordAddTx(ctx, tx, item)
 	case "REINFORCE":
-		return e.recordReinforce(ctx, item)
+		return e.recordReinforceTx(ctx, tx, item)
 	case "SUPERSEDE":
-		return e.recordSupersede(ctx, item)
+		return e.recordSupersedeTx(ctx, tx, item)
 	case "NOOP":
-		_ = e.logAudit(ctx, e.handles.RW, "memory.noop", "memory", item.TargetID, item.Actor, nil, map[string]any{
+		if err := e.logAudit(ctx, tx, "memory.noop", "memory", item.TargetID, item.Actor, nil, map[string]any{
 			"scope":  item.Scope,
 			"title":  item.Title,
 			"reason": item.Reason,
-		})
+		}); err != nil {
+			return memory.RecordResponse{}, err
+		}
 		return memory.RecordResponse{Status: "noop", Action: "NOOP"}, nil
 	default:
 		return memory.RecordResponse{}, fmt.Errorf("invalid decision %q (expected ADD, REINFORCE, SUPERSEDE, or NOOP)", item.Decision)
@@ -121,12 +240,16 @@ func (e *CoreEngine) findSimilarMemories(ctx context.Context, scope, title, summ
 	return matches, nil
 }
 
-func (e *CoreEngine) recordAdd(ctx context.Context, item memory.RecordItem) (memory.RecordResponse, error) {
+func (e *CoreEngine) recordAddTx(ctx context.Context, tx *sql.Tx, item memory.RecordItem) (memory.RecordResponse, error) {
 	if strings.TrimSpace(item.Scope) == "" {
 		return memory.RecordResponse{}, fmt.Errorf("scope is required for ADD")
 	}
 	if strings.TrimSpace(item.Title) == "" || strings.TrimSpace(item.Summary) == "" {
 		return memory.RecordResponse{}, fmt.Errorf("title and summary are required for ADD")
+	}
+	expiresNorm, err := normalizeExpiresAt(item.ExpiresAt)
+	if err != nil {
+		return memory.RecordResponse{}, err
 	}
 
 	memType := item.MemoryType
@@ -157,15 +280,9 @@ func (e *CoreEngine) recordAdd(ctx context.Context, item memory.RecordItem) (mem
 		sourceIDArg = item.SourceID
 	}
 	var expiresArg any
-	if item.ExpiresAt != "" {
-		expiresArg = item.ExpiresAt
+	if expiresNorm != "" {
+		expiresArg = expiresNorm
 	}
-
-	tx, err := e.handles.RW.BeginTx(ctx, nil)
-	if err != nil {
-		return memory.RecordResponse{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO memories (
@@ -207,88 +324,100 @@ func (e *CoreEngine) recordAdd(ctx context.Context, item memory.RecordItem) (mem
 		return memory.RecordResponse{}, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return memory.RecordResponse{}, err
-	}
-
-	card, _ := e.getMemoryByID(ctx, id)
 	return memory.RecordResponse{
 		Status:   "applied",
 		Action:   "ADD",
 		MemoryID: id,
-		Memory:   card,
 	}, nil
 }
 
-func (e *CoreEngine) recordReinforce(ctx context.Context, item memory.RecordItem) (memory.RecordResponse, error) {
+func (e *CoreEngine) recordReinforceTx(ctx context.Context, tx *sql.Tx, item memory.RecordItem) (memory.RecordResponse, error) {
 	if item.TargetID == "" {
 		return memory.RecordResponse{}, fmt.Errorf("target_id is required for REINFORCE")
 	}
-	before, err := e.getMemoryByID(ctx, item.TargetID)
-	if err != nil {
-		return memory.RecordResponse{}, err
-	}
-	if before == nil {
-		return memory.RecordResponse{}, fmt.Errorf("memory %q not found", item.TargetID)
-	}
 
 	nowStr := e.nowRFC3339()
-	newHits := before.HitCount + 1
-	newConf := math.Min(1.0, before.Confidence+0.05)
+	const candidatePromoteHits = 2
+
+	// #49: Atomic SQL increment guarded by status IN ('active', 'candidate') so
+	// concurrent reinforces never lose increments and archived/superseded rows fail.
+	var res sql.Result
+	var err error
 	if item.Confidence != nil {
-		newConf = clampConfidence(*item.Confidence)
+		res, err = tx.ExecContext(ctx, `
+			UPDATE memories
+			SET hit_count = hit_count + 1,
+			    confidence = ?,
+			    status = CASE WHEN status = 'candidate' AND hit_count + 1 >= ? THEN 'active' ELSE status END,
+			    last_used_at = ?, updated_at = ?
+			WHERE id = ? AND status IN ('active', 'candidate')`,
+			clampConfidence(*item.Confidence), candidatePromoteHits, nowStr, nowStr, item.TargetID,
+		)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE memories
+			SET hit_count = hit_count + 1,
+			    confidence = MIN(1.0, confidence + 0.05),
+			    status = CASE WHEN status = 'candidate' AND hit_count + 1 >= ? THEN 'active' ELSE status END,
+			    last_used_at = ?, updated_at = ?
+			WHERE id = ? AND status IN ('active', 'candidate')`,
+			candidatePromoteHits, nowStr, nowStr, item.TargetID,
+		)
 	}
-	newStatus := before.Status
-	if newStatus == "candidate" && newHits >= 2 {
-		newStatus = "active"
-	}
-
-	tx, err := e.handles.RW.BeginTx(ctx, nil)
-	if err != nil {
-		return memory.RecordResponse{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	_, err = tx.ExecContext(ctx, `
-		UPDATE memories
-		SET hit_count = ?, confidence = ?, status = ?, last_used_at = ?, updated_at = ?
-		WHERE id = ?`,
-		newHits, newConf, newStatus, nowStr, nowStr, item.TargetID,
-	)
 	if err != nil {
 		return memory.RecordResponse{}, fmt.Errorf("reinforce memory: %w", err)
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var curStatus string
+		if qerr := tx.QueryRowContext(ctx, `SELECT status FROM memories WHERE id = ?`, item.TargetID).Scan(&curStatus); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				return memory.RecordResponse{}, fmt.Errorf("memory %q not found", item.TargetID)
+			}
+			return memory.RecordResponse{}, qerr
+		}
+		return memory.RecordResponse{}, fmt.Errorf("conflict: cannot reinforce memory %q with status %q (expected active or candidate)", item.TargetID, curStatus)
+	}
+
+	var newHits int
+	var newConf float64
+	var newStatus string
+	_ = tx.QueryRowContext(ctx, `SELECT hit_count, confidence, status FROM memories WHERE id = ?`, item.TargetID).Scan(&newHits, &newConf, &newStatus)
 
 	if err := e.logAudit(ctx, tx, "memory.reinforce", "memory", item.TargetID, item.Actor,
-		map[string]any{"hit_count": before.HitCount, "confidence": before.Confidence, "status": before.Status},
+		nil,
 		map[string]any{"hit_count": newHits, "confidence": newConf, "status": newStatus},
 	); err != nil {
 		return memory.RecordResponse{}, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return memory.RecordResponse{}, err
-	}
-
-	after, _ := e.getMemoryByID(ctx, item.TargetID)
 	return memory.RecordResponse{
 		Status:   "applied",
 		Action:   "REINFORCE",
 		MemoryID: item.TargetID,
-		Memory:   after,
 	}, nil
 }
 
-func (e *CoreEngine) recordSupersede(ctx context.Context, item memory.RecordItem) (memory.RecordResponse, error) {
+func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item memory.RecordItem) (memory.RecordResponse, error) {
 	if item.TargetID == "" {
 		return memory.RecordResponse{}, fmt.Errorf("target_id is required for SUPERSEDE")
 	}
-	oldMem, err := e.getMemoryByID(ctx, item.TargetID)
+	if item.Summary == "" {
+		return memory.RecordResponse{}, fmt.Errorf("summary is required for SUPERSEDE")
+	}
+	expiresNorm, err := normalizeExpiresAt(item.ExpiresAt)
+	if err != nil {
+		return memory.RecordResponse{}, err
+	}
+
+	oldMem, err := e.getMemoryByIDTx(ctx, tx, item.TargetID)
 	if err != nil {
 		return memory.RecordResponse{}, err
 	}
 	if oldMem == nil {
 		return memory.RecordResponse{}, fmt.Errorf("memory %q not found", item.TargetID)
+	}
+	if oldMem.Status != "active" && oldMem.Status != "candidate" {
+		return memory.RecordResponse{}, fmt.Errorf("conflict: cannot SUPERSEDE memory %q with status %q (superseded_by=%q)", item.TargetID, oldMem.Status, oldMem.SupersededBy)
 	}
 
 	scope := item.Scope
@@ -304,9 +433,6 @@ func (e *CoreEngine) recordSupersede(ctx context.Context, item memory.RecordItem
 		title = oldMem.Title
 	}
 	summary := item.Summary
-	if summary == "" {
-		return memory.RecordResponse{}, fmt.Errorf("summary is required for SUPERSEDE")
-	}
 
 	conf := oldMem.Confidence
 	if item.Confidence != nil {
@@ -346,15 +472,9 @@ func (e *CoreEngine) recordSupersede(ctx context.Context, item memory.RecordItem
 		sourceIDArg = sourceID
 	}
 	var expiresArg any
-	if item.ExpiresAt != "" {
-		expiresArg = item.ExpiresAt
+	if expiresNorm != "" {
+		expiresArg = expiresNorm
 	}
-
-	tx, err := e.handles.RW.BeginTx(ctx, nil)
-	if err != nil {
-		return memory.RecordResponse{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	// Insert new replacement row first so superseded_by FK is satisfied.
 	_, err = tx.ExecContext(ctx, `
@@ -382,14 +502,20 @@ func (e *CoreEngine) recordSupersede(ctx context.Context, item memory.RecordItem
 	if item.OverrideTargetID == item.TargetID {
 		bumpOverride = 1
 	}
-	_, err = tx.ExecContext(ctx, `
+	// #50: Guard SUPERSEDE with status IN ('active', 'candidate') + RowsAffected.
+	res, err := tx.ExecContext(ctx, `
 		UPDATE memories
 		SET status = 'superseded', valid_until = ?, superseded_by = ?, override_count = override_count + ?, updated_at = ?
-		WHERE id = ?`,
+		WHERE id = ? AND status IN ('active', 'candidate')`,
 		nowStr, newID, bumpOverride, nowStr, item.TargetID,
 	)
 	if err != nil {
 		return memory.RecordResponse{}, fmt.Errorf("mark superseded memory: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var curStatus, curSup string
+		_ = tx.QueryRowContext(ctx, `SELECT status, COALESCE(superseded_by, '') FROM memories WHERE id = ?`, item.TargetID).Scan(&curStatus, &curSup)
+		return memory.RecordResponse{}, fmt.Errorf("conflict: memory %q is already %q (superseded_by=%q)", item.TargetID, curStatus, curSup)
 	}
 
 	if item.OverrideTargetID != "" && item.OverrideTargetID != item.TargetID {
@@ -408,23 +534,17 @@ func (e *CoreEngine) recordSupersede(ctx context.Context, item memory.RecordItem
 		return memory.RecordResponse{}, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return memory.RecordResponse{}, err
-	}
-
-	card, _ := e.getMemoryByID(ctx, newID)
 	return memory.RecordResponse{
 		Status:   "applied",
 		Action:   "SUPERSEDE",
 		MemoryID: newID,
-		Memory:   card,
 		Meta: map[string]any{
 			"superseded_id": item.TargetID,
 		},
 	}, nil
 }
 
-func (e *CoreEngine) recordStateOp(ctx context.Context, item memory.RecordItem) (memory.RecordResponse, error) {
+func (e *CoreEngine) recordStateOpTx(ctx context.Context, tx *sql.Tx, item memory.RecordItem) (memory.RecordResponse, error) {
 	op := strings.ToLower(strings.TrimSpace(item.Op))
 	targetID := item.TargetID
 	if targetID == "" && op == "override" {
@@ -434,7 +554,7 @@ func (e *CoreEngine) recordStateOp(ctx context.Context, item memory.RecordItem) 
 		return memory.RecordResponse{}, fmt.Errorf("target_id is required for op %q", op)
 	}
 
-	before, err := e.getMemoryByID(ctx, targetID)
+	before, err := e.getMemoryByIDTx(ctx, tx, targetID)
 	if err != nil {
 		return memory.RecordResponse{}, err
 	}
@@ -443,11 +563,6 @@ func (e *CoreEngine) recordStateOp(ctx context.Context, item memory.RecordItem) 
 	}
 
 	nowStr := e.nowRFC3339()
-	tx, err := e.handles.RW.BeginTx(ctx, nil)
-	if err != nil {
-		return memory.RecordResponse{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	switch op {
 	case "override":
@@ -457,9 +572,22 @@ func (e *CoreEngine) recordStateOp(ctx context.Context, item memory.RecordItem) 
 	case "unpin":
 		_, err = tx.ExecContext(ctx, `UPDATE memories SET pinned = 0, updated_at = ? WHERE id = ?`, nowStr, targetID)
 	case "archive":
-		_, err = tx.ExecContext(ctx, `UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?`, nowStr, targetID)
+		var res sql.Result
+		res, err = tx.ExecContext(ctx, `UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND status IN ('active', 'candidate')`, nowStr, targetID)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n == 0 {
+				return memory.RecordResponse{}, fmt.Errorf("conflict: cannot archive memory %q with status %q", targetID, before.Status)
+			}
+		}
 	case "restore":
-		_, err = tx.ExecContext(ctx, `UPDATE memories SET status = 'active', last_used_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, targetID)
+		// #50: Only archived memories may be restored; superseded memories stay immutable.
+		var res sql.Result
+		res, err = tx.ExecContext(ctx, `UPDATE memories SET status = 'active', last_used_at = ?, updated_at = ? WHERE id = ? AND status = 'archived'`, nowStr, nowStr, targetID)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n == 0 {
+				return memory.RecordResponse{}, fmt.Errorf("conflict: cannot restore memory %q from status %q (only archived memories can be restored)", targetID, before.Status)
+			}
+		}
 	default:
 		return memory.RecordResponse{}, fmt.Errorf("unsupported op %q (expected override, pin, unpin, archive, or restore)", op)
 	}
@@ -474,17 +602,27 @@ func (e *CoreEngine) recordStateOp(ctx context.Context, item memory.RecordItem) 
 		return memory.RecordResponse{}, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return memory.RecordResponse{}, err
-	}
-
-	after, _ := e.getMemoryByID(ctx, targetID)
 	return memory.RecordResponse{
 		Status:   "applied",
 		Action:   strings.ToUpper(op),
 		MemoryID: targetID,
-		Memory:   after,
 	}, nil
+}
+
+func (e *CoreEngine) getMemoryByIDTx(ctx context.Context, tx *sql.Tx, id string) (*memory.MemoryCard, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+memorySelectCols+` FROM memories m WHERE m.id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	card, err := scanMemoryRow(rows, true)
+	if err != nil {
+		return nil, err
+	}
+	return &card, nil
 }
 
 func (e *CoreEngine) getMemoryByID(ctx context.Context, id string) (*memory.MemoryCard, error) {
