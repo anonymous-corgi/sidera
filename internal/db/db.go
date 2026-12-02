@@ -33,6 +33,21 @@ func Open(ctx context.Context, dbPath string, enableTrigram bool) (*Handles, err
 	})
 }
 
+// resolveRealDBPath resolves symlinks on dbPath (or its existing ancestor
+// directory) so CheckLocalDisk and the adjacent .lock file both inspect the
+// real filesystem backing SQLite's WAL/SHM files (#63).
+func resolveRealDBPath(absPath string) string {
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return filepath.Clean(resolved)
+	}
+	dir := filepath.Dir(absPath)
+	base := filepath.Base(absPath)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(filepath.Join(resolvedDir, base))
+	}
+	return filepath.Clean(absPath)
+}
+
 // OpenWithOptions initializes the SQLite database file, runs idempotent
 // migrations, and returns both RW and RO pools.
 func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Handles, error) {
@@ -40,6 +55,7 @@ func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Han
 	if err != nil {
 		return nil, fmt.Errorf("resolve db path: %w", err)
 	}
+	absPath = resolveRealDBPath(absPath)
 	if !opts.AllowNetworkFS {
 		if err := CheckLocalDisk(absPath); err != nil {
 			return nil, err

@@ -500,14 +500,19 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	// #43 & #44: Reject unknown root_id at propose time for file proposals so
 	// misconfigured/missing memory.yaml fails loudly instead of silently writing
 	// into an unconfigured local default DB.
+	var targetRoot *memory.RootEntry
+	var targetRelPath string
 	if d.Kind == "file_patch" || d.Kind == "promote_to_target" {
-		rootID, _, hasRoot := splitTargetRef(memory.Proposal{TargetRef: d.TargetRef})
+		rootID, rel, hasRoot := splitTargetRef(memory.Proposal{TargetRef: d.TargetRef})
 		if !hasRoot {
 			return memory.ReflectResponse{}, fmt.Errorf("target_ref for %q must be '<root_id>:<rel_path>' (got %q); register a root or specify -c memory.yaml", d.Kind, d.TargetRef)
 		}
-		if _, rerr := e.getRootByID(ctx, rootID); rerr != nil {
+		r, rerr := e.getRootByID(ctx, rootID)
+		if rerr != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("unknown root_id %q in target_ref %q (check memory.yaml roots or pass -c): %w", rootID, d.TargetRef, rerr)
 		}
+		targetRoot = &r
+		targetRelPath = rel
 	}
 
 	payload := make(map[string]any)
@@ -533,6 +538,18 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		formatted := FormatUnifiedDiff(pd)
 		payload["patch"] = formatted
 		patchSHA = canonicalPatchSHA(formatted)
+	}
+
+	// #58: Validate risk_class against the quorum root's policy at propose time
+	// so typos or unknown classes fail loudly instead of getting skipped forever.
+	if targetRoot != nil && targetRoot.PromotionPolicy == "quorum" {
+		pol, perr := LoadQuorumPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
+		if perr != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("load quorum policy for root %q: %w", targetRoot.RootID, perr)
+		}
+		if _, rerr := pol.ResolveRuleForChange(targetRelPath, d.RiskClass, d.ChangeKind); rerr != nil {
+			return memory.ReflectResponse{}, rerr
+		}
 	}
 
 	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
@@ -768,6 +785,18 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	riskClass := d.RiskClass
 	if riskClass == "" {
 		riskClass = oldProp.RiskClass
+	}
+	// #58: Validate risk_class on quorum roots during SUPERSEDE too.
+	if rootID, rel, ok := splitTargetRef(oldProp); ok && (oldProp.Kind == "file_patch" || oldProp.Kind == "promote_to_target") {
+		if r, rerr := e.getRootByID(ctx, rootID); rerr == nil && r.PromotionPolicy == "quorum" {
+			pol, perr := LoadQuorumPolicy(r.AbsPath, r.PolicyFile)
+			if perr != nil {
+				return memory.ReflectResponse{}, fmt.Errorf("load quorum policy for root %q: %w", r.RootID, perr)
+			}
+			if _, rrErr := pol.ResolveRuleForChange(rel, riskClass, changeKind); rrErr != nil {
+				return memory.ReflectResponse{}, rrErr
+			}
+		}
 	}
 
 	nowStr := e.nowRFC3339()

@@ -86,19 +86,19 @@ flowchart TD
 
 ## 3. Data Model & SQLite Placement Safety (SQLite 3.45+)
 
-- **Local-Disk WAL Guard:** SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, 9P, AFS, Ceph). `memory.db` must remain on local disk; on Linux, `Open()` runs `statfs` and refuses network/FUSE mounts unless `database.allow_network_fs: true` (`--allow-network-fs`) is explicitly passed.
+- **Local-Disk WAL Guard & Single Live-Writer Host Contract:** SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, 9P, AFS, Ceph). `memory.db` must remain on local disk; on Linux, `Open()` resolves symlinks with `EvalSymlinks`, runs `statfs` on the real path, and refuses network/FUSE mounts unless `database.allow_network_fs: true` (`--allow-network-fs`) is explicitly passed. When multiple hosts share one `proposal_store` volume, read-only indexing, `--dry-run`, and independent immutable `evidence/` writes are multi-host safe (backed by `patch_sha` integrity binding and CAS Markdown write-back), while **live mutating settlement/applies/reverts (`curator run`, `resolve --approve --apply-write`, `revert`) must run on one designated live-writer host** (with pre-rename `pre_sha` re-verification and `O_EXCL` snapshot mirrors as defense-in-depth).
 - **Write pool (`RW`)**: `MaxOpenConns(1)`, DSN pragmas: `journal_mode(WAL)`, `busy_timeout(5000)`, `foreign_keys(ON)`, `synchronous(NORMAL)`.
 - **Read pool (`RO`)**: `MaxOpenConns(4)`, DSN pragmas: `mode=ro`, `query_only(ON)`, `busy_timeout(3000)`.
-- **Core tables** (with transparent v0.1 -> v0.2 migration in `internal/db/migrations.go`):
-  1. `knowledge_roots` (`root_id`, `abs_path`, `access_mode`, `default_role`, `promotion_policy` incl. `quorum`, `policy_file`, `origin`, `status`)
+- **Core tables** (with transparent v0.1 -> v0.2 -> v3 migrations in `internal/db/migrations.go`):
+  1. `knowledge_roots` (`root_id`, `abs_path`, `access_mode`, `default_role`, `promotion_policy` incl. `quorum`, `policy_file`, `exclude_paths_json`, `origin`, `status`)
   2. `knowledge_targets` (`target_id`, `root_id`, `rel_path`, `role`, `scope`, `title`, `summary`, `tags_json`, `content_hash`, `promotion_policy`, `status`)
   3. `source_registry` (`source_id`, `scope`, `kind`, `provider`, `location`, `description`, `when_to_use`, `field_spec_json`, `access_hint`, `meta_json`, `status`, `last_referenced_at`)
   4. `memories` (`id`, `scope`, `source_id`, `memory_type`, `title`, `summary`, `tags_json`, `entities_json`, `payload_jsonb BLOB NOT NULL` via `jsonb(?)`/`json()`, `status`, `pinned`, `confidence`, `hit_count`, `override_count`, `valid_from`, `valid_until`, `superseded_by`, `source_ref`, `last_used_at`, `expires_at`)
-  5. `proposals` (`proposal_id`, `kind`, `change_kind: add|modify|delete`, `risk_class`, `scope`, `target_ref`, `target_path`, `base_sha`, `patch_rev`, `signature`, `summary`, `rationale`, `payload_json`, `evidence_ids_json`, `discussion_json`, `snapshot_id`, `status: pending|approved|rejected|applied|contested|reverted`, `last_evidence_at`, `resolved_at`, `resolved_by`, `resolution_note`)
-  6. `proposal_evidence` (`evidence_id`, `proposal_id`, `kind: hit|verified|failed|objection`, `patch_rev`, `root_conv_id`, `task_id`, `task_type`, `identity`, `objection_type: wrong|narrower|conflicts|outdated`, `note`, `source_file`, `created_at`, `UNIQUE(proposal_id, root_conv_id, task_id, kind)`)
-  7. `file_snapshots` (`snapshot_id`, `proposal_id`, `root_id`, `rel_path`, `existed`, `pre_sha`, `post_sha`, `pre_content`, `created_at`) — also mirrored to `<proposal_store.dir>/snapshots/<proposal_id>.json` so one-step `revert` survives full local DB rebuilds.
+  5. `proposals` (`proposal_id`, `kind`, `change_kind: add|modify|delete`, `risk_class`, `scope`, `target_ref`, `target_path`, `base_sha`, `patch_rev`, `patch_sha`, `signature`, `summary`, `rationale`, `payload_json`, `evidence_ids_json`, `discussion_json`, `snapshot_id`, `status: pending|approved|rejected|applied|contested|reverted`, `last_evidence_at`, `resolved_at`, `resolved_by`, `resolution_note`)
+  6. `proposal_evidence` (`evidence_id`, `proposal_id`, `kind: hit|verified|failed|objection`, `patch_rev`, `patch_sha`, `root_conv_id`, `task_id`, `task_type`, `identity`, `objection_type: wrong|narrower|conflicts|outdated`, `note`, `source_file`, `created_at`, `UNIQUE(proposal_id, patch_rev, root_conv_id, task_id, kind)`)
+  7. `file_snapshots` (`snapshot_id`, `proposal_id`, `root_id`, `rel_path`, `existed`, `pre_sha`, `post_sha`, `pre_content`, `created_at`) — mirrored atomically (`O_EXCL`) to `<proposal_store.dir>/snapshots/<proposal_id>.json` for file writes so one-step `revert` survives full local DB rebuilds; every `revert` also writes a pre-revert safety snapshot (`<id>--pre-revert-<snap_id>.json`). Memory-only proposal approvals (`merge_memories`, `flag_suspect`, `retire_source`) record `audit_events` instead of file snapshots.
   8. `audit_events` (`event_id`, `event_type`, `entity_type`, `entity_id`, `actor`, `before_json`, `after_json`, `created_at`)
-- **Unified FTS5 Indexes**: `memories_fts`, `targets_fts`, `sources_fts` (`unicode61 remove_diacritics 2`) plus `*_fts_trigram` (`trigram`, enabled by default) and parameterized `LIKE` fallback for 1–2 rune CJK terms.
+- **Unified FTS5 Indexes**: `memories_fts`, `targets_fts`, `sources_fts` (`unicode61 remove_diacritics 2`) plus `*_fts_trigram` (`trigram`, enabled by default) and parameterized `LIKE` fallback for 1–2 rune CJK terms, with status/expiry/scope filters pushed into FTS queries before `LIMIT`.
 
 ---
 
@@ -106,16 +106,19 @@ flowchart TD
 
 | Layer | Read / Diagnose (Safe) | Write / Execute |
 | :--- | :--- | :--- |
-| **1. World Atlas (L0)** | **`Catalog`** (`l0`, `roots`, `targets`, `sources`, `proposals`, `evidence`, `audit`) | **`Discover`** (`register_root`, `presaturate`, `upsert_target`, `check_drift` + `include_untracked` + `manifest_path`, `sync_proposals`, `register_source`, `update_source`, `mark_source_dormant`, `retire_source`) |
-| **2. Core Memory (L1/L2)** | **`Recall`** (unified memories + targets + sources search, L2 `ids`/`payload`, bi-temporal `as_of`) | **`Record`** (4-way `auto_check` -> `ADD / REINFORCE / SUPERSEDE / NOOP`, `override`, `pin`/`unpin`, `archive`/`restore`, `batch`) |
-| **3. Evolution Gate** | **`Reflect`** (`diagnose` read-only worklist, `propose` 4-way proposal admission with `patch_rev`, `evidence` independent typed votes) | **`Resolve`** (`approve` / `reject` / `revert` single proposal, or `mode="settle_quorum"` with `dry_run`, deterministic lint, 3-way unified diff apply, and pre-write snapshots) |
+| **1. World Atlas (L0)** | **`Catalog`** (`l0`, `roots`, `targets`, `sources`, `proposals`, `evidence`, `audit`) | **`Discover`** (`register_root` with `exclude_paths`, `presaturate`, `upsert_target`, `check_drift` + `include_untracked` + `manifest_path` + `ignore_globs` + auto-skip `proposal_store`, `sync_proposals`, `register_source`, `update_source`, `mark_source_dormant`, `retire_source`) |
+| **2. Core Memory (L1/L2)** | **`Recall`** (unified memories + targets + sources search, L2 `ids`/`payload`, UTC-normalized bi-temporal `as_of`, `meta.query_ignored` for symbol-only queries) | **`Record`** (4-way `auto_check` -> `ADD / REINFORCE / SUPERSEDE / NOOP`, atomic SQL reinforce, status-guarded supersede/restore, validated `expires_at`, `override`, `pin`/`unpin`, `archive`/`restore`, atomic transactional `batch`) |
+| **3. Evolution Gate** | **`Reflect`** (`diagnose` read-only worklist, `propose` 4-way proposal admission with `patch_rev`/`patch_sha`, `evidence` independent typed votes) | **`Resolve`** (`approve` / `reject` / `revert` single proposal with `allow_protected` / `force` / `skip_sync`, or `mode="settle_quorum"` with `dry_run` overlay, `skip_sync`, deterministic lint, 3-way unified diff apply, and pre-write snapshots) |
 
 ### Declarative Quorum Policy (`policy_file`)
-Loaded from YAML or Markdown YAML frontmatter (`--- ... ---`), zero hardcoded filenames in Go:
+Loaded strictly (`KnownFields`) from YAML or Markdown YAML frontmatter (`--- ... ---`), zero hardcoded filenames in Go:
 - `rolling_window_days` (default `30`), `objection_timeout_days` (default `14`), `max_diff_lines_default` (default `200`).
-- `risk_classes`: per-class `quorum`, `require_verified`, `cooldown_days`, `max_diff_lines`, `human_only`.
+- `risk_classes`: per-class `quorum`, `require_verified`, `cooldown_days`, `max_diff_lines`, `max_added_lines`, `max_removed_lines`, `min_distinct_task_types` (normalized case/`-`/whitespace), `human_only`. Component-wise strictest merge takes the minimum over explicit positive limits and falls back to `max_diff_lines_default` only when no matched rule sets `max_diff_lines`.
 - `path_rules`: `**/`-capable globs assigning stricter `risk_class` or `protected: true`.
-- `lifecycle.quorum_live_apply` defaults to **`false`** so new deployments start in shadow dry-run mode safely.
+- `change_kind_floors`: maps `add` / `modify` / `delete` (case-insensitive) to a minimum floor `risk_class` derived from the parsed unified diff (`+++ /dev/null` -> `delete`, `--- /dev/null` -> `add`); if a `delete` risk class exists and `change_kind_floors.delete` is omitted, an implicit `delete` floor applies automatically. Hunkless deletes count actual target file lines against `max_removed_lines` and `max_diff_lines`.
+- **Vote & Revision Semantics:** Votes fold latest-wins per `(root_conv_id, task_id)` within the rolling window anchored on the newest evidence; `verified` current-rev count, `failed` votes, and `objection` blocks apply strictly to the current `patch_rev` (and matching `patch_sha` when present) so `SUPERSEDE` to a fixed revision clears prior-rev failures and objections.
+- **Human Override & Revert Safety:** Single-proposal `approve` on a quorum root enforces the root's policy, lint, `base_sha` checks, and requires explicit `allow_protected: true` (`--allow-protected`) for `protected`/`human_only` targets; non-writing `approve` marks `status: approved`, which subsequent `curator run` or `approve --apply-write` honors. `revert` requires `status == "applied"` and current SHA == `post_sha` unless `force: true` (`--force`) is explicitly passed after human review, and always captures a pre-revert safety snapshot.
+- `lifecycle.quorum_live_apply` defaults to **`false`** (`blocked_by_config` outcome) so new deployments start in shadow dry-run mode safely. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed when no `memory.yaml` is loaded.
 
 ### Deterministic Memory Ranking Formula
 
@@ -128,7 +131,7 @@ $$\text{rank\_score} = \left( 0.7 \cdot \text{norm\_bm25} + 0.3 \cdot \text{scop
 - **Path Confinement (`confinedPath`):** Resolves symlinks with `filepath.EvalSymlinks` on both root and target paths; rejects `../` traversal and symlink escapes.
 - **Read-Only vs Write-Target Separation:** `Resolve` strictly refuses writes or reverts inside any `scan_only` root.
 - **Deterministic Patch Linter:** Rejects secrets (AWS, GitHub, OpenAI, Google, Slack, PEM private keys), PII (US SSN, Luhn payment cards), prompt-injection markers / BiDi overrides, and diffs exceeding `max_diff_lines`.
-- **HTTP Network & Privilege Separation:** `GET /healthz` + `POST /v1/{catalog|recall|record|discover|reflect|resolve}`; loopback default (`127.0.0.1:8765`), mandatory Bearer token for non-loopback binds, optional `SIDERA_ADMIN_TOKEN` restricting `/v1/resolve`.
+- **HTTP Network & Privilege Separation:** `GET /healthz` + `POST /v1/{catalog|recall|record|discover|reflect|resolve}`; loopback default (`127.0.0.1:8765`), mandatory Bearer token for non-loopback binds, optional `SIDERA_ADMIN_TOKEN` restricting `/v1/resolve`, strict JSON (`DisallowUnknownFields`), and semantic HTTP status mapping (`400` validation, `404` not found, `409` conflict/CAS/lock, `500` storage/I/O).
 - **MCP Privilege Option:** `sidera mcp --disable-resolve` omits `sidera_resolve` on worker sessions while leaving it enabled for Guardian / operator sessions.
 
 ---

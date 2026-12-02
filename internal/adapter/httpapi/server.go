@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,11 +121,50 @@ func mountVerb[Req, Resp any](
 
 		resp, err := fn(r.Context(), req)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, statusForEngineError(err), map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
+}
+
+// statusForEngineError maps engine errors to semantic HTTP status codes (#68):
+// 404 Not Found, 409 Conflict (concurrent CAS / lock / duplicate), 500 Internal
+// Server Error (storage/I/O/SQLite), or 400 Bad Request (validation).
+func statusForEngineError(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return http.StatusNotFound
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "not found") || strings.Contains(msg, "no rows in result set"):
+		return http.StatusNotFound
+	case strings.Contains(msg, "conflict") ||
+		strings.Contains(msg, "already exists") ||
+		strings.Contains(msg, "already \"") ||
+		strings.Contains(msg, "concurrent") ||
+		strings.Contains(msg, "is no longer open") ||
+		strings.Contains(msg, "acquire ") && strings.Contains(msg, "lock") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "needs_rebase"):
+		return http.StatusConflict
+	case strings.Contains(msg, "sqlite_") ||
+		strings.Contains(msg, "permission denied") ||
+		strings.Contains(msg, "input/output error") ||
+		strings.Contains(msg, "write proposal markdown") ||
+		strings.Contains(msg, "write evidence markdown") ||
+		strings.Contains(msg, "write snapshot mirror"):
+		return http.StatusInternalServerError
+	default:
+		return http.StatusBadRequest
+	}
 }
 
 func authorized(r *http.Request, requiredToken string) bool {

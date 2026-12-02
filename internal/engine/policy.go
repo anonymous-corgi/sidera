@@ -143,6 +143,15 @@ func normalizePolicy(p *QuorumPolicy) {
 	if p.RiskClasses == nil {
 		p.RiskClasses = DefaultQuorumPolicy().RiskClasses
 	}
+	// #57: Normalize change_kind_floors keys to lowercase so "Add:" / "DELETE:"
+	// match ResolveRuleForChange lookups consistently.
+	if len(p.ChangeKindFloors) > 0 {
+		norm := make(map[string]string, len(p.ChangeKindFloors))
+		for k, v := range p.ChangeKindFloors {
+			norm[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		}
+		p.ChangeKindFloors = norm
+	}
 }
 
 func validatePolicy(p QuorumPolicy) error {

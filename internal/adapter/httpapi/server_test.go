@@ -167,4 +167,22 @@ func TestHTTPAPIAllSixVerbsAndAdminGate(t *testing.T) {
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on unknown JSON field dryRun, got %d", badResp.StatusCode)
 	}
+
+	// 7. #68: Semantic HTTP error codes: 404 for not found, 409 for conflict/already resolved.
+	r404 := post("/v1/record", "user-token", memory.RecordRequest{
+		RecordItem: memory.RecordItem{Decision: "REINFORCE", TargetID: "mem_does_not_exist"},
+	})
+	if r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("#68: expected 404 for nonexistent memory, got %d", r404.StatusCode)
+	}
+	r404.Body.Close()
+
+	r409 := post("/v1/resolve", "admin-token", memory.ResolveRequest{
+		ProposalID: propOut.Proposal.ProposalID,
+		Decision:   "approve", // already applied!
+	})
+	if r409.StatusCode != http.StatusConflict {
+		t.Fatalf("#68: expected 409 for already-applied proposal, got %d", r409.StatusCode)
+	}
+	r409.Body.Close()
 }

@@ -103,8 +103,8 @@ func TestAtomicWriteFileSyncBehavior(t *testing.T) {
 	if err := AtomicWriteFile(dest, []byte("hello"), 0o644); err != nil {
 		t.Fatalf("expected sync EINVAL to be tolerated, got: %v", err)
 	}
-	if syncCalls != 1 {
-		t.Fatalf("expected 1 sync call, got %d", syncCalls)
+	if syncCalls < 1 || syncCalls > 2 {
+		t.Fatalf("expected 1-2 sync calls (temp file + parent dir), got %d", syncCalls)
 	}
 
 	// 2. Propagates real I/O errors from fsync and removes temp file.

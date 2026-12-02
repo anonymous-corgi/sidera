@@ -455,39 +455,47 @@ func detectDominantEOL(b []byte) string {
 	return "\n"
 }
 
-func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte, bool, error) {
-	eol := detectDominantEOL(currentBytes)
-	rawStr := strings.ReplaceAll(string(currentBytes), "\r\n", "\n")
-	hadTrailingNL := strings.HasSuffix(rawStr, "\n")
-	trimmed := strings.TrimSuffix(rawStr, "\n")
+type docLine struct {
+	text string
+	eol  string
+}
 
-	var docLines []string
-	if trimmed != "" || len(rawStr) > 0 {
-		if trimmed == "" && hadTrailingNL {
-			docLines = []string{""}
-		} else {
-			docLines = strings.Split(trimmed, "\n")
+func splitDocLines(b []byte) []docLine {
+	if len(b) == 0 {
+		return nil
+	}
+	s := string(b)
+	var out []docLine
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			if i > start && s[i-1] == '\r' {
+				out = append(out, docLine{text: s[start : i-1], eol: "\r\n"})
+			} else {
+				out = append(out, docLine{text: s[start:i], eol: "\n"})
+			}
+			start = i + 1
 		}
 	}
+	if start < len(s) {
+		out = append(out, docLine{text: s[start:], eol: ""})
+	}
+	return out
+}
+
+func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte, bool, error) {
+	domEOL := detectDominantEOL(currentBytes)
+	doc := splitDocLines(currentBytes)
 
 	offset := 0
 	minSearchIdx := 0
 	usedFuzzy := false
-	newNoNewline := !hadTrailingNL
 
 	for hi, h := range hunks {
-		var oldSeg, newSeg []string
-		var lastOp byte
+		var oldSeg []string
 		for _, l := range h.Lines {
-			lastOp = l.Op
-			switch l.Op {
-			case ' ':
+			if l.Op == ' ' || l.Op == '-' {
 				oldSeg = append(oldSeg, l.Text)
-				newSeg = append(newSeg, l.Text)
-			case '-':
-				oldSeg = append(oldSeg, l.Text)
-			case '+':
-				newSeg = append(newSeg, l.Text)
 			}
 		}
 
@@ -499,21 +507,21 @@ func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte,
 				return nil, false, fmt.Errorf("%w: hunk #%d has no context lines for fuzzy apply", ErrNeedsRebase, hi+1)
 			}
 			expectedIdx := h.OldStart + offset
-			if expectedIdx < minSearchIdx || expectedIdx > len(docLines) {
+			if expectedIdx < minSearchIdx || expectedIdx > len(doc) {
 				return nil, false, fmt.Errorf("%w: hunk #%d zero-context insert index %d out of bounds [min=%d, len=%d]",
-					ErrNeedsRebase, hi+1, expectedIdx, minSearchIdx, len(docLines))
+					ErrNeedsRebase, hi+1, expectedIdx, minSearchIdx, len(doc))
 			}
 			matchIdx = expectedIdx
 		} else {
 			expectedIdx := h.OldStart - 1 + offset
-			if expectedIdx >= minSearchIdx && sliceMatchesAt(docLines, oldSeg, expectedIdx) {
+			if expectedIdx >= minSearchIdx && docMatchesAt(doc, oldSeg, expectedIdx) {
 				matchIdx = expectedIdx
 			} else {
 				// Context-based offset search starting after the previous hunk's
 				// inserted lines so later hunks cannot match newly added text.
 				var matches []int
-				for pos := minSearchIdx; pos <= len(docLines)-len(oldSeg); pos++ {
-					if sliceMatchesAt(docLines, oldSeg, pos) {
+				for pos := minSearchIdx; pos <= len(doc)-len(oldSeg); pos++ {
+					if docMatchesAt(doc, oldSeg, pos) {
 						matches = append(matches, pos)
 					}
 				}
@@ -528,14 +536,64 @@ func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte,
 			}
 		}
 
-		atEOF := matchIdx+len(oldSeg) == len(docLines)
+		atEOF := matchIdx+len(oldSeg) == len(doc)
 
-		// Splice newSeg in place of oldSeg at matchIdx.
-		updated := make([]string, 0, len(docLines)-len(oldSeg)+len(newSeg))
-		updated = append(updated, docLines[:matchIdx]...)
+		// #54: Build replacement slice while preserving each untouched context
+		// line's original EOL byte-for-byte, using dominant EOL only for newly
+		// inserted lines.
+		var newSeg []docLine
+		oldCursor := matchIdx
+		var lastOp byte
+		for _, l := range h.Lines {
+			lastOp = l.Op
+			switch l.Op {
+			case ' ':
+				origEOL := doc[oldCursor].eol
+				oldCursor++
+				newSeg = append(newSeg, docLine{text: l.Text, eol: origEOL})
+			case '-':
+				oldCursor++
+			case '+':
+				newSeg = append(newSeg, docLine{text: l.Text, eol: domEOL})
+			}
+		}
+
+		// Ensure internal lines before an insertion/continuation at EOF have a
+		// terminator (e.g. inserting lines after an EOF line that had no newline).
+		if len(newSeg) > 0 {
+			for i := 0; i < len(newSeg)-1; i++ {
+				if newSeg[i].eol == "" {
+					newSeg[i].eol = domEOL
+				}
+			}
+		}
+		if matchIdx > 0 && len(newSeg) > 0 && doc[matchIdx-1].eol == "" {
+			doc[matchIdx-1].eol = domEOL
+		}
+
+		// Update EOF trailing-newline state only when this hunk touches EOF.
+		if atEOF && len(newSeg) > 0 {
+			last := &newSeg[len(newSeg)-1]
+			if h.NewNoNewline {
+				last.eol = ""
+			} else if h.OldNoNewline {
+				if last.eol == "" {
+					last.eol = domEOL
+				}
+			} else if lastOp == '+' {
+				if last.eol == "" {
+					last.eol = domEOL
+				}
+			}
+		} else if !atEOF && len(newSeg) > 0 && newSeg[len(newSeg)-1].eol == "" {
+			newSeg[len(newSeg)-1].eol = domEOL
+		}
+
+		updated := make([]docLine, 0, len(doc)-len(oldSeg)+len(newSeg))
+		updated = append(updated, doc[:matchIdx]...)
 		updated = append(updated, newSeg...)
-		updated = append(updated, docLines[matchIdx+len(oldSeg):]...)
-		docLines = updated
+		updated = append(updated, doc[matchIdx+len(oldSeg):]...)
+		doc = updated
 
 		minSearchIdx = matchIdx + len(newSeg)
 		if len(oldSeg) == 0 {
@@ -543,32 +601,22 @@ func applyHunks(currentBytes []byte, hunks []DiffHunk, allowFuzzy bool) ([]byte,
 		} else {
 			offset = matchIdx - (h.OldStart - 1) + (len(newSeg) - len(oldSeg))
 		}
-
-		// Update EOF trailing-newline state only when this hunk touches EOF.
-		if atEOF {
-			if h.NewNoNewline {
-				newNoNewline = true
-			} else if h.OldNoNewline {
-				newNoNewline = false
-			} else if lastOp == '+' {
-				newNoNewline = false
-			}
-		}
 	}
 
-	res := strings.Join(docLines, eol)
-	if len(docLines) > 0 && !newNoNewline {
-		res += eol
+	var b strings.Builder
+	for _, dl := range doc {
+		b.WriteString(dl.text)
+		b.WriteString(dl.eol)
 	}
-	return []byte(res), usedFuzzy, nil
+	return []byte(b.String()), usedFuzzy, nil
 }
 
-func sliceMatchesAt(doc, seg []string, idx int) bool {
+func docMatchesAt(doc []docLine, seg []string, idx int) bool {
 	if idx < 0 || idx+len(seg) > len(doc) {
 		return false
 	}
 	for i := range seg {
-		if doc[idx+i] != seg[i] {
+		if doc[idx+i].text != seg[i] {
 			return false
 		}
 	}
@@ -684,6 +732,21 @@ func stripNonDigits(s string) string {
 }
 
 func luhnValid(digits string) bool {
+	if len(digits) == 0 {
+		return false
+	}
+	// #61: Reject all-identical-digit sequences (such as all-zero UUID
+	// 00000000-0000-0000-0000-000000000000) which trivially sum to 0 mod 10.
+	allSame := true
+	for i := 1; i < len(digits); i++ {
+		if digits[i] != digits[0] {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return false
+	}
 	sum := 0
 	alt := false
 	for i := len(digits) - 1; i >= 0; i-- {

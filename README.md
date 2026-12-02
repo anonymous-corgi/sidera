@@ -18,7 +18,8 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
    - **Deterministic `quorum` settlement** (`promotion_policy: quorum`, declarative `policy_file`, independent typed evidence, unified diff 3-way apply, pre-write snapshots, and one-step `revert`)
 6. **Go-First `Engine` API + Thin Wrappers:** One public Go interface (`pkg/memory.Engine`) with **6 orthogonal verbs** wrapped thinly by Stdio MCP, HTTP REST (`POST /v1/{verb}`), and CLI.
 
-> **SQLite Placement Rule:** Always keep `database.path` (`memory.db`) on **local disk**. SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, cloud-sync mounts). On Linux, Sidera checks `statfs` on startup and refuses to open a WAL DB on network/FUSE mounts unless `--allow-network-fs` / `database.allow_network_fs: true` is explicitly set.
+> **SQLite Placement & Single Live-Writer Host Contract:** Always keep `database.path` (`memory.db`) on **local disk**. SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, cloud-sync mounts). On Linux, Sidera resolves symlinks and checks `statfs` on startup, refusing network/FUSE mounts unless `--allow-network-fs` / `database.allow_network_fs: true` is explicitly set.
+> When sharing a `proposal_store` directory across multiple machines, any host may read, run `--dry-run`, or append independent immutable `evidence/` files (with `patch_sha` integrity binding and CAS write-back), while **live mutating writes** (`curator run`, `resolve --approve --apply-write`, `revert`) should run on **one designated live-writer host** (paired with pre-rename `pre_sha` verification and `O_EXCL` snapshot mirrors as defense-in-depth).
 
 ---
 
@@ -26,15 +27,15 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
 
 | Layer | Read / Diagnose (Safe) | Write / Mutate |
 | :--- | :--- | :--- |
-| **1. World Atlas (L0)** | **`Catalog`** — L0 map, roots, targets, sources, proposals, evidence, audit | **`Discover`** — `register_root`, `presaturate`, `upsert_target`, `check_drift` (`--untracked`, `--manifest`), `sync_proposals`, `register_source` |
-| **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, `as_of` | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `batch` |
-| **3. Evolution Gate** | **`Reflect`** — Read-only diagnostics (`diagnose`), proposal 4-way admission (`propose`), typed session evidence (`evidence`) | **`Resolve`** — Governance gate for Human / Guardian Agent / Deterministic Quorum (`settle_quorum --dry-run`) + one-step snapshot `revert` |
+| **1. World Atlas (L0)** | **`Catalog`** — L0 map, roots, targets, sources, proposals, evidence, audit | **`Discover`** — `register_root` (with `exclude_paths`), `presaturate`, `upsert_target`, `check_drift` (`--untracked`, `--manifest`, `--exclude`), `sync_proposals`, `register_source` |
+| **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, `as_of` | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `restore`, atomic `batch` |
+| **3. Evolution Gate** | **`Reflect`** — Read-only diagnostics (`diagnose`), proposal 4-way admission (`propose`), typed session evidence (`evidence`) | **`Resolve`** — Governance gate for Human / Guardian Agent / Deterministic Quorum (`settle_quorum --dry-run`, `--skip-sync`, `--allow-protected`) + one-step snapshot `revert` (`--force`) |
 
 ---
 
 ## Quick Start
 
-### Build from Source (Go 1.24+, zero CGo)
+### Build from Source (Go 1.27+, zero CGo)
 ```bash
 go build -o sidera ./cmd/sidera
 ```
@@ -67,10 +68,14 @@ go build -o sidera ./cmd/sidera
 ./sidera reflect evidence --proposal-id P-20261129-fix --kind verified \
   --root-conv-id conv-1 --task-id task-42 --note "Verified fix cleanly"
 
-# Roll back any applied write in one step using its pre-write snapshot
+# Approve a human_required / protected proposal explicitly (optional --apply-write)
+./sidera resolve P-20261129-fix --approve --allow-protected --apply-write
+
+# Roll back any applied file write in one step using its pre-write snapshot
+# (captures a pre-revert safety snapshot; --force overrides status/post_sha guards after human review)
 ./sidera revert P-20261129-fix
 ```
-*(Live quorum writes are disabled by default via `lifecycle.quorum_live_apply: false`.)*
+*(Live quorum writes are disabled by default via `lifecycle.quorum_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded.)*
 
 ### 4. Connect to an MCP Client (Antigravity / Claude Code / Cursor)
 ```json

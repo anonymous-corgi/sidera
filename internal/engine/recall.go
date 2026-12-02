@@ -43,6 +43,16 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 
 	var resp memory.RecallResponse
 
+	// #71: A non-empty query made solely of symbols/emoji produces zero searchable
+	// tokens. Return empty results with an explicit meta.query_ignored hint instead
+	// of returning the entire DB or silently looking like an ordinary miss.
+	if strings.TrimSpace(req.Query) != "" && len(extractSearchTokens(req.Query)) == 0 {
+		resp.Meta = map[string]any{
+			"query_ignored": "query contained no searchable alphanumeric or CJK tokens",
+		}
+		return resp, nil
+	}
+
 	if want("memories") {
 		mems, err := e.recallMemories(ctx, req, limit)
 		if err != nil {
@@ -65,10 +75,16 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 			return resp, err
 		}
 		resp.Sources = sources
-		// Touch last_referenced_at for recalled external sources.
-		nowStr := e.nowRFC3339()
-		for _, s := range sources {
-			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE source_registry SET last_referenced_at = ? WHERE source_id = ?`, nowStr, s.SourceID)
+		// #73: Batch last_referenced_at touch into a single SQL statement.
+		if len(sources) > 0 {
+			nowStr := e.nowRFC3339()
+			ph := strings.TrimRight(strings.Repeat("?,", len(sources)), ",")
+			uArgs := make([]any, 0, len(sources)+1)
+			uArgs = append(uArgs, nowStr)
+			for _, s := range sources {
+				uArgs = append(uArgs, s.SourceID)
+			}
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE source_registry SET last_referenced_at = ? WHERE source_id IN (`+ph+`)`, uArgs...)
 		}
 	}
 
@@ -125,10 +141,16 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 	var filterArgs []any
 
 	if req.AsOf != "" {
+		// #70: Normalize as_of to UTC RFC3339Nano so non-Z offsets (e.g. -08:00)
+		// compare accurately against stored UTC timestamps.
+		asOfUTC, err := normalizeRFC3339UTC(req.AsOf, "")
+		if err != nil {
+			return nil, fmt.Errorf("invalid as_of timestamp: %w", err)
+		}
 		// Bi-temporal point-in-time query ignores current superseded/archived status
 		// and checks reality validity interval [valid_from, valid_until) and expires_at.
 		filterWhere = append(filterWhere, "m.valid_from <= ? AND (m.valid_until IS NULL OR m.valid_until > ?) AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)")
-		filterArgs = append(filterArgs, req.AsOf, req.AsOf, req.AsOf)
+		filterArgs = append(filterArgs, asOfUTC, asOfUTC, asOfUTC)
 	} else if req.IncludeArchived {
 		filterWhere = append(filterWhere, "m.status IN ('active', 'candidate', 'archived') AND (m.expires_at IS NULL OR m.expires_at = '' OR m.expires_at > ?)")
 		filterArgs = append(filterArgs, nowStr)

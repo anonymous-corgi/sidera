@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,29 @@ import (
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
+
+// normalizeTaskType canonicalizes task_type strings (case, hyphens, whitespace)
+// so "cl_review", "CL_Review", and "cl-review" count as one distinct type (#60).
+func normalizeTaskType(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevSep := false
+	for _, r := range s {
+		if r == '-' || r == ' ' || r == '\t' || r == '_' {
+			if !prevSep && b.Len() > 0 {
+				b.WriteByte('_')
+				prevSep = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSep = false
+	}
+	return strings.Trim(b.String(), "_")
+}
 
 type simTargetState struct {
 	bytes      []byte
@@ -311,6 +335,50 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		curBytes = b
 	}
 
+	// #56: Reconcile a pending/contested/approved proposal whose pre-apply
+	// snapshot mirror <id>.json already exists (e.g. crash between mirror write
+	// and DB commit, or lagging write-back) instead of looping as skipped forever.
+	if mirror, merr := e.loadSnapshotMirror(prop.ProposalID); merr == nil && mirror != nil {
+		curSHA := ""
+		if existed {
+			curSHA = sha256Hex(curBytes)
+		}
+		if curSHA == mirror.PostSHA {
+			if !canMutate {
+				out.Status = "skipped"
+				out.Hints = []string{"reconcile_applied"}
+				out.SnapshotID = mirror.SnapshotID
+				out.Reason = fmt.Sprintf("pre-apply snapshot mirror %q exists and target already matches post_sha (run live curator to reconcile)", mirror.SnapshotID)
+				return out, ""
+			}
+			if rerr := e.reconcileAppliedFromMirror(ctx, prop, *mirror, actor); rerr != nil {
+				if errors.Is(rerr, ErrMarkdownWriteBack) {
+					out.Status = "applied_unsynced"
+					out.WrittenPath = confined
+					out.SnapshotID = mirror.SnapshotID
+					out.Reason = fmt.Sprintf("reconciled from snapshot mirror, but markdown write-back failed: %v", rerr)
+					return out, prop.ProposalID
+				}
+				out.Status = "skipped"
+				out.Reason = fmt.Sprintf("reconcile snapshot mirror failed: %v", rerr)
+				return out, ""
+			}
+			out.Status = "applied"
+			out.WrittenPath = confined
+			out.SnapshotID = mirror.SnapshotID
+			out.Reason = "reconciled from existing pre-apply snapshot mirror (target matches post_sha)"
+			return out, prop.ProposalID
+		}
+		out.Status = "contested"
+		out.Hints = []string{"needs_human"}
+		out.SnapshotID = mirror.SnapshotID
+		out.Reason = fmt.Sprintf("pre-apply snapshot mirror %q already exists but target sha %q != mirror post_sha %q; human review required", mirror.SnapshotID, curSHA, mirror.PostSHA)
+		if canMutate {
+			e.markProposalContested(ctx, prop, out.Reason, actor)
+		}
+		return out, ""
+	}
+
 	lintPD := pd
 	if pd.IsDelete && pd.RemovedLines == 0 && existed {
 		lineCount := countFileLines(curBytes)
@@ -428,7 +496,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 
 			voteKey := ev.RootConvID + "::" + ev.TaskID
 			cur := votesByKey[voteKey]
-			taskType := strings.TrimSpace(ev.TaskType)
+			taskType := normalizeTaskType(ev.TaskType)
 			if taskType == "" {
 				taskType = cur.taskType
 			}
@@ -449,10 +517,15 @@ func (e *CoreEngine) evaluateQuorumProposal(
 					taskType:       taskType,
 				}
 			case "failed":
-				votesByKey[voteKey] = sessionVote{
-					kind:           "failed",
-					verifiedCurRev: false,
-					taskType:       "",
+				// #59: Only count failed votes cast against the current patch_rev
+				// (matching objection semantics so SUPERSEDE to a fixed rev clears
+				// failures recorded against the old broken patch).
+				if ev.PatchRev == prop.PatchRev {
+					votesByKey[voteKey] = sessionVote{
+						kind:           "failed",
+						verifiedCurRev: false,
+						taskType:       "",
+					}
 				}
 			}
 		}
@@ -596,6 +669,65 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Reason = "applied cleanly with pre-write snapshot"
 	}
 	return out, prop.ProposalID
+}
+
+// reconcileAppliedFromMirror finishes committing a proposal whose target file
+// already matches an existing pre-apply snapshot mirror's post_sha (#56).
+func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory.Proposal, mirror fileSnapshotDisk, actor string) error {
+	nowStr := e.nowRFC3339()
+	preBytes, _ := base64.StdEncoding.DecodeString(mirror.PreContentB64)
+	if preBytes == nil {
+		preBytes = []byte{}
+	}
+	existedInt := 0
+	if mirror.Existed {
+		existedInt = 1
+	}
+
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO file_snapshots (snapshot_id, proposal_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(snapshot_id) DO NOTHING`,
+		mirror.SnapshotID, prop.ProposalID, mirror.RootID, cleanRelPath(mirror.RelPath),
+		existedInt, mirror.PreSHA, mirror.PostSHA, preBytes, mirror.CreatedAt,
+	); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
+		mirror.SnapshotID, nowStr, actor, prop.ProposalID, prop.PatchRev,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("proposal %q (rev %d) is no longer open", prop.ProposalID, prop.PatchRev)
+	}
+	if err := e.logAudit(ctx, tx, "proposal.reconcile_apply", "proposal", prop.ProposalID, actor,
+		map[string]any{"status": prop.Status},
+		map[string]any{"status": "applied", "snapshot_id": mirror.SnapshotID, "post_sha": mirror.PostSHA},
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	updated, err := e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return fmt.Errorf("%w: reload reconciled proposal %q: %v", ErrMarkdownWriteBack, prop.ProposalID, err)
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return fmt.Errorf("%w: %v", ErrMarkdownWriteBack, merr)
+	}
+	return nil
 }
 
 // clearProposalContested transitions contested -> pending when no active objection

@@ -49,12 +49,41 @@ type LifecycleConfig struct {
 	EpisodicTTLDays       int     `yaml:"episodic_ttl_days"`
 	CandidateTTLDays      int     `yaml:"candidate_ttl_days"`
 	DecayLambda           float64 `yaml:"decay_lambda"`
+	CandidatePromoteHits  int     `yaml:"candidate_promote_hits,omitempty"`
 	PromotionHitThreshold int     `yaml:"promotion_hit_threshold"`
 	SourceDormantDays     int     `yaml:"source_dormant_days"`
 	OverrideSuspectThresh int     `yaml:"override_suspect_threshold"`
 	// QuorumLiveApply gates live file writes during Resolve(mode="settle_quorum").
 	// Off by default so initial deployments run dry-run shadow passes safely.
 	QuorumLiveApply bool `yaml:"quorum_live_apply"`
+	decayLambdaSet  bool
+}
+
+// UnmarshalYAML preserves strict KnownFields validation while distinguishing
+// an explicitly configured decay_lambda: 0 from an omitted field (#72).
+func (l *LifecycleConfig) UnmarshalYAML(value *yaml.Node) error {
+	explicitZeroCheck := false
+	if value.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(value.Content); i += 2 {
+			if value.Content[i].Value == "decay_lambda" {
+				explicitZeroCheck = true
+			}
+		}
+	}
+	raw, err := yaml.Marshal(value)
+	if err != nil {
+		return err
+	}
+	type plain LifecycleConfig
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	var p plain
+	if err := dec.Decode(&p); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	*l = LifecycleConfig(p)
+	l.decayLambdaSet = explicitZeroCheck
+	return nil
 }
 
 // ProposalStoreConfig optionally designates a Markdown directory (e.g. on a
@@ -113,6 +142,7 @@ func Default() Config {
 			EpisodicTTLDays:       60,
 			CandidateTTLDays:      30,
 			DecayLambda:           0.015,
+			CandidatePromoteHits:  2,
 			PromotionHitThreshold: 3,
 			SourceDormantDays:     180,
 			OverrideSuspectThresh: 2,
@@ -209,8 +239,11 @@ func normalize(cfg *Config) {
 	if cfg.Lifecycle.CandidateTTLDays <= 0 {
 		cfg.Lifecycle.CandidateTTLDays = def.Lifecycle.CandidateTTLDays
 	}
-	if cfg.Lifecycle.DecayLambda <= 0 {
+	if cfg.Lifecycle.DecayLambda < 0 || (!cfg.Lifecycle.decayLambdaSet && cfg.Lifecycle.DecayLambda == 0) {
 		cfg.Lifecycle.DecayLambda = def.Lifecycle.DecayLambda
+	}
+	if cfg.Lifecycle.CandidatePromoteHits <= 0 {
+		cfg.Lifecycle.CandidatePromoteHits = def.Lifecycle.CandidatePromoteHits
 	}
 	if cfg.Lifecycle.PromotionHitThreshold <= 0 {
 		cfg.Lifecycle.PromotionHitThreshold = def.Lifecycle.PromotionHitThreshold

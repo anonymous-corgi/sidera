@@ -19,8 +19,11 @@ func getProcessMutex(path string) *sync.Mutex {
 	return v.(*sync.Mutex)
 }
 
+const staleLockAge = 10 * time.Minute
+
 // AcquireFileLock acquires an exclusive in-process mutex + exclusive lockfile
 // on non-Unix platforms, blocking until available or ctx is cancelled.
+// Lockfiles older than staleLockAge are treated as crashed leftovers and cleaned up (#64).
 func AcquireFileLock(ctx context.Context, lockPath string) (func() error, error) {
 	clean := filepath.Clean(lockPath)
 	if err := EnsureDir(filepath.Dir(clean), 0o755); err != nil {
@@ -41,11 +44,16 @@ func AcquireFileLock(ctx context.Context, lockPath string) (func() error, error)
 		var err error
 		f, err = os.OpenFile(clean, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err == nil {
+			_, _ = fmt.Fprintf(f, "pid=%d\ncreated=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano))
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
 			mu.Unlock()
 			return nil, fmt.Errorf("create lock file %q: %w", clean, err)
+		}
+		if info, serr := os.Stat(clean); serr == nil && time.Since(info.ModTime()) > staleLockAge {
+			_ = os.Remove(clean)
+			continue
 		}
 		select {
 		case <-ctx.Done():

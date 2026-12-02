@@ -337,7 +337,10 @@ func (e *CoreEngine) recordReinforceTx(ctx context.Context, tx *sql.Tx, item mem
 	}
 
 	nowStr := e.nowRFC3339()
-	const candidatePromoteHits = 2
+	candidatePromoteHits := e.cfg.Lifecycle.CandidatePromoteHits
+	if candidatePromoteHits <= 0 {
+		candidatePromoteHits = 2
+	}
 
 	// #49: Atomic SQL increment guarded by status IN ('active', 'candidate') so
 	// concurrent reinforces never lose increments and archived/superseded rows fail.

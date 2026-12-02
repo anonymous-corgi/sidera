@@ -829,7 +829,11 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 							continue
 						}
 						if isUnderDir(propDir, cleanSF) && !seenProposalFiles[cleanSF] {
-							toDelete = append(toDelete, pid)
+							// #62: Re-stat before pruning so a file created between Phase 1
+							// read and Phase 2 commit is never dropped from SQLite.
+							if _, serr := os.Stat(cleanSF); serr != nil && errors.Is(serr, os.ErrNotExist) {
+								toDelete = append(toDelete, pid)
+							}
 						}
 					}
 				}
@@ -886,7 +890,10 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				if err := eRows.Scan(&eid, &sf); err == nil {
 					cleanSF := filepath.Clean(sf)
 					if isUnderDir(evDir, cleanSF) && !seenEvidenceFiles[cleanSF] {
-						toDelete = append(toDelete, eid)
+						// #62: Re-stat before pruning concurrently created evidence files.
+						if _, serr := os.Stat(cleanSF); serr != nil && errors.Is(serr, os.ErrNotExist) {
+							toDelete = append(toDelete, eid)
+						}
 					}
 				}
 			}

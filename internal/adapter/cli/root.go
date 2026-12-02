@@ -48,9 +48,11 @@ func NewRootCmd() *cobra.Command {
 	}
 
 	rootCmd = &cobra.Command{
-		Use:     "sidera",
-		Short:   "Sidera — Host-agnostic, federated agent memory & knowledge atlas",
-		Version: Version,
+		Use:           "sidera",
+		Short:         "Sidera — Host-agnostic, federated agent memory & knowledge atlas",
+		Version:       Version,
+		SilenceUsage:  true,
+		SilenceErrors: true,
 	}
 	rootCmd.PersistentFlags().StringVarP(&cfgPath, "config", "c", "", "Path to memory.yaml (defaults to SIDERA_CONFIG or ./memory.yaml)")
 	rootCmd.PersistentFlags().StringVar(&dbOverride, "db", "", "Override SQLite database path (or set SIDERA_DB)")
@@ -69,6 +71,8 @@ func NewRootCmd() *cobra.Command {
 			if targetCfg == "" {
 				if cfgPath != "" {
 					targetCfg = cfgPath
+				} else if envCfg := strings.TrimSpace(os.Getenv("SIDERA_CONFIG")); envCfg != "" {
+					targetCfg = envCfg
 				} else {
 					targetCfg = "memory.yaml"
 				}
@@ -348,6 +352,30 @@ func NewRootCmd() *cobra.Command {
 		Use:   "discover",
 		Short: "Presaturate roots, check filesystem drift, sync Markdown proposals, or register roots",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// #67: Reject mutually exclusive modes and no-op flag combinations.
+			modeCount := 0
+			if discSyncProposals {
+				modeCount++
+			}
+			if discRegRootPath != "" {
+				modeCount++
+			}
+			if discCheckDrift {
+				modeCount++
+			}
+			if len(discPresat) > 0 {
+				modeCount++
+			}
+			if modeCount > 1 {
+				return fmt.Errorf("specify at most one of --sync-proposals, --register-root, --check-drift, or --presaturate")
+			}
+			if !discCheckDrift && (discUntracked || discManifest != "") {
+				return fmt.Errorf("--untracked and --manifest are only valid with --check-drift")
+			}
+			if !discSyncProposals && discPropDir != "" {
+				return fmt.Errorf("--proposal-store-dir is only valid with --sync-proposals")
+			}
+
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
@@ -617,6 +645,16 @@ func NewRootCmd() *cobra.Command {
 			}
 			if selected != 1 {
 				return fmt.Errorf("specify exactly one of --approve, --reject, or --revert")
+			}
+			// #67: Reject no-op / mismatched flag combinations.
+			if resForce && !resRevert {
+				return fmt.Errorf("--force is only valid with --revert")
+			}
+			if resApplyWrite && !resApprove {
+				return fmt.Errorf("--apply-write is only valid with --approve")
+			}
+			if resAllowProtected && !resApprove {
+				return fmt.Errorf("--allow-protected is only valid with --approve")
 			}
 
 			eng, _, err := openEngine(cmd.Context())

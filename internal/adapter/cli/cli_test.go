@@ -79,3 +79,43 @@ func TestCLIInitTildeGuardReinforceFlagsAndDoctor(t *testing.T) {
 		t.Fatalf("unexpected doctor output: %s", docOut)
 	}
 }
+
+func TestCLIInitHonorsEnvAndRejectsInvalidFlagCombos(t *testing.T) {
+	// #66: init honors SIDERA_CONFIG when --out and -c are omitted.
+	tmp := t.TempDir()
+	envCfg := filepath.Join(tmp, "env-memory.yaml")
+	t.Setenv("SIDERA_CONFIG", envCfg)
+	t.Setenv("HOME", tmp)
+
+	c := cli.NewRootCmd()
+	var buf bytes.Buffer
+	c.SetOut(&buf)
+	c.SetErr(&buf)
+	c.SetArgs([]string{"init", "--db", filepath.Join(tmp, "env.db")})
+	if err := c.Execute(); err != nil {
+		t.Fatalf("#66: init with SIDERA_CONFIG failed: %v\nout: %s", err, buf.String())
+	}
+	if _, err := os.Stat(envCfg); err != nil {
+		t.Fatalf("#66: expected init to write %q from SIDERA_CONFIG, err=%v", envCfg, err)
+	}
+
+	// #67: Reject mutually exclusive / no-op flag combos cleanly.
+	cases := [][]string{
+		{"discover", "--check-drift", "--sync-proposals"},
+		{"discover", "--untracked"},
+		{"discover", "--manifest", "/tmp/m.json"},
+		{"resolve", "P-1", "--approve", "--force"},
+		{"resolve", "P-1", "--reject", "--apply-write"},
+		{"resolve", "P-1", "--reject", "--allow-protected"},
+	}
+	for _, args := range cases {
+		cmd := cli.NewRootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(append([]string{"--config", envCfg}, args...))
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("#67: expected error for invalid CLI flag combo %v", args)
+		}
+	}
+}

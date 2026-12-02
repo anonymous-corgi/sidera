@@ -355,6 +355,13 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		postSHA = sha256Hex(newBytes)
 	}
 
+	origMode := os.FileMode(0o644)
+	if existed {
+		if info, serr := os.Stat(confined); serr == nil && info.Mode().Perm() != 0 {
+			origMode = info.Mode().Perm()
+		}
+	}
+
 	// 1. Write immutable pre-apply snapshot mirror first (O_EXCL; never overwrites an existing mirror).
 	mirrorPath, merr := e.writeSnapshotMirror(fileSnapshotDisk{
 		SnapshotID:    snapID,
@@ -371,14 +378,22 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		return "", fmt.Errorf("write snapshot mirror: %w", merr)
 	}
 
+	// #55: Preserve original file mode on rollback and ONLY remove mirrorPath
+	// when restoring the target file actually succeeds so pre-apply bytes are never lost.
 	rollbackDisk := func() {
+		var restoreErr error
 		if existed {
-			_ = fsutil.EnsureDir(filepath.Dir(confined), 0o755)
-			_ = atomicWriteFile(confined, preBytes, 0o644)
+			if derr := fsutil.EnsureDir(filepath.Dir(confined), 0o755); derr != nil {
+				restoreErr = derr
+			} else {
+				restoreErr = atomicWriteFile(confined, preBytes, origMode)
+			}
 		} else {
-			_ = os.Remove(confined)
+			if rerr := os.Remove(confined); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				restoreErr = rerr
+			}
 		}
-		if mirrorPath != "" {
+		if restoreErr == nil && mirrorPath != "" {
 			_ = os.Remove(mirrorPath)
 		}
 	}
@@ -539,7 +554,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, fmt.Errorf("load proposal %q for revert: %w", req.ProposalID, err)
 	}
 	if !req.Force && prop.Status != "applied" {
-		return memory.ResolveResponse{}, fmt.Errorf("refusing to revert proposal %q with status %q (expected \"applied\"; pass force to override)", prop.ProposalID, prop.Status)
+		return memory.ResolveResponse{}, fmt.Errorf("refusing to revert proposal %q with status %q (expected \"applied\"); human review required before overriding", prop.ProposalID, prop.Status)
 	}
 
 	var snapID, rootID, relPath, preSHA, postSHA string
@@ -621,7 +636,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	}
 	if !req.Force && curSHA != postSHA {
 		return memory.ResolveResponse{}, fmt.Errorf(
-			"refusing to revert %q: target file %q changed after apply (current_sha=%q != post_sha=%q); pass force to overwrite",
+			"refusing to revert %q: target file %q diverged after apply (current_sha=%q != post_sha=%q); human review required before overriding",
 			req.ProposalID, relPath, curSHA, postSHA,
 		)
 	}

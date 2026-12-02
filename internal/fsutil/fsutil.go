@@ -110,5 +110,10 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	// #64: Best-effort fsync parent directory so the rename is durable across power loss.
+	if d, derr := os.Open(dir); derr == nil {
+		_ = syncFileFunc(d)
+		_ = d.Close()
+	}
 	return nil
 }
