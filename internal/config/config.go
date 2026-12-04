@@ -21,11 +21,19 @@ type Config struct {
 	Server          ServerConfig         `yaml:"server"`
 	Search          SearchConfig         `yaml:"search"`
 	Lifecycle       LifecycleConfig      `yaml:"lifecycle"`
+	Curation        CurationConfig       `yaml:"curation,omitempty"`
 	ProposalStore   ProposalStoreConfig  `yaml:"proposal_store"`
 	ScanRoots       []RootConfig         `yaml:"scan_roots"`
 	WriteRoots      []RootConfig         `yaml:"write_roots"`
 	ExternalSources []ExternalSourceConf `yaml:"external_sources"`
 	LoadedFrom      string               `yaml:"-"`
+}
+
+// CurationConfig configures the durable YAML overlay file that serves as the
+// Source of Truth for human/Guardian target curation metadata (keyed by
+// natural target_key "root_id:rel_path") so SQLite remains safely rebuildable.
+type CurationConfig struct {
+	File string `yaml:"file,omitempty"`
 }
 
 type DatabaseConfig struct {
@@ -40,9 +48,12 @@ type ServerConfig struct {
 }
 
 type SearchConfig struct {
-	EnableTrigram      bool `yaml:"enable_trigram"`
-	CatalogMaxTokens   int  `yaml:"catalog_max_tokens"`
-	DefaultRecallLimit int  `yaml:"default_recall_limit"`
+	EnableTrigram          bool    `yaml:"enable_trigram"`
+	CatalogMaxTokens       int     `yaml:"catalog_max_tokens"`
+	DefaultRecallLimit     int     `yaml:"default_recall_limit"`
+	AdoptionBoostWeight    float64 `yaml:"adoption_boost_weight,omitempty"`     // default 0.0 (disabled until feedback coverage is proven)
+	RecallLogRetentionDays int     `yaml:"recall_log_retention_days,omitempty"` // default 90
+	StatefulStaleDays      int     `yaml:"stateful_stale_days,omitempty"`       // default 90
 }
 
 type LifecycleConfig struct {
@@ -56,7 +67,10 @@ type LifecycleConfig struct {
 	// QuorumLiveApply gates live file writes during Resolve(mode="settle_quorum").
 	// Off by default so initial deployments run dry-run shadow passes safely.
 	QuorumLiveApply bool `yaml:"quorum_live_apply"`
-	decayLambdaSet  bool
+	// GuardianLiveApply gates live Tier 1 file writes on promotion_policy: guardian roots.
+	// Off by default in blank-slate configs; set true when enabling Guardian writes.
+	GuardianLiveApply bool `yaml:"guardian_live_apply,omitempty"`
+	decayLambdaSet    bool
 }
 
 // UnmarshalYAML preserves strict KnownFields validation while distinguishing
@@ -97,14 +111,22 @@ type ProposalStoreConfig struct {
 	ManifestPath    string `yaml:"manifest_path,omitempty"`    // optional default manifest.json output
 }
 
+type RoleRuleConfig struct {
+	Glob          string `yaml:"glob"`
+	Role          string `yaml:"role"`
+	Volatility    string `yaml:"volatility,omitempty"`
+	KnowledgeKind string `yaml:"knowledge_kind,omitempty"`
+}
+
 type RootConfig struct {
-	ID              string   `yaml:"id"`
-	Path            string   `yaml:"path"`
-	AccessMode      string   `yaml:"access_mode,omitempty"`
-	DefaultRole     string   `yaml:"default_role,omitempty"`
-	PromotionPolicy string   `yaml:"promotion_policy,omitempty"` // human_review | pr_only | auto | read_only | quorum
-	PolicyFile      string   `yaml:"policy_file,omitempty"`      // relative or absolute YAML/Markdown-frontmatter policy file (used by quorum)
-	ExcludePaths    []string `yaml:"exclude_paths,omitempty"`    // relative path prefixes or /** globs excluded from presaturate & check_drift
+	ID              string           `yaml:"id"`
+	Path            string           `yaml:"path"`
+	AccessMode      string           `yaml:"access_mode,omitempty"`
+	DefaultRole     string           `yaml:"default_role,omitempty"`
+	PromotionPolicy string           `yaml:"promotion_policy,omitempty"` // human_review | pr_only | auto | read_only | quorum | guardian
+	PolicyFile      string           `yaml:"policy_file,omitempty"`      // relative or absolute YAML/Markdown-frontmatter policy file (used by quorum/guardian)
+	ExcludePaths    []string         `yaml:"exclude_paths,omitempty"`    // relative path prefixes or /** globs excluded from presaturate & check_drift
+	RoleRules       []RoleRuleConfig `yaml:"role_rules,omitempty"`       // first-match-wins path glob -> role/volatility/knowledge_kind rules
 }
 
 type ExternalSourceConf struct {
@@ -134,9 +156,12 @@ func Default() Config {
 			AdminTokenEnv: "SIDERA_ADMIN_TOKEN",
 		},
 		Search: SearchConfig{
-			EnableTrigram:      true,
-			CatalogMaxTokens:   500,
-			DefaultRecallLimit: 8,
+			EnableTrigram:          true,
+			CatalogMaxTokens:       500,
+			DefaultRecallLimit:     8,
+			AdoptionBoostWeight:    0.0,
+			RecallLogRetentionDays: 90,
+			StatefulStaleDays:      90,
 		},
 		Lifecycle: LifecycleConfig{
 			EpisodicTTLDays:       60,
@@ -147,6 +172,7 @@ func Default() Config {
 			SourceDormantDays:     180,
 			OverrideSuspectThresh: 2,
 			QuorumLiveApply:       false,
+			GuardianLiveApply:     false,
 		},
 		ProposalStore: ProposalStoreConfig{
 			ProposalsSubdir: "proposals",
@@ -232,6 +258,15 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Search.DefaultRecallLimit <= 0 {
 		cfg.Search.DefaultRecallLimit = def.Search.DefaultRecallLimit
+	}
+	if cfg.Search.AdoptionBoostWeight < 0 {
+		cfg.Search.AdoptionBoostWeight = 0
+	}
+	if cfg.Search.RecallLogRetentionDays <= 0 {
+		cfg.Search.RecallLogRetentionDays = def.Search.RecallLogRetentionDays
+	}
+	if cfg.Search.StatefulStaleDays <= 0 {
+		cfg.Search.StatefulStaleDays = def.Search.StatefulStaleDays
 	}
 	if cfg.Lifecycle.EpisodicTTLDays <= 0 {
 		cfg.Lifecycle.EpisodicTTLDays = def.Lifecycle.EpisodicTTLDays

@@ -17,11 +17,15 @@ import (
 	"strings"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 	"gopkg.in/yaml.v3"
 )
 
-const maxIndexedFileBytes = 256 * 1024
+const (
+	maxIndexedFileBytes = 256 * 1024
+	maxBodyExcerptRunes = 16384
+)
 
 var (
 	slugRegex       = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -30,7 +34,7 @@ var (
 	indexableExts   = map[string]bool{".md": true, ".mdx": true, ".txt": true, ".rst": true, ".yaml": true, ".yml": true, ".toml": true, ".json": true}
 	validAccessMode = map[string]bool{"scan_only": true, "write_target": true, "read_write": true}
 	validRoles      = map[string]bool{"skill": true, "rule": true, "knowledge": true, "memory": true, "domain": true, "reference": true, "custom": true}
-	validPolicies   = map[string]bool{"human_review": true, "pr_only": true, "auto": true, "read_only": true, "quorum": true}
+	validPolicies   = map[string]bool{"human_review": true, "pr_only": true, "auto": true, "read_only": true, "quorum": true, "guardian": true}
 	validSourceKind = map[string]bool{"sqlite": true, "n8n_table": true, "csv": true, "json": true, "markdown_table": true, "http_api": true, "custom": true}
 )
 
@@ -54,6 +58,15 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		return e.discoverPresaturate(ctx, req)
 	case "upsert_target":
 		return e.discoverUpsertTarget(ctx, req)
+	case "recompute_ranks":
+		edges, err := e.recomputeLinksAndFamilies(ctx)
+		if err != nil {
+			return memory.DiscoverResponse{}, err
+		}
+		return memory.DiscoverResponse{
+			Status: "ok",
+			Meta:   map[string]any{"links_indexed": edges},
+		}, nil
 	case "check_drift":
 		return e.discoverCheckDrift(ctx, req)
 	case "mark_missing":
@@ -125,32 +138,35 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 
 	policyFile := strings.TrimSpace(spec.PolicyFile)
 	excludeJSON := marshalJSONString(cleanExcludeList(spec.ExcludePaths), "[]")
+	roleRulesJSON := marshalJSONString(spec.RoleRules, "[]")
 
 	// Look up existing roots by abs_path AND by requested root_id so we can:
 	// (a) skip no-op writes/audit rows on read-only CLI startup, and
 	// (b) cleanly handle changing a root's path when keeping the same root_id.
 	var byPath memory.RootEntry
-	var byPathExcludeJSON string
+	var byPathExcludeJSON, byPathRoleRulesJSON string
 	hasByPath := e.handles.RO.QueryRowContext(ctx, `
-		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
 		FROM knowledge_roots WHERE abs_path = ?`, absPath).Scan(
 		&byPath.RootID, &byPath.AbsPath, &byPath.AccessMode, &byPath.DefaultRole,
-		&byPath.PromotionPolicy, &byPath.PolicyFile, &byPathExcludeJSON, &byPath.Origin, &byPath.Status, &byPath.CreatedAt, &byPath.UpdatedAt,
+		&byPath.PromotionPolicy, &byPath.PolicyFile, &byPathExcludeJSON, &byPathRoleRulesJSON, &byPath.Origin, &byPath.Status, &byPath.CreatedAt, &byPath.UpdatedAt,
 	) == nil
 	byPath.ExcludePaths = unmarshalStringSlice(byPathExcludeJSON)
+	byPath.RoleRules = unmarshalRoleRules(byPathRoleRulesJSON)
 
 	reqID := strings.TrimSpace(spec.RootID)
 	var byID memory.RootEntry
-	var byIDExcludeJSON string
+	var byIDExcludeJSON, byIDRoleRulesJSON string
 	hasByID := false
 	if reqID != "" {
 		hasByID = e.handles.RO.QueryRowContext(ctx, `
-			SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at
+			SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
 			FROM knowledge_roots WHERE root_id = ?`, reqID).Scan(
 			&byID.RootID, &byID.AbsPath, &byID.AccessMode, &byID.DefaultRole,
-			&byID.PromotionPolicy, &byID.PolicyFile, &byIDExcludeJSON, &byID.Origin, &byID.Status, &byID.CreatedAt, &byID.UpdatedAt,
+			&byID.PromotionPolicy, &byID.PolicyFile, &byIDExcludeJSON, &byIDRoleRulesJSON, &byID.Origin, &byID.Status, &byID.CreatedAt, &byID.UpdatedAt,
 		) == nil
 		byID.ExcludePaths = unmarshalStringSlice(byIDExcludeJSON)
+		byID.RoleRules = unmarshalRoleRules(byIDRoleRulesJSON)
 	}
 
 	if hasByPath && reqID != "" && byPath.RootID != reqID {
@@ -172,11 +188,16 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		if len(spec.ExcludePaths) == 0 && origin != "config" {
 			effExcludeJSON = byPathExcludeJSON
 		}
+		effRoleRulesJSON := roleRulesJSON
+		if len(spec.RoleRules) == 0 && origin != "config" {
+			effRoleRulesJSON = byPathRoleRulesJSON
+		}
 		if byPath.AccessMode == accessMode &&
 			byPath.DefaultRole == role &&
 			byPath.PromotionPolicy == policy &&
 			byPath.PolicyFile == effPolicyFile &&
 			byPathExcludeJSON == effExcludeJSON &&
+			byPathRoleRulesJSON == effRoleRulesJSON &&
 			byPath.Status == "active" {
 			return byPath, nil
 		}
@@ -195,12 +216,16 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		if len(spec.ExcludePaths) == 0 && origin != "config" {
 			effExcludeJSON = byIDExcludeJSON
 		}
+		effRoleRulesJSON := roleRulesJSON
+		if len(spec.RoleRules) == 0 && origin != "config" {
+			effRoleRulesJSON = byIDRoleRulesJSON
+		}
 		_, err = e.handles.RW.ExecContext(ctx, `
 			UPDATE knowledge_roots
 			SET abs_path = ?, access_mode = ?, default_role = ?, promotion_policy = ?,
-			    policy_file = ?, exclude_paths_json = ?, status = 'active', updated_at = ?
+			    policy_file = ?, exclude_paths_json = ?, role_rules_json = ?, status = 'active', updated_at = ?
 			WHERE root_id = ?`,
-			absPath, accessMode, role, policy, effPolicyFile, effExcludeJSON, nowStr, byID.RootID,
+			absPath, accessMode, role, policy, effPolicyFile, effExcludeJSON, effRoleRulesJSON, nowStr, byID.RootID,
 		)
 		if err != nil {
 			return memory.RootEntry{}, fmt.Errorf("relocate knowledge_root %q: %w", byID.RootID, err)
@@ -229,19 +254,24 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 	if hasByPath && len(spec.ExcludePaths) == 0 && origin != "config" {
 		effExcludeForInsert = byPathExcludeJSON
 	}
+	effRoleRulesForInsert := roleRulesJSON
+	if hasByPath && len(spec.RoleRules) == 0 && origin != "config" {
+		effRoleRulesForInsert = byPathRoleRulesJSON
+	}
 
 	_, err = e.handles.RW.ExecContext(ctx, `
-		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
 		ON CONFLICT(abs_path) DO UPDATE SET
 			access_mode = excluded.access_mode,
 			default_role = excluded.default_role,
 			promotion_policy = excluded.promotion_policy,
 			policy_file = CASE WHEN excluded.policy_file != '' THEN excluded.policy_file ELSE knowledge_roots.policy_file END,
 			exclude_paths_json = excluded.exclude_paths_json,
+			role_rules_json = excluded.role_rules_json,
 			status = 'active',
 			updated_at = excluded.updated_at`,
-		rootID, absPath, accessMode, role, policy, policyFile, effExcludeForInsert, origin, nowStr, nowStr,
+		rootID, absPath, accessMode, role, policy, policyFile, effExcludeForInsert, effRoleRulesForInsert, origin, nowStr, nowStr,
 	)
 	if err != nil {
 		return memory.RootEntry{}, fmt.Errorf("upsert knowledge_root: %w", err)
@@ -260,16 +290,17 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 
 func (e *CoreEngine) getRootByID(ctx context.Context, rootID string) (memory.RootEntry, error) {
 	var r memory.RootEntry
-	var excludeJSON string
+	var excludeJSON, roleRulesJSON string
 	err := e.handles.RO.QueryRowContext(ctx, `
-		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
 		FROM knowledge_roots WHERE root_id = ?`, rootID).Scan(
-		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
+		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &roleRulesJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		return r, fmt.Errorf("load root %q: %w", rootID, err)
 	}
 	r.ExcludePaths = unmarshalStringSlice(excludeJSON)
+	r.RoleRules = unmarshalRoleRules(roleRulesJSON)
 	return r, nil
 }
 
@@ -303,6 +334,11 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	maxDepth := req.MaxDepth
 	if maxDepth <= 0 {
 		maxDepth = 5
+	}
+
+	ov, err := e.loadCurationOverlay()
+	if err != nil {
+		return memory.DiscoverResponse{}, err
 	}
 
 	var resp memory.DiscoverResponse
@@ -358,21 +394,13 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 				return nil
 			}
 
-			meta, hashHex, err := extractFileMetadata(confined, rel, root.DefaultRole)
+			meta, hashHex, err := extractFileMetadata(confined, relSlash, root)
 			if err != nil {
 				return nil
 			}
 
-			scope := meta.Scope
-			if scope == "" {
-				scope = deriveScope(root.RootID, rel)
-			}
-			role := meta.Role
-			if !validRoles[role] {
-				role = root.DefaultRole
-			}
-
-			target, err := e.upsertTargetRow(ctx, root, filepath.ToSlash(rel), role, scope, meta.Title, meta.Summary, meta.Tags, hashHex, root.PromotionPolicy)
+			rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, ov.Targets[makeTargetKey(root.RootID, relSlash)], nil)
+			target, err := e.upsertTargetRow(ctx, root, rowInput)
 			if err != nil {
 				return err
 			}
@@ -381,7 +409,7 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			if meta.Unresolved {
 				resp.Unresolved = append(resp.Unresolved, memory.FilePreview{
 					RootID:  root.RootID,
-					RelPath: filepath.ToSlash(rel),
+					RelPath: relSlash,
 					Title:   meta.Title,
 					Snippet: meta.Snippet,
 				})
@@ -392,6 +420,10 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			return resp, fmt.Errorf("presaturate %q: %w", root.AbsPath, err)
 		}
 	}
+
+	if linksCount, rerr := e.recomputeLinksAndFamilies(ctx); rerr == nil {
+		resp.Meta = map[string]any{"links_indexed": linksCount}
+	}
 	return resp, nil
 }
 
@@ -399,64 +431,141 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	if req.RootID == "" || req.RelPath == "" {
 		return memory.DiscoverResponse{}, fmt.Errorf("root_id and rel_path are required for upsert_target")
 	}
+
+	hasCuration := HasCurationFields(req)
+	if hasCuration && !isCurationAuthorizedActor(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("curation metadata writes require guardian/admin actor (got %q); submit a proposal or feedback instead", req.Actor)
+	}
+
+	if req.KnowledgeKind != "" && !validKnowledgeKinds[strings.ToLower(strings.TrimSpace(req.KnowledgeKind))] {
+		return memory.DiscoverResponse{}, fmt.Errorf("invalid knowledge_kind %q (expected fact_sheet, ledger, design, or note)", req.KnowledgeKind)
+	}
+	if req.Volatility != "" && !validVolatilities[strings.ToLower(strings.TrimSpace(req.Volatility))] {
+		return memory.DiscoverResponse{}, fmt.Errorf("invalid volatility %q (expected evergreen or stateful)", req.Volatility)
+	}
+	if req.CanonicalStatus != "" && !validCanonicalStatuses[strings.ToLower(strings.TrimSpace(req.CanonicalStatus))] {
+		return memory.DiscoverResponse{}, fmt.Errorf("invalid canonical_status %q", req.CanonicalStatus)
+	}
+	if req.VerifiedAt != "" {
+		if _, err := normalizeRFC3339UTC(req.VerifiedAt, ""); err != nil {
+			return memory.DiscoverResponse{}, fmt.Errorf("invalid verified_at timestamp: %w", err)
+		}
+	}
+
 	root, err := e.getRootByID(ctx, req.RootID)
 	if err != nil {
 		return memory.DiscoverResponse{}, err
 	}
 
-	confined, err := confinedPath(root.AbsPath, req.RelPath, false)
+	relSlash := cleanRelPath(req.RelPath)
+	confined, err := confinedPath(root.AbsPath, relSlash, false)
 	if err != nil {
 		return memory.DiscoverResponse{}, err
 	}
 
-	meta, hashHex, err := extractFileMetadata(confined, req.RelPath, root.DefaultRole)
+	meta, hashHex, err := extractFileMetadata(confined, relSlash, root)
 	if err != nil {
 		return memory.DiscoverResponse{}, fmt.Errorf("read target %q: %w", req.RelPath, err)
 	}
 
-	role := req.Role
-	if role == "" {
-		role = meta.Role
+	if req.Role != "" && !validRoles[req.Role] {
+		return memory.DiscoverResponse{}, fmt.Errorf("invalid role %q", req.Role)
 	}
-	if !validRoles[role] {
-		return memory.DiscoverResponse{}, fmt.Errorf("invalid role %q", role)
-	}
-	scope := req.Scope
-	if scope == "" {
-		scope = meta.Scope
-	}
-	if scope == "" {
-		scope = deriveScope(root.RootID, req.RelPath)
-	}
-	title := req.Title
-	if title == "" {
-		title = meta.Title
-	}
-	summary := req.Summary
-	if summary == "" {
-		summary = meta.Summary
-	}
-	tags := req.Tags
-	if len(tags) == 0 {
-		tags = meta.Tags
-	}
-	policy := req.PromotionPolicy
-	if policy == "" {
-		policy = root.PromotionPolicy
-	}
-	if !validPolicies[policy] {
-		return memory.DiscoverResponse{}, fmt.Errorf("invalid promotion_policy %q", policy)
+	if req.PromotionPolicy != "" && !validPolicies[req.PromotionPolicy] {
+		return memory.DiscoverResponse{}, fmt.Errorf("invalid promotion_policy %q", req.PromotionPolicy)
 	}
 
-	target, err := e.upsertTargetRow(ctx, root, filepath.ToSlash(filepath.Clean(req.RelPath)), role, scope, title, summary, tags, hashHex, policy)
+	targetKey := makeTargetKey(root.RootID, relSlash)
+	nowStr := e.nowRFC3339()
+
+	var overlayEntry CurationEntry
+	if hasCuration {
+		unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+		if lerr != nil {
+			return memory.DiscoverResponse{}, fmt.Errorf("acquire curation lock: %w", lerr)
+		}
+		ov, oerr := e.loadCurationOverlay()
+		if oerr != nil {
+			_ = unlock()
+			return memory.DiscoverResponse{}, oerr
+		}
+		cur := ov.Targets[targetKey]
+		if req.Role != "" {
+			cur.Role = req.Role
+		}
+		if req.KnowledgeKind != "" {
+			cur.KnowledgeKind = strings.ToLower(strings.TrimSpace(req.KnowledgeKind))
+		}
+		if req.Volatility != "" {
+			cur.Volatility = strings.ToLower(strings.TrimSpace(req.Volatility))
+		}
+		if req.CanonicalStatus != "" {
+			cur.CanonicalStatus = strings.ToLower(strings.TrimSpace(req.CanonicalStatus))
+			if cur.CanonicalStatus == "canonical" || cur.CanonicalStatus == "active" {
+				if strings.TrimSpace(req.SupersededBy) == "" {
+					cur.SupersededBy = ""
+				}
+			}
+		}
+		if strings.TrimSpace(req.SupersededBy) != "" {
+			cur.SupersededBy = strings.TrimSpace(req.SupersededBy)
+		}
+		if req.AuthorityWeight != nil {
+			clamped := clampAuthorityWeight(*req.AuthorityWeight)
+			cur.AuthorityWeight = &clamped
+		}
+		if strings.TrimSpace(req.EnrichedSummary) != "" {
+			cur.EnrichedSummary = strings.TrimSpace(req.EnrichedSummary)
+		}
+		if len(req.Aliases) > 0 {
+			cur.Aliases = req.Aliases
+		}
+		if len(req.Tags) > 0 {
+			cur.Tags = req.Tags
+		}
+		if req.VerifiedAt != "" {
+			normV, _ := normalizeRFC3339UTC(req.VerifiedAt, nowStr)
+			cur.VerifiedAt = normV
+		}
+		if req.MarkEnriched || cur.EnrichedSummary != "" || len(cur.Aliases) > 0 || cur.CanonicalStatus != "" {
+			cur.EnrichedHash = hashHex
+		}
+		cur.UpdatedAt = nowStr
+		cur.UpdatedBy = defaultActor(req.Actor)
+		ov.Targets[targetKey] = cur
+		if serr := e.saveCurationOverlay(ov); serr != nil {
+			_ = unlock()
+			return memory.DiscoverResponse{}, serr
+		}
+		_ = unlock()
+		overlayEntry = cur
+	} else {
+		ov, oerr := e.loadCurationOverlay()
+		if oerr == nil {
+			overlayEntry = ov.Targets[targetKey]
+		}
+	}
+
+	rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, overlayEntry, &req)
+	target, err := e.upsertTargetRow(ctx, root, rowInput)
 	if err != nil {
 		return memory.DiscoverResponse{}, err
 	}
-	_ = e.logAudit(ctx, e.handles.RW, "target.upsert", "target", target.TargetID, req.Actor, nil, map[string]any{
-		"root_id":  target.RootID,
-		"rel_path": target.RelPath,
-		"role":     target.Role,
-		"scope":    target.Scope,
+	_, _ = e.recomputeLinksAndFamilies(ctx)
+
+	// Re-read the target row so returned TargetSummary includes updated family/inlink/stats fields.
+	if refreshed, rerr := e.getTargetByKey(ctx, targetKey); rerr == nil {
+		target = refreshed
+	}
+
+	_ = e.logAudit(ctx, e.handles.RW, "target.upsert", "target", target.TargetKey, req.Actor, nil, map[string]any{
+		"target_id":        target.TargetID,
+		"root_id":          target.RootID,
+		"rel_path":         target.RelPath,
+		"role":             target.Role,
+		"scope":            target.Scope,
+		"canonical_status": target.CanonicalStatus,
+		"curation_write":   hasCuration,
 	})
 	return memory.DiscoverResponse{
 		Status:       "ok",
@@ -465,59 +574,283 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	}, nil
 }
 
+type targetUpsertInput struct {
+	RelPath         string
+	FamilyKey       string
+	Role            string
+	Scope           string
+	Title           string
+	Summary         string
+	EnrichedSummary string
+	HeadingsText    string
+	BodyExcerpt     string
+	Tags            []string
+	Aliases         []string
+	KnowledgeKind   string
+	Volatility      string
+	CanonicalStatus string
+	SupersededBy    string
+	AuthorityWeight float64
+	VerifiedAt      string
+	EnrichedHash    string
+	ContentHash     string
+	PromotionPolicy string
+}
+
+// mergeTargetPrecedence enforces the explicit precedence contract:
+// curation.yaml overlay > explicit request / YAML frontmatter > role_rules / crawl heuristic > default.
+func mergeTargetPrecedence(
+	root memory.RootEntry,
+	relSlash string,
+	meta parsedFileMeta,
+	contentHash string,
+	overlay CurationEntry,
+	req *memory.DiscoverRequest,
+) targetUpsertInput {
+	fam := computeVersionFamily(relSlash)
+
+	// Base: crawl heuristic + role_rules + frontmatter (already merged inside extractFileMetadata).
+	role := meta.Role
+	if !validRoles[role] {
+		role = root.DefaultRole
+	}
+	scope := meta.Scope
+	if scope == "" {
+		scope = deriveScope(root.RootID, relSlash)
+	}
+	title := meta.Title
+	summary := meta.Summary
+	tags := meta.Tags
+	aliases := meta.Aliases
+	knowledgeKind := meta.KnowledgeKind
+	volatility := meta.Volatility
+	canonicalStatus := meta.CanonicalStatus
+	supersededBy := meta.SupersededBy
+	authorityWeight := clampAuthorityWeight(meta.AuthorityWeight)
+	verifiedAt := meta.VerifiedAt
+	enrichedSummary := ""
+	enrichedHash := ""
+	policy := root.PromotionPolicy
+
+	// Apply non-curation request overrides if provided (title, summary, tags, scope, role, policy).
+	if req != nil {
+		if req.Role != "" && validRoles[req.Role] {
+			role = req.Role
+		}
+		if req.Scope != "" {
+			scope = req.Scope
+		}
+		if req.Title != "" {
+			title = req.Title
+		}
+		if req.Summary != "" {
+			summary = req.Summary
+		}
+		if len(req.Tags) > 0 {
+			tags = req.Tags
+		}
+		if req.PromotionPolicy != "" && validPolicies[req.PromotionPolicy] {
+			policy = req.PromotionPolicy
+		}
+	}
+
+	// Highest precedence: curation.yaml overlay (which also captured authorized req curation fields).
+	if overlay.Role != "" && validRoles[overlay.Role] {
+		role = overlay.Role
+	}
+	if overlay.KnowledgeKind != "" && validKnowledgeKinds[overlay.KnowledgeKind] {
+		knowledgeKind = overlay.KnowledgeKind
+	}
+	if overlay.Volatility != "" && validVolatilities[overlay.Volatility] {
+		volatility = overlay.Volatility
+	}
+	if overlay.CanonicalStatus != "" && validCanonicalStatuses[overlay.CanonicalStatus] {
+		canonicalStatus = overlay.CanonicalStatus
+	}
+	if overlay.SupersededBy != "" {
+		supersededBy = overlay.SupersededBy
+	} else if overlay.CanonicalStatus == "canonical" || overlay.CanonicalStatus == "active" {
+		supersededBy = ""
+	}
+	if overlay.AuthorityWeight != nil {
+		authorityWeight = clampAuthorityWeight(*overlay.AuthorityWeight)
+	}
+	if overlay.EnrichedSummary != "" {
+		enrichedSummary = overlay.EnrichedSummary
+	}
+	if len(overlay.Aliases) > 0 {
+		aliases = overlay.Aliases
+	}
+	if len(overlay.Tags) > 0 {
+		tags = overlay.Tags
+	}
+	if overlay.VerifiedAt != "" {
+		verifiedAt = overlay.VerifiedAt
+	}
+	if overlay.EnrichedHash != "" {
+		enrichedHash = overlay.EnrichedHash
+	}
+
+	// Final safety defaults.
+	if canonicalStatus == "" {
+		if fam.IsDraft {
+			canonicalStatus = "draft"
+		} else if fam.IsMaster {
+			canonicalStatus = "canonical"
+		} else {
+			canonicalStatus = "active"
+		}
+	}
+	if !validVolatilities[volatility] {
+		volatility = "evergreen"
+	}
+	if role == "rule" {
+		volatility = "evergreen"
+	}
+
+	return targetUpsertInput{
+		RelPath:         relSlash,
+		FamilyKey:       fam.FamilyKey,
+		Role:            role,
+		Scope:           scope,
+		Title:           title,
+		Summary:         summary,
+		EnrichedSummary: enrichedSummary,
+		HeadingsText:    meta.HeadingsText,
+		BodyExcerpt:     meta.BodyExcerpt,
+		Tags:            tags,
+		Aliases:         aliases,
+		KnowledgeKind:   knowledgeKind,
+		Volatility:      volatility,
+		CanonicalStatus: canonicalStatus,
+		SupersededBy:    supersededBy,
+		AuthorityWeight: authorityWeight,
+		VerifiedAt:      verifiedAt,
+		EnrichedHash:    enrichedHash,
+		ContentHash:     contentHash,
+		PromotionPolicy: policy,
+	}
+}
+
+func (e *CoreEngine) getTargetByKey(ctx context.Context, targetKey string) (memory.TargetSummary, error) {
+	row := e.handles.RO.QueryRowContext(ctx, `
+		SELECT `+targetSelectCols+`
+		FROM knowledge_targets t
+		JOIN knowledge_roots r ON r.root_id = t.root_id
+		LEFT JOIN target_stats ts ON ts.target_key = t.target_key
+		WHERE t.target_key = ?`, targetKey)
+	return scanTargetSummary(row)
+}
+
 func (e *CoreEngine) upsertTargetRow(
 	ctx context.Context,
 	root memory.RootEntry,
-	relPath, role, scope, title, summary string,
-	tags []string,
-	contentHash, policy string,
+	in targetUpsertInput,
 ) (memory.TargetSummary, error) {
 	nowStr := e.nowRFC3339()
-	var existingID string
-	_ = e.handles.RO.QueryRowContext(ctx, `SELECT target_id FROM knowledge_targets WHERE root_id = ? AND rel_path = ?`, root.RootID, relPath).Scan(&existingID)
-	targetID := existingID
-	if targetID == "" {
-		targetID = e.newID("tgt")
+	relSlash := cleanRelPath(in.RelPath)
+	targetKey := makeTargetKey(root.RootID, relSlash)
+	targetID := deterministicTargetID(targetKey)
+
+	// Track content_changed_at accurately (Opus P1 #10): preserve prior timestamp
+	// when content_hash is unchanged, and preserve curation fields if no overlay file
+	// is configured (in-memory/test DBs without curation.yaml).
+	var prevHash, prevChangedAt, prevEnrichedSummary, prevAliases, prevVerifiedAt, prevEnrichedHash string
+	hasExisting := e.handles.RO.QueryRowContext(ctx, `
+		SELECT content_hash, content_changed_at, enriched_summary, aliases_json, verified_at, enriched_hash
+		FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(
+		&prevHash, &prevChangedAt, &prevEnrichedSummary, &prevAliases, &prevVerifiedAt, &prevEnrichedHash,
+	) == nil
+
+	contentChangedAt := nowStr
+	if hasExisting && prevHash == in.ContentHash && prevChangedAt != "" {
+		contentChangedAt = prevChangedAt
+	}
+	if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
+		in.EnrichedSummary = prevEnrichedSummary
+	}
+	if len(in.Aliases) == 0 && prevAliases != "" && prevAliases != "[]" {
+		in.Aliases = unmarshalStringSlice(prevAliases)
+	}
+	if in.VerifiedAt == "" && prevVerifiedAt != "" {
+		in.VerifiedAt = prevVerifiedAt
+	}
+	if in.EnrichedHash == "" && prevEnrichedHash != "" {
+		in.EnrichedHash = prevEnrichedHash
 	}
 
 	_, err := e.handles.RW.ExecContext(ctx, `
 		INSERT INTO knowledge_targets (
-			target_id, root_id, rel_path, role, scope, title, summary,
-			tags_json, content_hash, promotion_policy, status, last_indexed_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+			target_id, target_key, root_id, rel_path, family_key, parent_skill_key,
+			role, scope, title, summary, enriched_summary, headings_text, body_excerpt,
+			tags_json, aliases_json, knowledge_kind, volatility, canonical_status, superseded_by,
+			authority_weight, verified_at, enriched_hash, content_hash, content_changed_at,
+			inlink_count, promotion_policy, status, last_indexed_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'active', ?, ?)
 		ON CONFLICT(root_id, rel_path) DO UPDATE SET
+			target_id = excluded.target_id,
+			target_key = excluded.target_key,
+			family_key = excluded.family_key,
 			role = excluded.role,
 			scope = excluded.scope,
 			title = excluded.title,
 			summary = excluded.summary,
+			enriched_summary = excluded.enriched_summary,
+			headings_text = excluded.headings_text,
+			body_excerpt = excluded.body_excerpt,
 			tags_json = excluded.tags_json,
+			aliases_json = excluded.aliases_json,
+			knowledge_kind = excluded.knowledge_kind,
+			volatility = excluded.volatility,
+			canonical_status = excluded.canonical_status,
+			superseded_by = excluded.superseded_by,
+			authority_weight = excluded.authority_weight,
+			verified_at = excluded.verified_at,
+			enriched_hash = excluded.enriched_hash,
 			content_hash = excluded.content_hash,
+			content_changed_at = excluded.content_changed_at,
 			promotion_policy = excluded.promotion_policy,
 			status = 'active',
 			last_indexed_at = excluded.last_indexed_at,
 			updated_at = excluded.updated_at`,
-		targetID, root.RootID, relPath, role, scope, title, summary,
-		marshalJSONString(tags, "[]"), contentHash, policy, nowStr, nowStr,
+		targetID, targetKey, root.RootID, relSlash, in.FamilyKey,
+		in.Role, in.Scope, in.Title, in.Summary, in.EnrichedSummary, in.HeadingsText, in.BodyExcerpt,
+		marshalJSONString(in.Tags, "[]"), marshalJSONString(in.Aliases, "[]"),
+		in.KnowledgeKind, in.Volatility, in.CanonicalStatus, in.SupersededBy,
+		clampAuthorityWeight(in.AuthorityWeight), in.VerifiedAt, in.EnrichedHash,
+		in.ContentHash, contentChangedAt, in.PromotionPolicy, nowStr, nowStr,
 	)
 	if err != nil {
 		return memory.TargetSummary{}, fmt.Errorf("upsert knowledge_target: %w", err)
 	}
 
 	return memory.TargetSummary{
-		TargetID:        targetID,
-		RootID:          root.RootID,
-		RelPath:         relPath,
-		AbsPath:         filepath.Join(root.AbsPath, relPath),
-		Role:            role,
-		Scope:           scope,
-		Title:           title,
-		Summary:         summary,
-		Tags:            tags,
-		ContentHash:     contentHash,
-		PromotionPolicy: policy,
-		Status:          "active",
-		LastIndexedAt:   nowStr,
-		UpdatedAt:       nowStr,
+		TargetID:         targetID,
+		TargetKey:        targetKey,
+		RootID:           root.RootID,
+		RelPath:          relSlash,
+		AbsPath:          filepath.Join(root.AbsPath, relSlash),
+		FamilyKey:        in.FamilyKey,
+		Role:             in.Role,
+		Scope:            in.Scope,
+		Title:            in.Title,
+		Summary:          in.Summary,
+		EnrichedSummary:  in.EnrichedSummary,
+		Tags:             in.Tags,
+		Aliases:          in.Aliases,
+		KnowledgeKind:    in.KnowledgeKind,
+		Volatility:       in.Volatility,
+		CanonicalStatus:  in.CanonicalStatus,
+		SupersededBy:     in.SupersededBy,
+		AuthorityWeight:  clampAuthorityWeight(in.AuthorityWeight),
+		VerifiedAt:       in.VerifiedAt,
+		EnrichedHash:     in.EnrichedHash,
+		ContentHash:      in.ContentHash,
+		ContentChangedAt: contentChangedAt,
+		PromotionPolicy:  in.PromotionPolicy,
+		Status:           "active",
+		LastIndexedAt:    nowStr,
+		UpdatedAt:        nowStr,
 	}, nil
 }
 
@@ -659,6 +992,46 @@ func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlob
 		}
 	}
 	return patterns, skipAbs
+}
+
+// checkRootWriteExclusion enforces P0-a: refuses writes to any path excluded by
+// root.ExcludePaths or pointing to Sidera's own control plane (DB files,
+// memory.yaml, curation.yaml, proposal_store, and optionally policy_file).
+func (e *CoreEngine) checkRootWriteExclusion(root memory.RootEntry, relPath, confinedAbs string, blockPolicyFile bool) error {
+	relSlash := cleanRelPath(relPath)
+	patterns, skipAbs := e.effectiveExclusionsForRoot(root, nil, "")
+
+	addSkip := func(p string) {
+		if abs := resolveAbsForExclusion(p); abs != "" {
+			skipAbs = append(skipAbs, abs)
+		}
+	}
+	if e.handles != nil && e.handles.Path != "" {
+		addSkip(e.handles.Path)
+		addSkip(e.handles.Path + "-wal")
+		addSkip(e.handles.Path + "-shm")
+		addSkip(e.handles.Path + ".lock")
+	}
+	if e.cfg.LoadedFrom != "" {
+		addSkip(e.cfg.LoadedFrom)
+	}
+	if curPath, err := e.curationFilePath(); err == nil && curPath != "" {
+		addSkip(curPath)
+	}
+	if blockPolicyFile && strings.TrimSpace(root.PolicyFile) != "" {
+		if filepath.IsAbs(root.PolicyFile) || strings.HasPrefix(root.PolicyFile, "~/") {
+			if exp, err := config.ExpandPath(root.PolicyFile); err == nil {
+				addSkip(exp)
+			}
+		} else {
+			addSkip(filepath.Join(root.AbsPath, root.PolicyFile))
+		}
+	}
+
+	if isPathExcluded(confinedAbs, relSlash, false, patterns, skipAbs) {
+		return fmt.Errorf("refusing write to excluded or Sidera-internal path %q under root %q", relSlash, root.RootID)
+	}
+	return nil
 }
 
 func isPathExcluded(fullPath, relSlash string, isDir bool, patterns []string, skipAbs []string) bool {
@@ -1329,29 +1702,67 @@ func deriveScope(rootID, relPath string) string {
 }
 
 type parsedFileMeta struct {
-	Title      string
-	Summary    string
-	Tags       []string
-	Role       string
-	Scope      string
-	Snippet    string
-	Unresolved bool
+	Title           string
+	Summary         string
+	HeadingsText    string
+	BodyExcerpt     string
+	Tags            []string
+	Aliases         []string
+	Role            string
+	Scope           string
+	KnowledgeKind   string
+	Volatility      string
+	CanonicalStatus string
+	SupersededBy    string
+	AuthorityWeight float64
+	VerifiedAt      string
+	Snippet         string
+	Unresolved      bool
 }
 
-func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, string, error) {
+func extractFileMetadata(absPath, relPath string, root memory.RootEntry) (parsedFileMeta, string, error) {
 	data, err := os.ReadFile(absPath)
 	if err != nil {
 		return parsedFileMeta{}, "", err
 	}
 	hashHex := sha256Hex(data)
+	relSlash := cleanRelPath(relPath)
+
+	// 1. Base role & defaults from per-root role_rules (first-match-wins), then generic fallback.
+	role := inferGenericRole(relSlash, root.DefaultRole)
+	ruleVolatility := ""
+	ruleKind := ""
+	if rr, ok := matchRoleRule(relSlash, root.RoleRules); ok {
+		if validRoles[strings.ToLower(strings.TrimSpace(rr.Role))] {
+			role = strings.ToLower(strings.TrimSpace(rr.Role))
+		}
+		if validVolatilities[strings.ToLower(strings.TrimSpace(rr.Volatility))] {
+			ruleVolatility = strings.ToLower(strings.TrimSpace(rr.Volatility))
+		}
+		if validKnowledgeKinds[strings.ToLower(strings.TrimSpace(rr.KnowledgeKind))] {
+			ruleKind = strings.ToLower(strings.TrimSpace(rr.KnowledgeKind))
+		}
+	}
+
+	crawlKind, crawlVol := inferCrawlDefaults(relSlash, role)
+	if ruleKind != "" {
+		crawlKind = ruleKind
+	}
+	if ruleVolatility != "" {
+		crawlVol = ruleVolatility
+	}
 
 	meta := parsedFileMeta{
-		Role: inferGenericRole(relPath, defaultRole),
+		Role:            role,
+		KnowledgeKind:   crawlKind,
+		Volatility:      crawlVol,
+		AuthorityWeight: 1.0,
 	}
 
 	body := string(data)
 	hasFrontmatterSummary := false
 
+	// 2. Frontmatter overrides role_rules and crawl defaults.
 	if strings.HasPrefix(body, "---\n") || strings.HasPrefix(body, "---\r\n") {
 		rest := strings.TrimPrefix(body, "---\r\n")
 		rest = strings.TrimPrefix(rest, "---\n")
@@ -1359,13 +1770,21 @@ func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, 
 			fmRaw := rest[:idx]
 			body = rest[idx+4:]
 			var fm struct {
-				Title       string   `yaml:"title"`
-				Name        string   `yaml:"name"`
-				Description string   `yaml:"description"`
-				Summary     string   `yaml:"summary"`
-				Role        string   `yaml:"role"`
-				Scope       string   `yaml:"scope"`
-				Tags        []string `yaml:"tags"`
+				Title           string   `yaml:"title"`
+				Name            string   `yaml:"name"`
+				Description     string   `yaml:"description"`
+				Summary         string   `yaml:"summary"`
+				Role            string   `yaml:"role"`
+				Scope           string   `yaml:"scope"`
+				Tags            []string `yaml:"tags"`
+				Aliases         []string `yaml:"aliases"`
+				KnowledgeKind   string   `yaml:"knowledge_kind"`
+				Volatility      string   `yaml:"volatility"`
+				CanonicalStatus string   `yaml:"canonical_status"`
+				Status          string   `yaml:"status"`
+				SupersededBy    string   `yaml:"superseded_by"`
+				AuthorityWeight *float64 `yaml:"authority_weight"`
+				VerifiedAt      string   `yaml:"verified_at"`
 			}
 			if err := yaml.Unmarshal([]byte(fmRaw), &fm); err == nil {
 				if fm.Title != "" {
@@ -1387,32 +1806,83 @@ func extractFileMetadata(absPath, relPath, defaultRole string) (parsedFileMeta, 
 					meta.Scope = fm.Scope
 				}
 				meta.Tags = fm.Tags
+				meta.Aliases = fm.Aliases
+				if k := strings.ToLower(strings.TrimSpace(fm.KnowledgeKind)); k != "" && validKnowledgeKinds[k] {
+					meta.KnowledgeKind = k
+				}
+				if v := strings.ToLower(strings.TrimSpace(fm.Volatility)); v != "" && validVolatilities[v] {
+					meta.Volatility = v
+				}
+				cs := strings.ToLower(strings.TrimSpace(fm.CanonicalStatus))
+				if cs == "" {
+					st := strings.ToLower(strings.TrimSpace(fm.Status))
+					if st == "canonical" || st == "draft" || st == "superseded" || st == "archived" {
+						cs = st
+					}
+				}
+				if cs != "" && validCanonicalStatuses[cs] {
+					meta.CanonicalStatus = cs
+				}
+				if strings.TrimSpace(fm.SupersededBy) != "" {
+					meta.SupersededBy = strings.TrimSpace(fm.SupersededBy)
+				}
+				if fm.AuthorityWeight != nil {
+					meta.AuthorityWeight = clampAuthorityWeight(*fm.AuthorityWeight)
+				}
+				if strings.TrimSpace(fm.VerifiedAt) != "" {
+					if normV, verr := normalizeRFC3339UTC(fm.VerifiedAt, ""); verr == nil {
+						meta.VerifiedAt = normV
+					}
+				}
 			}
 		}
 	}
 
+	// 3. Scan full body for Title, all Markdown headings (H1-H4), preview snippet, and cleaned body excerpt.
 	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(make([]byte, 0, 64*1024), maxIndexedFileBytes)
 	var previewLines []string
+	var headings []string
+	var bodyBuf strings.Builder
+	inCodeFence := false
+	bodyRunes := 0
+
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "```") {
+		rawLine := sc.Text()
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
 			continue
 		}
-		if meta.Title == "" && strings.HasPrefix(line, "#") {
-			meta.Title = strings.TrimSpace(strings.TrimLeft(line, "#"))
+		if strings.HasPrefix(line, "```") {
+			inCodeFence = !inCodeFence
 			continue
 		}
-		if !strings.HasPrefix(line, "#") {
-			previewLines = append(previewLines, line)
-			if len(previewLines) >= 2 {
-				break
+		if !inCodeFence && strings.HasPrefix(line, "#") {
+			hText := strings.TrimSpace(strings.TrimLeft(line, "#"))
+			if hText != "" {
+				if meta.Title == "" {
+					meta.Title = hText
+				}
+				headings = append(headings, hText)
 			}
+		} else if !inCodeFence && len(previewLines) < 2 {
+			previewLines = append(previewLines, line)
+		}
+		if bodyRunes < maxBodyExcerptRunes {
+			if bodyBuf.Len() > 0 {
+				bodyBuf.WriteByte('\n')
+				bodyRunes++
+			}
+			bodyBuf.WriteString(line)
+			bodyRunes += len([]rune(line))
 		}
 	}
 
 	if meta.Title == "" {
-		meta.Title = strings.TrimSuffix(filepath.Base(relPath), filepath.Ext(relPath))
+		meta.Title = strings.TrimSuffix(filepath.Base(relSlash), filepath.Ext(relSlash))
 	}
+	meta.HeadingsText = truncateRunes(strings.Join(headings, " | "), 4096)
+	meta.BodyExcerpt = truncateRunes(bodyBuf.String(), maxBodyExcerptRunes)
 	meta.Snippet = truncateRunes(strings.Join(previewLines, " "), 200)
 	if meta.Summary == "" {
 		if meta.Snippet != "" {

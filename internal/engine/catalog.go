@@ -14,9 +14,36 @@ import (
 const proposalSelectCols = `
 	proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 	base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
-	evidence_ids_json, discussion_json, snapshot_id, status,
+	evidence_ids_json, discussion_json, snapshot_id, status, created_by,
 	created_at, COALESCE(last_evidence_at, ''), COALESCE(resolved_at, ''),
 	COALESCE(resolved_by, ''), COALESCE(resolution_note, '')`
+
+const targetSelectCols = `
+	t.target_id, t.target_key, t.root_id, t.rel_path, r.abs_path,
+	t.family_key, t.parent_skill_key, t.role, t.scope, t.title, t.summary, t.enriched_summary,
+	t.tags_json, t.aliases_json, t.knowledge_kind, t.volatility, t.canonical_status, t.superseded_by,
+	t.authority_weight, t.verified_at, t.enriched_hash, t.content_hash, t.content_changed_at,
+	t.inlink_count, COALESCE(ts.impression_count, 0), COALESCE(ts.adoption_count, 0), COALESCE(ts.negative_count, 0),
+	t.promotion_policy, t.status, t.last_indexed_at, t.updated_at`
+
+func scanTargetSummary(scanner interface{ Scan(dest ...any) error }) (memory.TargetSummary, error) {
+	var t memory.TargetSummary
+	var rootAbs, tagsJSON, aliasesJSON string
+	if err := scanner.Scan(
+		&t.TargetID, &t.TargetKey, &t.RootID, &t.RelPath, &rootAbs,
+		&t.FamilyKey, &t.ParentSkillKey, &t.Role, &t.Scope, &t.Title, &t.Summary, &t.EnrichedSummary,
+		&tagsJSON, &aliasesJSON, &t.KnowledgeKind, &t.Volatility, &t.CanonicalStatus, &t.SupersededBy,
+		&t.AuthorityWeight, &t.VerifiedAt, &t.EnrichedHash, &t.ContentHash, &t.ContentChangedAt,
+		&t.InlinkCount, &t.ImpressionCount, &t.AdoptionCount, &t.NegativeCount,
+		&t.PromotionPolicy, &t.Status, &t.LastIndexedAt, &t.UpdatedAt,
+	); err != nil {
+		return t, err
+	}
+	t.AbsPath = filepath.Join(rootAbs, t.RelPath)
+	t.Tags = unmarshalStringSlice(tagsJSON)
+	t.Aliases = unmarshalStringSlice(aliasesJSON)
+	return t, nil
+}
 
 // Catalog implements memory.Engine.Catalog (strictly read-only).
 func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (memory.CatalogResponse, error) {
@@ -150,7 +177,7 @@ func (e *CoreEngine) countPendingProposals(ctx context.Context) (int, error) {
 }
 
 func (e *CoreEngine) listRoots(ctx context.Context, includeDisabled bool) (scanRoots, writeRoots []memory.RootEntry, err error) {
-	query := `SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at FROM knowledge_roots`
+	query := `SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at FROM knowledge_roots`
 	if !includeDisabled {
 		query += ` WHERE status = 'active'`
 	}
@@ -164,11 +191,12 @@ func (e *CoreEngine) listRoots(ctx context.Context, includeDisabled bool) (scanR
 
 	for rows.Next() {
 		var r memory.RootEntry
-		var excludeJSON string
-		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		var excludeJSON, roleRulesJSON string
+		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &roleRulesJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, nil, err
 		}
 		r.ExcludePaths = unmarshalStringSlice(excludeJSON)
+		r.RoleRules = unmarshalRoleRules(roleRulesJSON)
 		if r.AccessMode == "scan_only" {
 			scanRoots = append(scanRoots, r)
 		} else {
@@ -259,10 +287,10 @@ func (e *CoreEngine) aggregateScopes(ctx context.Context, prefix string) ([]memo
 
 func (e *CoreEngine) listTargets(ctx context.Context, scopePrefix, status string, limit int) ([]memory.TargetSummary, error) {
 	query := `
-		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.role, t.scope, t.title, t.summary,
-		       t.tags_json, t.content_hash, t.promotion_policy, t.status, t.last_indexed_at, t.updated_at
+		SELECT ` + targetSelectCols + `
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
+		LEFT JOIN target_stats ts ON ts.target_key = t.target_key
 		WHERE 1=1`
 	var args []any
 	if status != "" {
@@ -279,19 +307,13 @@ func (e *CoreEngine) listTargets(ctx context.Context, scopePrefix, status string
 
 	var out []memory.TargetSummary
 	for rows.Next() {
-		var t memory.TargetSummary
-		var rootAbs, tagsJSON string
-		if err := rows.Scan(
-			&t.TargetID, &t.RootID, &t.RelPath, &rootAbs, &t.Role, &t.Scope, &t.Title, &t.Summary,
-			&tagsJSON, &t.ContentHash, &t.PromotionPolicy, &t.Status, &t.LastIndexedAt, &t.UpdatedAt,
-		); err != nil {
+		t, err := scanTargetSummary(rows)
+		if err != nil {
 			return nil, err
 		}
 		if !scopePrefixMatch(t.Scope, scopePrefix) {
 			continue
 		}
-		t.AbsPath = filepath.Join(rootAbs, t.RelPath)
-		t.Tags = unmarshalStringSlice(tagsJSON)
 		out = append(out, t)
 		if len(out) >= limit {
 			break
@@ -435,7 +457,7 @@ func scanProposal(scanner interface {
 	err := scanner.Scan(
 		&p.ProposalID, &p.Kind, &p.ChangeKind, &p.RiskClass, &p.Scope, &p.TargetRef, &p.TargetPath,
 		&p.BaseSHA, &p.PatchRev, &p.PatchSHA, &p.Signature, &p.Summary, &p.Rationale, &payloadJSON,
-		&evidenceJSON, &discussionJSON, &p.SnapshotID, &p.Status,
+		&evidenceJSON, &discussionJSON, &p.SnapshotID, &p.Status, &p.CreatedBy,
 		&p.CreatedAt, &p.LastEvidenceAt, &p.ResolvedAt, &p.ResolvedBy, &p.ResolutionNote,
 	)
 	if err != nil {

@@ -7,15 +7,18 @@ import (
 	"strings"
 )
 
+const currentSchemaVersion = 4
+
 const coreSchemaSQL = `
 CREATE TABLE IF NOT EXISTS knowledge_roots (
     root_id            TEXT PRIMARY KEY,
     abs_path           TEXT NOT NULL UNIQUE,
     access_mode        TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
     default_role       TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum')),
+    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum', 'guardian')),
     policy_file        TEXT NOT NULL DEFAULT '',
     exclude_paths_json TEXT NOT NULL DEFAULT '[]',
+    role_rules_json    TEXT NOT NULL DEFAULT '[]',
     origin             TEXT NOT NULL CHECK (origin IN ('config', 'presaturate', 'runtime')),
     status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
     created_at         TEXT NOT NULL,
@@ -23,23 +26,89 @@ CREATE TABLE IF NOT EXISTS knowledge_roots (
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_targets (
-    target_id        TEXT PRIMARY KEY,
-    root_id          TEXT NOT NULL REFERENCES knowledge_roots(root_id) ON DELETE CASCADE,
-    rel_path         TEXT NOT NULL,
-    role             TEXT NOT NULL CHECK (role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-    scope            TEXT NOT NULL,
-    title            TEXT NOT NULL,
-    summary          TEXT NOT NULL,
-    tags_json        TEXT NOT NULL DEFAULT '[]',
-    content_hash     TEXT NOT NULL,
-    promotion_policy TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum')),
-    status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing', 'ignored')),
-    last_indexed_at  TEXT NOT NULL,
-    updated_at       TEXT NOT NULL,
+    target_id          TEXT PRIMARY KEY,
+    target_key         TEXT NOT NULL UNIQUE,
+    root_id            TEXT NOT NULL REFERENCES knowledge_roots(root_id) ON DELETE CASCADE,
+    rel_path           TEXT NOT NULL,
+    family_key         TEXT NOT NULL DEFAULT '',
+    parent_skill_key   TEXT NOT NULL DEFAULT '',
+    role               TEXT NOT NULL CHECK (role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
+    scope              TEXT NOT NULL,
+    title              TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    enriched_summary   TEXT NOT NULL DEFAULT '',
+    headings_text      TEXT NOT NULL DEFAULT '',
+    body_excerpt       TEXT NOT NULL DEFAULT '',
+    tags_json          TEXT NOT NULL DEFAULT '[]',
+    aliases_json       TEXT NOT NULL DEFAULT '[]',
+    knowledge_kind     TEXT NOT NULL DEFAULT '' CHECK (knowledge_kind IN ('', 'fact_sheet', 'ledger', 'design', 'note')),
+    volatility         TEXT NOT NULL DEFAULT 'evergreen' CHECK (volatility IN ('evergreen', 'stateful')),
+    canonical_status   TEXT NOT NULL DEFAULT 'active' CHECK (canonical_status IN ('canonical', 'active', 'draft', 'superseded_heuristic', 'superseded', 'archived')),
+    superseded_by      TEXT NOT NULL DEFAULT '',
+    authority_weight   REAL NOT NULL DEFAULT 1.0 CHECK (authority_weight >= 0.5 AND authority_weight <= 2.0),
+    verified_at        TEXT NOT NULL DEFAULT '',
+    enriched_hash      TEXT NOT NULL DEFAULT '',
+    content_hash       TEXT NOT NULL,
+    content_changed_at TEXT NOT NULL DEFAULT '',
+    inlink_count       INTEGER NOT NULL DEFAULT 0 CHECK (inlink_count >= 0),
+    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum', 'guardian')),
+    status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing', 'ignored')),
+    last_indexed_at    TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
     UNIQUE (root_id, rel_path)
 );
 
 CREATE INDEX IF NOT EXISTS idx_targets_scope_role ON knowledge_targets (scope, role, status);
+CREATE INDEX IF NOT EXISTS idx_targets_family ON knowledge_targets (root_id, family_key, status);
+CREATE INDEX IF NOT EXISTS idx_targets_parent_skill ON knowledge_targets (parent_skill_key, status);
+
+CREATE TABLE IF NOT EXISTS knowledge_links (
+    src_type  TEXT NOT NULL CHECK (src_type IN ('target', 'memory')),
+    src_key   TEXT NOT NULL,
+    dst_key   TEXT NOT NULL,
+    link_kind TEXT NOT NULL CHECK (link_kind IN ('md_link', 'path_mention', 'source_ref')),
+    PRIMARY KEY (src_type, src_key, dst_key, link_kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_links_dst ON knowledge_links (dst_key);
+
+CREATE TABLE IF NOT EXISTS target_stats (
+    target_key       TEXT PRIMARY KEY,
+    impression_count INTEGER NOT NULL DEFAULT 0 CHECK (impression_count >= 0),
+    adoption_count   INTEGER NOT NULL DEFAULT 0 CHECK (adoption_count >= 0),
+    negative_count   INTEGER NOT NULL DEFAULT 0 CHECK (negative_count >= 0),
+    last_recalled_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS recall_logs (
+    log_id          TEXT PRIMARY KEY,
+    query           TEXT NOT NULL,
+    query_hash      TEXT NOT NULL,
+    scope           TEXT NOT NULL DEFAULT '',
+    layers_json     TEXT NOT NULL DEFAULT '[]',
+    memory_hits     INTEGER NOT NULL DEFAULT 0,
+    target_hits     INTEGER NOT NULL DEFAULT 0,
+    source_hits     INTEGER NOT NULL DEFAULT 0,
+    top_target_keys TEXT NOT NULL DEFAULT '[]',
+    top_memory_ids  TEXT NOT NULL DEFAULT '[]',
+    top_score       REAL NOT NULL DEFAULT 0.0,
+    actor           TEXT NOT NULL DEFAULT '',
+    day_utc         TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_recall_logs_created ON recall_logs (created_at);
+CREATE INDEX IF NOT EXISTS idx_recall_logs_query ON recall_logs (query_hash, created_at);
+
+CREATE TABLE IF NOT EXISTS recall_impressions (
+    target_key TEXT NOT NULL,
+    actor      TEXT NOT NULL,
+    query_hash TEXT NOT NULL,
+    day_utc    TEXT NOT NULL,
+    PRIMARY KEY (target_key, actor, query_hash, day_utc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_recall_impressions_day ON recall_impressions (day_utc);
 
 CREATE TABLE IF NOT EXISTS source_registry (
     source_id          TEXT PRIMARY KEY,
@@ -109,6 +178,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     discussion_json   TEXT NOT NULL DEFAULT '[]',
     snapshot_id       TEXT NOT NULL DEFAULT '',
     status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'applied', 'contested', 'reverted')),
+    created_by        TEXT NOT NULL DEFAULT '',
     created_at        TEXT NOT NULL,
     last_evidence_at  TEXT,
     resolved_at       TEXT,
@@ -195,8 +265,12 @@ END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS targets_fts USING fts5(
     title,
-    summary,
+    aliases_json,
     tags_json,
+    headings_text,
+    enriched_summary,
+    summary,
+    body_excerpt,
     rel_path,
     role,
     content='knowledge_targets',
@@ -205,20 +279,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS targets_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS targets_ai AFTER INSERT ON knowledge_targets BEGIN
-    INSERT INTO targets_fts(rowid, title, summary, tags_json, rel_path, role)
-    VALUES (new.rowid, new.title, new.summary, new.tags_json, new.rel_path, new.role);
+    INSERT INTO targets_fts(rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES (new.rowid, new.title, new.aliases_json, new.tags_json, new.headings_text, new.enriched_summary, new.summary, new.body_excerpt, new.rel_path, new.role);
 END;
 
 CREATE TRIGGER IF NOT EXISTS targets_ad AFTER DELETE ON knowledge_targets BEGIN
-    INSERT INTO targets_fts(targets_fts, rowid, title, summary, tags_json, rel_path, role)
-    VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.rel_path, old.role);
+    INSERT INTO targets_fts(targets_fts, rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES ('delete', old.rowid, old.title, old.aliases_json, old.tags_json, old.headings_text, old.enriched_summary, old.summary, old.body_excerpt, old.rel_path, old.role);
 END;
 
-CREATE TRIGGER IF NOT EXISTS targets_au AFTER UPDATE OF title, summary, tags_json, rel_path, role ON knowledge_targets BEGIN
-    INSERT INTO targets_fts(targets_fts, rowid, title, summary, tags_json, rel_path, role)
-    VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.rel_path, old.role);
-    INSERT INTO targets_fts(rowid, title, summary, tags_json, rel_path, role)
-    VALUES (new.rowid, new.title, new.summary, new.tags_json, new.rel_path, new.role);
+CREATE TRIGGER IF NOT EXISTS targets_au AFTER UPDATE OF title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role ON knowledge_targets BEGIN
+    INSERT INTO targets_fts(targets_fts, rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES ('delete', old.rowid, old.title, old.aliases_json, old.tags_json, old.headings_text, old.enriched_summary, old.summary, old.body_excerpt, old.rel_path, old.role);
+    INSERT INTO targets_fts(rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES (new.rowid, new.title, new.aliases_json, new.tags_json, new.headings_text, new.enriched_summary, new.summary, new.body_excerpt, new.rel_path, new.role);
 END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS sources_fts USING fts5(
@@ -280,8 +354,12 @@ END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS targets_fts_trigram USING fts5(
     title,
-    summary,
+    aliases_json,
     tags_json,
+    headings_text,
+    enriched_summary,
+    summary,
+    body_excerpt,
     rel_path,
     role,
     content='knowledge_targets',
@@ -290,20 +368,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS targets_fts_trigram USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS targets_trigram_ai AFTER INSERT ON knowledge_targets BEGIN
-    INSERT INTO targets_fts_trigram(rowid, title, summary, tags_json, rel_path, role)
-    VALUES (new.rowid, new.title, new.summary, new.tags_json, new.rel_path, new.role);
+    INSERT INTO targets_fts_trigram(rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES (new.rowid, new.title, new.aliases_json, new.tags_json, new.headings_text, new.enriched_summary, new.summary, new.body_excerpt, new.rel_path, new.role);
 END;
 
 CREATE TRIGGER IF NOT EXISTS targets_trigram_ad AFTER DELETE ON knowledge_targets BEGIN
-    INSERT INTO targets_fts_trigram(targets_fts_trigram, rowid, title, summary, tags_json, rel_path, role)
-    VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.rel_path, old.role);
+    INSERT INTO targets_fts_trigram(targets_fts_trigram, rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES ('delete', old.rowid, old.title, old.aliases_json, old.tags_json, old.headings_text, old.enriched_summary, old.summary, old.body_excerpt, old.rel_path, old.role);
 END;
 
-CREATE TRIGGER IF NOT EXISTS targets_trigram_au AFTER UPDATE OF title, summary, tags_json, rel_path, role ON knowledge_targets BEGIN
-    INSERT INTO targets_fts_trigram(targets_fts_trigram, rowid, title, summary, tags_json, rel_path, role)
-    VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.rel_path, old.role);
-    INSERT INTO targets_fts_trigram(rowid, title, summary, tags_json, rel_path, role)
-    VALUES (new.rowid, new.title, new.summary, new.tags_json, new.rel_path, new.role);
+CREATE TRIGGER IF NOT EXISTS targets_trigram_au AFTER UPDATE OF title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role ON knowledge_targets BEGIN
+    INSERT INTO targets_fts_trigram(targets_fts_trigram, rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES ('delete', old.rowid, old.title, old.aliases_json, old.tags_json, old.headings_text, old.enriched_summary, old.summary, old.body_excerpt, old.rel_path, old.role);
+    INSERT INTO targets_fts_trigram(rowid, title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role)
+    VALUES (new.rowid, new.title, new.aliases_json, new.tags_json, new.headings_text, new.enriched_summary, new.summary, new.body_excerpt, new.rel_path, new.role);
 END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS sources_fts_trigram USING fts5(
@@ -335,8 +413,10 @@ CREATE TRIGGER IF NOT EXISTS sources_trigram_au AFTER UPDATE OF source_id, descr
 END;
 `
 
-// Migrate applies the idempotent schema, transparently upgrades v1/v2 tables
-// when opening an existing database, and creates optional trigram FTS5 tables.
+// Migrate applies the idempotent v4 schema, transparently upgrades v1/v2/v3
+// databases while preserving durable state tables (memories, proposals,
+// proposal_evidence, file_snapshots, audit_events, source_registry), drops and
+// recreates derived target index caches on < v4, and stamps PRAGMA user_version.
 func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
 	if err := upgradeV1IfNeeded(ctx, rw); err != nil {
 		return fmt.Errorf("upgrade v1 schema: %w", err)
@@ -344,18 +424,23 @@ func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
 	if err := upgradeEvidenceUniqueV3IfNeeded(ctx, rw); err != nil {
 		return fmt.Errorf("upgrade v3 proposal_evidence schema: %w", err)
 	}
+	if err := upgradeToV4IfNeeded(ctx, rw); err != nil {
+		return fmt.Errorf("upgrade v4 schema: %w", err)
+	}
 	if _, err := rw.ExecContext(ctx, coreSchemaSQL); err != nil {
 		return fmt.Errorf("apply core schema: %w", err)
-	}
-	if err := ensureRootExcludePathsColumn(ctx, rw); err != nil {
-		return fmt.Errorf("ensure knowledge_roots.exclude_paths_json: %w", err)
 	}
 	if err := ensurePatchSHAColumns(ctx, rw); err != nil {
 		return fmt.Errorf("ensure patch_sha columns: %w", err)
 	}
+	if err := ensureProposalCreatedByColumn(ctx, rw); err != nil {
+		return fmt.Errorf("ensure proposals.created_by: %w", err)
+	}
 	if enableTrigram {
 		var existed int
 		_ = rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'`).Scan(&existed)
+		var targetsTriExisted int
+		_ = rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='targets_fts_trigram'`).Scan(&targetsTriExisted)
 		if _, err := rw.ExecContext(ctx, trigramSchemaSQL); err != nil {
 			return fmt.Errorf("apply trigram fts5 schema: %w", err)
 		}
@@ -365,9 +450,116 @@ func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
 					return fmt.Errorf("rebuild %s: %w", tbl, err)
 				}
 			}
+		} else if targetsTriExisted == 0 {
+			if _, err := rw.ExecContext(ctx, `INSERT INTO targets_fts_trigram(targets_fts_trigram) VALUES('rebuild')`); err != nil {
+				return fmt.Errorf("rebuild targets_fts_trigram: %w", err)
+			}
 		}
 	}
+	if _, err := rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
+		return fmt.Errorf("set user_version: %w", err)
+	}
 	return nil
+}
+
+// upgradeToV4IfNeeded upgrades any pre-v4 database cleanly: preserves durable
+// tables (memories, proposals, proposal_evidence, file_snapshots, audit_events,
+// source_registry), rebuilds knowledge_roots with 'guardian' CHECK and
+// role_rules_json, and drops/recreates derived target caches (knowledge_targets,
+// targets_fts*, knowledge_links) so presaturate populates fresh v4 indexes.
+func upgradeToV4IfNeeded(ctx context.Context, rw *sql.DB) error {
+	var uv int
+	if err := rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
+		return err
+	}
+	if uv >= currentSchemaVersion {
+		return nil
+	}
+
+	var rootsSQL, targetsSQL string
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
+	if rootsSQL == "" && targetsSQL == "" {
+		// Brand-new database; coreSchemaSQL will create v4 directly.
+		return nil
+	}
+
+	if _, err := rw.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = rw.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := rw.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if rootsSQL != "" && (!strings.Contains(rootsSQL, "'guardian'") || !strings.Contains(rootsSQL, "role_rules_json")) {
+		hasExclude := strings.Contains(rootsSQL, "exclude_paths_json")
+		hasPolicyFile := strings.Contains(rootsSQL, "policy_file")
+		selectExcl := "'[]'"
+		if hasExclude {
+			selectExcl = "exclude_paths_json"
+		}
+		selectPolicyFile := "''"
+		if hasPolicyFile {
+			selectPolicyFile = "policy_file"
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			CREATE TABLE knowledge_roots_v4 (
+				root_id            TEXT PRIMARY KEY,
+				abs_path           TEXT NOT NULL UNIQUE,
+				access_mode        TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
+				default_role       TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
+				promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum', 'guardian')),
+				policy_file        TEXT NOT NULL DEFAULT '',
+				exclude_paths_json TEXT NOT NULL DEFAULT '[]',
+				role_rules_json    TEXT NOT NULL DEFAULT '[]',
+				origin             TEXT NOT NULL CHECK (origin IN ('config', 'presaturate', 'runtime')),
+				status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+				created_at         TEXT NOT NULL,
+				updated_at         TEXT NOT NULL
+			);
+			INSERT INTO knowledge_roots_v4 (
+				root_id, abs_path, access_mode, default_role, promotion_policy,
+				policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
+			)
+			SELECT
+				root_id, abs_path, access_mode, default_role, promotion_policy,
+				%s, %s, '[]', origin, status, created_at, updated_at
+			FROM knowledge_roots;
+			DROP TABLE knowledge_roots;
+			ALTER TABLE knowledge_roots_v4 RENAME TO knowledge_roots;
+		`, selectPolicyFile, selectExcl)); err != nil {
+			return fmt.Errorf("rebuild knowledge_roots to v4: %w", err)
+		}
+	}
+
+	// Drop derived target tables & triggers so coreSchemaSQL recreates clean v4 schemas.
+	if targetsSQL != "" && !strings.Contains(targetsSQL, "body_excerpt") {
+		dropStmts := []string{
+			`DROP TRIGGER IF EXISTS targets_ai`,
+			`DROP TRIGGER IF EXISTS targets_ad`,
+			`DROP TRIGGER IF EXISTS targets_au`,
+			`DROP TRIGGER IF EXISTS targets_trigram_ai`,
+			`DROP TRIGGER IF EXISTS targets_trigram_ad`,
+			`DROP TRIGGER IF EXISTS targets_trigram_au`,
+			`DROP TABLE IF EXISTS targets_fts`,
+			`DROP TABLE IF EXISTS targets_fts_trigram`,
+			`DROP TABLE IF EXISTS knowledge_links`,
+			`DROP TABLE IF EXISTS knowledge_targets`,
+		}
+		for _, stmt := range dropStmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("drop derived table (%s): %w", stmt, err)
+			}
+		}
+	}
+
+	return tx.Commit()
 }
 
 // upgradeV1IfNeeded detects a v0.1 SQLite schema (lacking 'quorum' CHECK
@@ -548,16 +740,6 @@ func upgradeEvidenceUniqueV3IfNeeded(ctx context.Context, rw *sql.DB) error {
 	return tx.Commit()
 }
 
-func ensureRootExcludePathsColumn(ctx context.Context, rw *sql.DB) error {
-	var rootsSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
-	if rootsSQL == "" || strings.Contains(rootsSQL, "exclude_paths_json") {
-		return nil
-	}
-	_, err := rw.ExecContext(ctx, `ALTER TABLE knowledge_roots ADD COLUMN exclude_paths_json TEXT NOT NULL DEFAULT '[]'`)
-	return err
-}
-
 func ensurePatchSHAColumns(ctx context.Context, rw *sql.DB) error {
 	var propsSQL string
 	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
@@ -574,4 +756,14 @@ func ensurePatchSHAColumns(ctx context.Context, rw *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func ensureProposalCreatedByColumn(ctx context.Context, rw *sql.DB) error {
+	var propsSQL string
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
+	if propsSQL == "" || strings.Contains(propsSQL, "created_by") {
+		return nil
+	}
+	_, err := rw.ExecContext(ctx, `ALTER TABLE proposals ADD COLUMN created_by TEXT NOT NULL DEFAULT ''`)
+	return err
 }

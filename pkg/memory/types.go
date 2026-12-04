@@ -12,39 +12,87 @@ type ScopeSummary struct {
 	SourceCount int    `json:"source_count"`
 }
 
+// RoleRule maps a root-relative path glob (first-match-wins) to a Sidera role
+// and optional default orthogonal attributes (volatility, knowledge_kind).
+type RoleRule struct {
+	Glob          string `json:"glob" yaml:"glob"`
+	Role          string `json:"role" yaml:"role"`
+	Volatility    string `json:"volatility,omitempty" yaml:"volatility,omitempty"`
+	KnowledgeKind string `json:"knowledge_kind,omitempty" yaml:"knowledge_kind,omitempty"`
+}
+
 // RootEntry describes a registered filesystem root (scan_only, write_target, or read_write).
 type RootEntry struct {
-	RootID          string   `json:"root_id"`
-	AbsPath         string   `json:"abs_path"`
-	AccessMode      string   `json:"access_mode"`              // scan_only | write_target | read_write
-	DefaultRole     string   `json:"default_role"`             // skill | rule | knowledge | memory | domain | reference | custom
-	PromotionPolicy string   `json:"promotion_policy"`         // human_review | pr_only | auto | read_only | quorum
-	PolicyFile      string   `json:"policy_file,omitempty"`    // optional declarative policy file (YAML or Markdown frontmatter)
-	ExcludePaths    []string `json:"exclude_paths,omitempty"`  // relative path prefixes or /** globs excluded from presaturate & drift
-	Origin          string   `json:"origin"`                   // config | presaturate | runtime
-	Status          string   `json:"status"`                   // active | disabled
-	CreatedAt       string   `json:"created_at"`
-	UpdatedAt       string   `json:"updated_at"`
+	RootID          string     `json:"root_id"`
+	AbsPath         string     `json:"abs_path"`
+	AccessMode      string     `json:"access_mode"`              // scan_only | write_target | read_write
+	DefaultRole     string     `json:"default_role"`             // skill | rule | knowledge | memory | domain | reference | custom
+	PromotionPolicy string     `json:"promotion_policy"`         // human_review | pr_only | auto | read_only | quorum | guardian
+	PolicyFile      string     `json:"policy_file,omitempty"`    // optional declarative policy file (YAML or Markdown frontmatter)
+	ExcludePaths    []string   `json:"exclude_paths,omitempty"`  // relative path prefixes or /** globs excluded from presaturate & drift
+	RoleRules       []RoleRule `json:"role_rules,omitempty"`     // first-match-wins path glob -> role/volatility/knowledge_kind rules
+	Origin          string     `json:"origin"`                   // config | presaturate | runtime
+	Status          string     `json:"status"`                   // active | disabled
+	CreatedAt       string     `json:"created_at"`
+	UpdatedAt       string     `json:"updated_at"`
+}
+
+// ScoreBreakdown exposes deterministic ranking sub-scores when RecallRequest.Explain is true.
+type ScoreBreakdown struct {
+	BaseRel         float64 `json:"base_rel"`
+	Coverage        float64 `json:"coverage"`
+	Relevance       float64 `json:"relevance"`
+	ScopeBoost      float64 `json:"scope_boost"`
+	RolePrior       float64 `json:"role_prior,omitempty"`
+	CanonicalPrior  float64 `json:"canonical_prior,omitempty"`
+	AuthorityWeight float64 `json:"authority_weight,omitempty"`
+	InlinkBoost     float64 `json:"inlink_boost,omitempty"`
+	FreshnessMult   float64 `json:"freshness_mult,omitempty"`
+	AdoptionMult    float64 `json:"adoption_mult,omitempty"`
+	PriorClamped    float64 `json:"prior_clamped"`
+	PriorGated      bool    `json:"prior_gated,omitempty"`
+	DemotionMult    float64 `json:"demotion_mult"`
+	ExplicitVersion bool    `json:"explicit_version,omitempty"`
+	FinalScore      float64 `json:"final_score"`
 }
 
 // TargetSummary is a compact discovery card for an indexed host file/asset
 // (such as a skill, rule, domain doc, or knowledge note).
 type TargetSummary struct {
-	TargetID        string   `json:"target_id"`
-	RootID          string   `json:"root_id"`
-	RelPath         string   `json:"rel_path"`
-	AbsPath         string   `json:"abs_path,omitempty"`
-	Role            string   `json:"role"`
-	Scope           string   `json:"scope"`
-	Title           string   `json:"title"`
-	Summary         string   `json:"summary"`
-	Tags            []string `json:"tags,omitempty"`
-	ContentHash     string   `json:"content_hash,omitempty"`
-	PromotionPolicy string   `json:"promotion_policy"`
-	Status          string   `json:"status"` // active | missing | ignored
-	LastIndexedAt   string   `json:"last_indexed_at"`
-	UpdatedAt       string   `json:"updated_at"`
-	Score           float64  `json:"score,omitempty"`
+	TargetID         string          `json:"target_id"`
+	TargetKey        string          `json:"target_key,omitempty"` // natural key: root_id:rel_path
+	RootID           string          `json:"root_id"`
+	RelPath          string          `json:"rel_path"`
+	AbsPath          string          `json:"abs_path,omitempty"`
+	FamilyKey        string          `json:"family_key,omitempty"`
+	ParentSkillKey   string          `json:"parent_skill_key,omitempty"`
+	Role             string          `json:"role"`
+	Scope            string          `json:"scope"`
+	Title            string          `json:"title"`
+	Summary          string          `json:"summary"`
+	EnrichedSummary  string          `json:"enriched_summary,omitempty"`
+	Tags             []string        `json:"tags,omitempty"`
+	Aliases          []string        `json:"aliases,omitempty"`
+	KnowledgeKind    string          `json:"knowledge_kind,omitempty"`   // fact_sheet | ledger | design | note
+	Volatility       string          `json:"volatility,omitempty"`       // evergreen | stateful
+	CanonicalStatus  string          `json:"canonical_status,omitempty"` // canonical | active | draft | superseded_heuristic | superseded | archived
+	SupersededBy     string          `json:"superseded_by,omitempty"`
+	AuthorityWeight  float64         `json:"authority_weight,omitempty"`
+	VerifiedAt       string          `json:"verified_at,omitempty"`
+	EnrichedHash     string          `json:"enriched_hash,omitempty"`
+	ContentHash      string          `json:"content_hash,omitempty"`
+	ContentChangedAt string          `json:"content_changed_at,omitempty"`
+	InlinkCount      int             `json:"inlink_count,omitempty"`
+	ImpressionCount  int             `json:"impression_count,omitempty"`
+	AdoptionCount    int             `json:"adoption_count,omitempty"`
+	NegativeCount    int             `json:"negative_count,omitempty"`
+	MatchedSubassets []string        `json:"matched_subassets,omitempty"`
+	PromotionPolicy  string          `json:"promotion_policy"`
+	Status           string          `json:"status"` // active | missing | ignored
+	LastIndexedAt    string          `json:"last_indexed_at"`
+	UpdatedAt        string          `json:"updated_at"`
+	Score            float64         `json:"score,omitempty"`
+	ScoreBreakdown   *ScoreBreakdown `json:"score_breakdown,omitempty"`
 }
 
 // SourceEntry describes an externally-managed or agent-created table/dataset
@@ -90,9 +138,10 @@ type MemoryCard struct {
 	SourceRef     string         `json:"source_ref,omitempty"`
 	CreatedAt     string         `json:"created_at"`
 	UpdatedAt     string         `json:"updated_at"`
-	LastUsedAt    string         `json:"last_used_at"`
-	ExpiresAt     string         `json:"expires_at,omitempty"`
-	Score         float64        `json:"score,omitempty"`
+	LastUsedAt     string          `json:"last_used_at"`
+	ExpiresAt      string          `json:"expires_at,omitempty"`
+	Score          float64         `json:"score,omitempty"`
+	ScoreBreakdown *ScoreBreakdown `json:"score_breakdown,omitempty"`
 }
 
 // DiscussionNote records revision or curator comments attached to a proposal.
@@ -123,6 +172,7 @@ type Proposal struct {
 	Discussion     []DiscussionNote `json:"discussion,omitempty"`
 	SnapshotID     string           `json:"snapshot_id,omitempty"`
 	Status         string           `json:"status"` // pending | approved | rejected | applied | contested | reverted
+	CreatedBy      string           `json:"created_by,omitempty"`
 	CreatedAt      string           `json:"created_at"`
 	LastEvidenceAt string           `json:"last_evidence_at,omitempty"`
 	ResolvedAt     string           `json:"resolved_at,omitempty"`
@@ -195,18 +245,22 @@ type CatalogResponse struct {
 // ---------------------------------------------------------------------------
 
 type RecallRequest struct {
-	Scope           string         `json:"scope,omitempty" jsonschema:"Scope exact match or prefix filter"`
-	SourceID        string         `json:"source_id,omitempty" jsonschema:"Filter memories linked to a specific registered source_id"`
-	Query           string         `json:"query,omitempty" jsonschema:"Search query (supports English, CJK, and mixed terms)"`
-	IDs             []string       `json:"ids,omitempty" jsonschema:"Direct L2 fetch of specific memory IDs"`
-	Include         []string       `json:"include,omitempty" jsonschema:"Layers to search: memories, targets, sources (defaults to all three for queries)"`
-	MemoryTypes     []string       `json:"memory_types,omitempty" jsonschema:"Filter memory_type: episodic, semantic, procedural_candidate"`
-	Tags            []string       `json:"tags,omitempty" jsonschema:"Require at least one matching tag"`
-	IncludePayload  bool           `json:"include_payload,omitempty" jsonschema:"Include full payload_jsonb in returned MemoryCards"`
-	IncludeArchived bool           `json:"include_archived,omitempty" jsonschema:"Include archived memories"`
-	AsOf            string         `json:"as_of,omitempty" jsonschema:"RFC3339 bi-temporal timestamp to query historical truth"`
-	Limit           int            `json:"limit,omitempty" jsonschema:"Maximum results per layer (defaults to config default_recall_limit)"`
-	Options         map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+	Scope             string         `json:"scope,omitempty" jsonschema:"Scope exact match or prefix filter"`
+	SourceID          string         `json:"source_id,omitempty" jsonschema:"Filter memories linked to a specific registered source_id"`
+	Query             string         `json:"query,omitempty" jsonschema:"Search query (supports English, CJK, and mixed terms)"`
+	IDs               []string       `json:"ids,omitempty" jsonschema:"Direct L2 fetch of specific memory IDs"`
+	Include           []string       `json:"include,omitempty" jsonschema:"Layers to search: memories, targets, sources (defaults to all three for queries)"`
+	MemoryTypes       []string       `json:"memory_types,omitempty" jsonschema:"Filter memory_type: episodic, semantic, procedural_candidate"`
+	Tags              []string       `json:"tags,omitempty" jsonschema:"Require at least one matching tag"`
+	IncludePayload    bool           `json:"include_payload,omitempty" jsonschema:"Include full payload_jsonb in returned MemoryCards"`
+	IncludeArchived   bool           `json:"include_archived,omitempty" jsonschema:"Include archived memories and targets"`
+	IncludeSuperseded bool           `json:"include_superseded,omitempty" jsonschema:"Include explicitly superseded targets without hiding them"`
+	Explain           bool           `json:"explain,omitempty" jsonschema:"Attach deterministic score_breakdown to returned results"`
+	SkipTelemetry     bool           `json:"skip_telemetry,omitempty" jsonschema:"Do not record recall_logs or impression stats (used for eval/guardian)"`
+	Actor             string         `json:"actor,omitempty" jsonschema:"Optional caller identity for recall telemetry"`
+	AsOf              string         `json:"as_of,omitempty" jsonschema:"RFC3339 bi-temporal timestamp to query historical truth"`
+	Limit             int            `json:"limit,omitempty" jsonschema:"Maximum results per layer (defaults to config default_recall_limit)"`
+	Options           map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 
 type RecallResponse struct {
@@ -278,13 +332,14 @@ type RecordResponse struct {
 
 // RootSpec defines a directory root to register for scanning or writing.
 type RootSpec struct {
-	RootID          string   `json:"root_id,omitempty" jsonschema:"Optional stable ID; derived from directory name if omitted"`
-	Path            string   `json:"path" jsonschema:"Absolute or ~-prefixed path to the directory"`
-	AccessMode      string   `json:"access_mode,omitempty" jsonschema:"scan_only (default), write_target, or read_write"`
-	DefaultRole     string   `json:"default_role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference (default), or custom"`
-	PromotionPolicy string   `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, read_only, or quorum"`
-	PolicyFile      string   `json:"policy_file,omitempty" jsonschema:"Optional path to declarative policy file (YAML or Markdown frontmatter) for quorum roots"`
-	ExcludePaths    []string `json:"exclude_paths,omitempty" jsonschema:"Optional relative path prefixes or /** globs excluded from presaturate and check_drift"`
+	RootID          string     `json:"root_id,omitempty" jsonschema:"Optional stable ID; derived from directory name if omitted"`
+	Path            string     `json:"path" jsonschema:"Absolute or ~-prefixed path to the directory"`
+	AccessMode      string     `json:"access_mode,omitempty" jsonschema:"scan_only (default), write_target, or read_write"`
+	DefaultRole     string     `json:"default_role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference (default), or custom"`
+	PromotionPolicy string     `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, read_only, quorum, or guardian"`
+	PolicyFile      string     `json:"policy_file,omitempty" jsonschema:"Optional path to declarative policy file (YAML or Markdown frontmatter) for quorum/guardian roots"`
+	ExcludePaths    []string   `json:"exclude_paths,omitempty" jsonschema:"Optional relative path prefixes or /** globs excluded from presaturate and check_drift"`
+	RoleRules       []RoleRule `json:"role_rules,omitempty" jsonschema:"Optional first-match-wins glob -> role/volatility/knowledge_kind rules"`
 }
 
 // SourceSpec registers or updates an external/self-managed table or dataset.
@@ -323,7 +378,7 @@ type DriftItem struct {
 }
 
 type DiscoverRequest struct {
-	Mode             string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
+	Mode             string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, recompute_ranks, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
 	Root             *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
 	RootPaths        []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
 	AccessMode       string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
@@ -335,6 +390,16 @@ type DiscoverRequest struct {
 	Summary          string         `json:"summary,omitempty" jsonschema:"Concise summary of the target file"`
 	Tags             []string       `json:"tags,omitempty" jsonschema:"Tags for target search"`
 	PromotionPolicy  string         `json:"promotion_policy,omitempty" jsonschema:"Override promotion_policy for this target"`
+	// Privileged curation overlay fields (Tier 0 — require guardian/admin actor and rejected on --disable-resolve MCP):
+	KnowledgeKind    string         `json:"knowledge_kind,omitempty" jsonschema:"Curation: fact_sheet, ledger, design, or note"`
+	Volatility       string         `json:"volatility,omitempty" jsonschema:"Curation: evergreen or stateful"`
+	CanonicalStatus  string         `json:"canonical_status,omitempty" jsonschema:"Curation: canonical, active, draft, superseded, or archived"`
+	SupersededBy     string         `json:"superseded_by,omitempty" jsonschema:"Curation: natural key root_id:rel_path of superseding target"`
+	AuthorityWeight  *float64       `json:"authority_weight,omitempty" jsonschema:"Curation: authority multiplier clamped to [0.5, 2.0]"`
+	EnrichedSummary  string         `json:"enriched_summary,omitempty" jsonschema:"Curation: LLM-curated high-signal summary"`
+	Aliases          []string       `json:"aliases,omitempty" jsonschema:"Curation: bilingual search aliases/synonyms"`
+	VerifiedAt       string         `json:"verified_at,omitempty" jsonschema:"Curation: RFC3339 timestamp of last accuracy verification"`
+	MarkEnriched     bool           `json:"mark_enriched,omitempty" jsonschema:"Curation: stamp enriched_hash = current content_hash"`
 	Source           *SourceSpec    `json:"source,omitempty" jsonschema:"External/self-managed table definition for register_source/update_source"`
 	SourceID         string         `json:"source_id,omitempty" jsonschema:"Source ID for mark_source_dormant or retire_source"`
 	Force            bool           `json:"force,omitempty" jsonschema:"Bypass reuse-first duplicate guard on register_source"`
@@ -421,31 +486,91 @@ type EvidenceInput struct {
 	CounterPatch  string `json:"counter_patch,omitempty" jsonschema:"Optional counter unified diff attached to an objection"`
 }
 
+// TargetFeedbackInput records lightweight session/guardian usage feedback on a target.
+type TargetFeedbackInput struct {
+	TargetKey string `json:"target_key,omitempty" jsonschema:"Natural target key 'root_id:rel_path' (preferred)"`
+	TargetID  string `json:"target_id,omitempty" jsonschema:"Target ID fallback if target_key is omitted"`
+	Signal    string `json:"signal" jsonschema:"adopted (read & used), verified (confirmed accurate), or misleading (outdated/wrong)"`
+	Note      string `json:"note,omitempty" jsonschema:"Optional context note for audit trail"`
+}
+
+// VersionConflictGroup groups sibling targets that belong to a version family
+// or share a directory with unconfirmed versioned siblings for Guardian review.
+type VersionConflictGroup struct {
+	FamilyKey     string          `json:"family_key"`
+	Reason        string          `json:"reason"` // unconfirmed_family | orphan_versioned_dir | sibling_versions
+	SuggestedHead string          `json:"suggested_head,omitempty"`
+	Members       []TargetSummary `json:"members"`
+}
+
+// QueryStat aggregates recall_logs counts for a normalized query string.
+type QueryStat struct {
+	Query       string  `json:"query"`
+	Count       int     `json:"count"`
+	AvgTopScore float64 `json:"avg_top_score"`
+	ZeroHits    int     `json:"zero_hits"`
+	LastSeenAt  string  `json:"last_seen_at"`
+}
+
+// TargetAdoptionStat highlights high-impression targets with low adoption or negative feedback.
+type TargetAdoptionStat struct {
+	TargetKey       string `json:"target_key"`
+	Title           string `json:"title"`
+	ImpressionCount int    `json:"impression_count"`
+	AdoptionCount   int    `json:"adoption_count"`
+	NegativeCount   int    `json:"negative_count"`
+}
+
+// SearchTelemetrySummary aggregates recall_logs and target_stats for Guardian maintenance.
+type SearchTelemetrySummary struct {
+	WindowDays         int                  `json:"window_days"`
+	TotalQueries       int                  `json:"total_queries"`
+	ZeroHitCount       int                  `json:"zero_hit_count"`
+	TopQueries         []QueryStat          `json:"top_queries,omitempty"`
+	ZeroHitQueries     []QueryStat          `json:"zero_hit_queries,omitempty"`
+	LowAdoptionTargets []TargetAdoptionStat `json:"low_adoption_targets,omitempty"`
+}
+
+// CurationAnomaly flags orphan curation overlay keys or dangling superseded_by pointers.
+type CurationAnomaly struct {
+	Kind      string `json:"kind"` // orphan_overlay_key | dangling_superseded_by
+	TargetKey string `json:"target_key"`
+	Detail    string `json:"detail"`
+}
+
 type ReflectRequest struct {
-	Mode     string         `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), or evidence (record typed session evidence)"`
-	Scope    string         `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
-	Tasks    []string       `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift (defaults to all)"`
-	Proposal *ProposalDraft `json:"proposal,omitempty" jsonschema:"Proposal draft when mode=propose"`
-	Evidence *EvidenceInput `json:"evidence,omitempty" jsonschema:"Typed session evidence when mode=evidence"`
-	Actor    string         `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
-	Options  map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+	Mode     string               `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), evidence (record typed session evidence), or feedback (record target adoption/verification/misleading signal)"`
+	Scope    string               `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
+	Tasks    []string             `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies (defaults to all)"`
+	Proposal *ProposalDraft       `json:"proposal,omitempty" jsonschema:"Proposal draft when mode=propose"`
+	Evidence *EvidenceInput       `json:"evidence,omitempty" jsonschema:"Typed session evidence when mode=evidence"`
+	Feedback *TargetFeedbackInput `json:"feedback,omitempty" jsonschema:"Target usage/accuracy feedback when mode=feedback"`
+	Actor    string               `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
+	Options  map[string]any       `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 
 type ReflectResponse struct {
-	Mode                string             `json:"mode"`
-	Status              string             `json:"status,omitempty"` // ok | applied | needs_decision | noop | duplicate
-	Action              string             `json:"action,omitempty"`
-	StaleMemories       []MemoryCard       `json:"stale_memories,omitempty"`
-	DuplicatePairs      []DuplicatePair    `json:"duplicate_pairs,omitempty"`
-	OverrideSuspects    []MemoryCard       `json:"override_suspects,omitempty"`
-	PromotionCandidates []PromotionCluster `json:"promotion_candidates,omitempty"`
-	DormantSources      []SourceEntry      `json:"dormant_sources,omitempty"`
-	FileDrift           []DriftItem        `json:"file_drift,omitempty"`
-	Proposal            *Proposal          `json:"proposal,omitempty"`
-	ProposalCandidates  []Proposal         `json:"proposal_candidates,omitempty"`
-	Evidence            *ProposalEvidence  `json:"evidence,omitempty"`
-	EvidenceFile        string             `json:"evidence_file,omitempty"`
-	Meta                map[string]any     `json:"meta,omitempty"`
+	Mode                 string                  `json:"mode"`
+	Status               string                  `json:"status,omitempty"` // ok | applied | needs_decision | noop | duplicate
+	Action               string                  `json:"action,omitempty"`
+	StaleMemories        []MemoryCard            `json:"stale_memories,omitempty"`
+	DuplicatePairs       []DuplicatePair         `json:"duplicate_pairs,omitempty"`
+	OverrideSuspects     []MemoryCard            `json:"override_suspects,omitempty"`
+	PromotionCandidates  []PromotionCluster      `json:"promotion_candidates,omitempty"`
+	DormantSources       []SourceEntry           `json:"dormant_sources,omitempty"`
+	FileDrift            []DriftItem             `json:"file_drift,omitempty"`
+	PendingProposals     []Proposal              `json:"pending_proposals,omitempty"`
+	UnenrichedTargets    []TargetSummary         `json:"unenriched_targets,omitempty"`
+	VersionConflicts     []VersionConflictGroup  `json:"version_conflicts,omitempty"`
+	StaleStatefulTargets []TargetSummary         `json:"stale_stateful_targets,omitempty"`
+	SearchTelemetry      *SearchTelemetrySummary `json:"search_telemetry,omitempty"`
+	CurationAnomalies    []CurationAnomaly       `json:"curation_anomalies,omitempty"`
+	FeedbackTarget       *TargetSummary          `json:"feedback_target,omitempty"`
+	Proposal             *Proposal               `json:"proposal,omitempty"`
+	ProposalCandidates   []Proposal              `json:"proposal_candidates,omitempty"`
+	Evidence             *ProposalEvidence       `json:"evidence,omitempty"`
+	EvidenceFile         string                  `json:"evidence_file,omitempty"`
+	Meta                 map[string]any          `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

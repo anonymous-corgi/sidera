@@ -112,6 +112,22 @@ func (e *CoreEngine) newID(prefix string) string {
 	return prefix + "_" + id
 }
 
+func convertRoleRules(in []config.RoleRuleConfig) []memory.RoleRule {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]memory.RoleRule, 0, len(in))
+	for _, r := range in {
+		out = append(out, memory.RoleRule{
+			Glob:          r.Glob,
+			Role:          r.Role,
+			Volatility:    r.Volatility,
+			KnowledgeKind: r.KnowledgeKind,
+		})
+	}
+	return out
+}
+
 func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 	for _, r := range e.cfg.ScanRoots {
 		mode := r.AccessMode
@@ -126,6 +142,7 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			PromotionPolicy: r.PromotionPolicy,
 			PolicyFile:      r.PolicyFile,
 			ExcludePaths:    r.ExcludePaths,
+			RoleRules:       convertRoleRules(r.RoleRules),
 		}, "config", "config"); err != nil {
 			return fmt.Errorf("register scan_root %q: %w", r.Path, err)
 		}
@@ -144,6 +161,7 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			PromotionPolicy: r.PromotionPolicy,
 			PolicyFile:      r.PolicyFile,
 			ExcludePaths:    r.ExcludePaths,
+			RoleRules:       convertRoleRules(r.RoleRules),
 		}, "config", "config"); err != nil {
 			return fmt.Errorf("register write_root %q: %w", r.Path, err)
 		}
@@ -207,6 +225,17 @@ func unmarshalDiscussion(raw string) []memory.DiscussionNote {
 		return nil
 	}
 	var out []memory.DiscussionNote
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func unmarshalRoleRules(raw string) []memory.RoleRule {
+	if raw == "" || raw == "[]" || raw == "null" {
+		return nil
+	}
+	var out []memory.RoleRule
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return nil
 	}
