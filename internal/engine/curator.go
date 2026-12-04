@@ -359,15 +359,19 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		curBytes = b
 	}
 
-	// #56 + #107: Reconcile a pending/contested/approved proposal whose pre-apply
-	// snapshot mirror for (proposal_id, patch_rev) already exists (e.g. crash between
-	// mirror write and DB commit, or lagging write-back) instead of looping as skipped forever.
+	// #56 + #107 + #148: Reconcile a pending/contested/approved proposal whose pre-apply
+	// snapshot mirror for (proposal_id, patch_rev) already exists ONLY when both
+	// target post_sha AND patch_sha match the current proposal body.
 	if mirror, merr := e.loadSnapshotMirrorExactRev(prop.ProposalID, prop.PatchRev); merr == nil && mirror != nil {
 		curSHA := ""
 		if existed {
 			curSHA = sha256Hex(curBytes)
 		}
-		if curSHA == mirror.PostSHA {
+		curPatchSHA := strings.TrimSpace(prop.PatchSHA)
+		if curPatchSHA == "" && strings.TrimSpace(rawPatch) != "" {
+			curPatchSHA = canonicalPatchSHA(rawPatch)
+		}
+		if curSHA == mirror.PostSHA && mirrorMatchesProposalPatch(*mirror, curPatchSHA, pd, prop.BaseSHA) {
 			if !canMutate {
 				out.Status = "skipped"
 				out.Hints = []string{"reconcile_applied"}
@@ -396,7 +400,11 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Status = "contested"
 		out.Hints = []string{"needs_human"}
 		out.SnapshotID = mirror.SnapshotID
-		out.Reason = fmt.Sprintf("pre-apply snapshot mirror %q already exists but target sha %q != mirror post_sha %q; human review required", mirror.SnapshotID, curSHA, mirror.PostSHA)
+		if curSHA == mirror.PostSHA {
+			out.Reason = fmt.Sprintf("pre-apply snapshot mirror %q matches post_sha but patch_sha %q != current patch body %q; human review required", mirror.SnapshotID, mirror.PatchSHA, curPatchSHA)
+		} else {
+			out.Reason = fmt.Sprintf("pre-apply snapshot mirror %q already exists but target sha %q != mirror post_sha %q; human review required", mirror.SnapshotID, curSHA, mirror.PostSHA)
+		}
 		if canMutate {
 			e.markProposalContested(ctx, prop, out.Reason, actor)
 		}

@@ -839,12 +839,13 @@ func NewRootCmd() *cobra.Command {
 	reflectCmd.AddCommand(reflectFeedbackCmd)
 
 	var disKind, disKey, disReason, disActor string
+	var disUndo, disList bool
 	reflectDismissCmd := &cobra.Command{
 		Use:   "dismiss",
-		Short: "Dismiss a reviewed diagnose finding (duplicate_pair, override_suspect, or missing_target; requires --actor or SIDERA_ACTOR)",
+		Short: "Dismiss, undo, or list reviewed diagnose findings (duplicate_pair, override_suspect, missing_target, or zero_hit_query)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if strings.TrimSpace(disActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
-				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for reflect dismiss", memory.ErrInvalidInput)
+			if !disList && strings.TrimSpace(disActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
+				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for reflect dismiss (unless --list is used)", memory.ErrInvalidInput)
 			}
 			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
@@ -852,9 +853,12 @@ func NewRootCmd() *cobra.Command {
 			}
 			defer eng.Close()
 
-			actor, err := resolveCLIActorChecked(cfg, disActor, "", true)
-			if err != nil {
-				return err
+			actor := "cli"
+			if !disList {
+				actor, err = resolveCLIActorChecked(cfg, disActor, "", true)
+				if err != nil {
+					return err
+				}
 			}
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
@@ -864,6 +868,8 @@ func NewRootCmd() *cobra.Command {
 					Kind:   disKind,
 					Key:    disKey,
 					Reason: disReason,
+					Undo:   disUndo,
+					List:   disList,
 				},
 			})
 			if err != nil {
@@ -872,10 +878,12 @@ func NewRootCmd() *cobra.Command {
 			return printJSON(cmd, resp)
 		},
 	}
-	reflectDismissCmd.Flags().StringVar(&disKind, "kind", "", "Finding kind: duplicate_pair, override_suspect, or missing_target (required)")
-	reflectDismissCmd.Flags().StringVar(&disKey, "key", "", "Finding key: 'memA|memB', memory ID, or 'root_id:rel_path' (required)")
+	reflectDismissCmd.Flags().StringVar(&disKind, "kind", "", "Finding kind: duplicate_pair, override_suspect, missing_target, or zero_hit_query")
+	reflectDismissCmd.Flags().StringVar(&disKey, "key", "", "Finding key: 'memA|memB', memory ID, 'root_id:rel_path', or query text")
 	reflectDismissCmd.Flags().StringVar(&disReason, "reason", "", "Reason for dismissal")
-	reflectDismissCmd.Flags().StringVar(&disActor, "actor", "", "Authorized guardian/admin/human actor (required unless $SIDERA_ACTOR is set)")
+	reflectDismissCmd.Flags().BoolVar(&disUndo, "undo", false, "Remove an existing dismissal")
+	reflectDismissCmd.Flags().BoolVar(&disList, "list", false, "List active dismissals (optionally filtered by --kind)")
+	reflectDismissCmd.Flags().StringVar(&disActor, "actor", "", "Authorized guardian/admin/human actor (required unless $SIDERA_ACTOR is set or --list is used)")
 	reflectCmd.AddCommand(reflectDismissCmd)
 
 	rootCmd.AddCommand(reflectCmd)

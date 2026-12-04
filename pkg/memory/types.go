@@ -568,11 +568,24 @@ type CurationAnomaly struct {
 	Detail    string `json:"detail"`
 }
 
-// DismissInput suppresses a reviewed diagnose finding from repeating across future runs (#125).
+// DismissalEntry describes a persisted diagnose dismissal with the value seen
+// at dismissal time so the finding resurfaces automatically when it worsens (#149).
+type DismissalEntry struct {
+	Kind      string `json:"kind"`
+	Key       string `json:"key"`
+	SeenValue string `json:"seen_value,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Actor     string `json:"actor,omitempty"`
+	CreatedAt string `json:"created_at"`
+}
+
+// DismissInput suppresses, removes (--undo), or lists reviewed diagnose findings (#125, #149, #150).
 type DismissInput struct {
-	Kind   string `json:"kind" jsonschema:"Finding kind: duplicate_pair, override_suspect, or missing_target"`
-	Key    string `json:"key" jsonschema:"Finding identifier: 'memA|memB' for duplicate_pair, memory ID for override_suspect, or 'root_id:rel_path' for missing_target"`
+	Kind   string `json:"kind,omitempty" jsonschema:"Finding kind: duplicate_pair, override_suspect, missing_target, or zero_hit_query"`
+	Key    string `json:"key,omitempty" jsonschema:"Finding identifier: 'memA|memB' for duplicate_pair, memory ID for override_suspect, 'root_id:rel_path' for missing_target, or query text for zero_hit_query"`
 	Reason string `json:"reason,omitempty" jsonschema:"Optional rationale recorded in audit log"`
+	Undo   bool   `json:"undo,omitempty" jsonschema:"Remove an existing dismissal instead of adding one"`
+	List   bool   `json:"list,omitempty" jsonschema:"List active dismissals (optionally filtered by kind)"`
 }
 
 type ReflectRequest struct {
@@ -603,6 +616,7 @@ type ReflectResponse struct {
 	StaleStatefulTargets []TargetSummary         `json:"stale_stateful_targets,omitempty"`
 	SearchTelemetry      *SearchTelemetrySummary `json:"search_telemetry,omitempty"`
 	CurationAnomalies    []CurationAnomaly       `json:"curation_anomalies,omitempty"`
+	Dismissals           []DismissalEntry        `json:"dismissals,omitempty"`
 	FeedbackTarget       *TargetSummary          `json:"feedback_target,omitempty"`
 	Proposal             *Proposal               `json:"proposal,omitempty"`
 	ProposalCandidates   []Proposal              `json:"proposal_candidates,omitempty"`

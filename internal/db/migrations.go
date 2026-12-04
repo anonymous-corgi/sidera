@@ -11,7 +11,7 @@ import (
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
 
-const currentSchemaVersion = 5
+const currentSchemaVersion = 6
 
 const coreSchemaSQL = `
 CREATE TABLE IF NOT EXISTS sidera_meta (
@@ -105,6 +105,7 @@ CREATE INDEX IF NOT EXISTS idx_target_feedback_key ON target_feedback_events (ta
 CREATE TABLE IF NOT EXISTS diagnose_dismissals (
     kind       TEXT NOT NULL,
     item_key   TEXT NOT NULL,
+    seen_value TEXT NOT NULL DEFAULT '',
     reason     TEXT NOT NULL DEFAULT '',
     actor      TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -929,6 +930,7 @@ func ensureIncrementalColumnsInTx(ctx context.Context, conn *sql.Conn) error {
 		{"proposals", "approved_by", "TEXT NOT NULL DEFAULT ''"},
 		{"proposals", "applied_by", "TEXT NOT NULL DEFAULT ''"},
 		{"proposal_evidence", "patch_sha", "TEXT NOT NULL DEFAULT ''"},
+		{"diagnose_dismissals", "seen_value", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, c := range cols {
 		if err := addColumnIdempotent(ctx, conn, c.table, c.col, c.def); err != nil {

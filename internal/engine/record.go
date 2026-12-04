@@ -439,7 +439,9 @@ func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item mem
 	if oldMem.Status != "active" && oldMem.Status != "candidate" {
 		return memory.RecordResponse{}, fmt.Errorf("%w: cannot SUPERSEDE memory %q with status %q (superseded_by=%q)", memory.ErrConflict, primaryID, oldMem.Status, oldMem.SupersededBy)
 	}
-	// Validate every extra ID in supersedeIDs before inserting replacement.
+	// Validate every extra ID in supersedeIDs before inserting replacement,
+	// tracking whether any merged memory was pinned (#151).
+	anyPinned := oldMem.Pinned
 	for _, extraID := range supersedeIDs[1:] {
 		m, merr := e.getMemoryByIDTx(ctx, tx, extraID)
 		if merr != nil {
@@ -450,6 +452,9 @@ func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item mem
 		}
 		if m.Status != "active" && m.Status != "candidate" {
 			return memory.RecordResponse{}, fmt.Errorf("%w: cannot SUPERSEDE memory %q with status %q (superseded_by=%q)", memory.ErrConflict, extraID, m.Status, m.SupersededBy)
+		}
+		if m.Pinned {
+			anyPinned = true
 		}
 	}
 
@@ -476,7 +481,7 @@ func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item mem
 		if *item.Pinned {
 			pinnedInt = 1
 		}
-	} else if oldMem.Pinned {
+	} else if anyPinned {
 		pinnedInt = 1
 	}
 

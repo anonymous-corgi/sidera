@@ -64,6 +64,7 @@ type fileSnapshotDisk struct {
 	SnapshotID    string `json:"snapshot_id"`
 	ProposalID    string `json:"proposal_id"`
 	PatchRev      int    `json:"patch_rev,omitempty"`
+	PatchSHA      string `json:"patch_sha,omitempty"`
 	RootID        string `json:"root_id"`
 	RelPath       string `json:"rel_path"`
 	Existed       bool   `json:"existed"`

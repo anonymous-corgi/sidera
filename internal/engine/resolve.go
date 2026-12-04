@@ -369,6 +369,13 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		if m, merr := e.loadSnapshotMirrorExactRev(prop.ProposalID, prop.PatchRev); merr == nil && m != nil {
 			isDelMirror := (pd != nil && pd.IsDelete) || strings.EqualFold(effectiveKind, "delete")
 			if (!isDelMirror && existed && curSHA == m.PostSHA) || (isDelMirror && !existed && m.PostSHA == "") {
+				// #148: Reconcile ONLY when the mirror was produced by THIS exact patch body
+				// (patch_sha match, or for legacy mirrors without patch_sha, verifying that
+				// applying pd to pre_content produces mirror.PostSHA).
+				if !mirrorMatchesProposalPatch(*m, actualPatchSHA, pd, prop.BaseSHA) {
+					return memory.ResolveResponse{}, fmt.Errorf("%w: pre-apply snapshot mirror %q for (proposal=%q, rev=%d) does not match current patch body (patch_sha mismatch); refusing to reconcile a different patch body",
+						memory.ErrConflict, m.SnapshotID, prop.ProposalID, prop.PatchRev)
+				}
 				reconcileMirror = m
 			}
 		}
@@ -587,8 +594,10 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, fmt.Errorf("%w: proposal payload contains no patch, content, or append_text", memory.ErrInvalidInput)
 	}
 
-	// #101 + #137: Honor dry_run: true in single-proposal mode — stop cleanly after
+	// #101 + #137 + #151: Honor dry_run: true in single-proposal mode — stop cleanly after
 	// every check & in-memory diff apply without touching disk, DB, or Markdown.
+	// When fuzzy_applied is true, attach preview_diff + preview_content so the
+	// reviewer can inspect the exact merged result before writing (#151).
 	if req.DryRun {
 		dryMeta := map[string]any{
 			"would_status":        "applied",
@@ -597,6 +606,19 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			"current_sha":         curSHA,
 			"deleted":             isDelete,
 			"guardian_live_apply": e.cfg.Lifecycle.GuardianLiveApply,
+		}
+		if !isDelete {
+			dryMeta["preview_post_sha"] = sha256Hex(newBytes)
+		}
+		if fuzzyApplied && !isDelete {
+			dryMeta["preview_diff"] = buildFuzzyPreviewDiff(relPath, curBytes, newBytes)
+			const maxPreviewBytes = 16 * 1024
+			if len(newBytes) > maxPreviewBytes {
+				dryMeta["preview_content"] = string(newBytes[:maxPreviewBytes])
+				dryMeta["preview_truncated"] = true
+			} else {
+				dryMeta["preview_content"] = string(newBytes)
+			}
 		}
 		if liveApplyBlocked {
 			dryMeta["live_apply_blocked"] = true
@@ -691,16 +713,28 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		}
 	}
 
+	propPatchSHA := strings.TrimSpace(prop.PatchSHA)
+	var propPD *ParsedDiff
+	if rawPatch, ok := stringField(prop.Payload, "patch"); ok && strings.TrimSpace(rawPatch) != "" {
+		if propPatchSHA == "" {
+			propPatchSHA = canonicalPatchSHA(rawPatch)
+		}
+		if parsed, perr := ParseUnifiedDiff(rawPatch); perr == nil {
+			propPD = parsed
+		}
+	}
+
 	// 1. Write immutable pre-apply snapshot mirror first (O_EXCL; keyed by proposal_id + patch_rev).
-	// #107: If a leftover mirror from a killed run already exists at this slot:
+	// #107 + #148: If a leftover mirror from a killed run already exists at this slot:
 	//   - If target still equals mirror.PreSHA (crash happened before disk write),
 	//     safely archive the stale mirror aside and proceed.
-	//   - If target already equals mirror.PostSHA (crash happened after disk write
-	//     and before DB commit), reconcile DB+Markdown from the mirror.
+	//   - If target already equals mirror.PostSHA AND mirror.PatchSHA matches the
+	//     current patch body, reconcile DB+Markdown from the mirror.
 	snapDisk := fileSnapshotDisk{
 		SnapshotID:    snapID,
 		ProposalID:    prop.ProposalID,
 		PatchRev:      max(prop.PatchRev, 1),
+		PatchSHA:      propPatchSHA,
 		RootID:        root.RootID,
 		RelPath:       relPath,
 		Existed:       existed,
@@ -719,6 +753,9 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 						mirrorPath, merr = e.writeSnapshotMirror(snapDisk)
 					}
 				} else if (!isDelete && existed && preSHA == existing.PostSHA) || (isDelete && !existed && existing.PostSHA == "") {
+					if !mirrorMatchesProposalPatch(*existing, propPatchSHA, propPD, prop.BaseSHA) {
+						return "", fmt.Errorf("%w: pre-apply snapshot mirror %q was created for a different patch body (patch_sha mismatch); refusing to reconcile", memory.ErrConflict, existing.SnapshotID)
+					}
 					if recErr := e.reconcileAppliedFromMirror(ctx, prop, *existing, actor); recErr != nil {
 						return existing.SnapshotID, recErr
 					}
@@ -888,6 +925,73 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		return snapID, fmt.Errorf("%w: %v", ErrMarkdownWriteBack, merr)
 	}
 	return snapID, nil
+}
+
+// mirrorMatchesProposalPatch binds crash-recovery snapshot mirror reconciliation
+// to the exact patch body that produced the mirror (#148). For mirrors that
+// carry patch_sha, an exact case-insensitive match is required. For legacy
+// mirrors predating patch_sha, verify by applying pd to mirror.PreContentB64
+// and confirming the output SHA equals mirror.PostSHA.
+func mirrorMatchesProposalPatch(mirror fileSnapshotDisk, curPatchSHA string, pd *ParsedDiff, baseSHA string) bool {
+	mSHA := strings.TrimSpace(mirror.PatchSHA)
+	cSHA := strings.TrimSpace(curPatchSHA)
+	if mSHA != "" {
+		return cSHA != "" && strings.EqualFold(mSHA, cSHA)
+	}
+	if pd != nil {
+		preBytes, err := base64.StdEncoding.DecodeString(mirror.PreContentB64)
+		if err != nil {
+			return false
+		}
+		nb, del, _, aerr := ApplyUnifiedDiff(preBytes, mirror.Existed, pd, baseSHA)
+		if aerr != nil {
+			return false
+		}
+		if del {
+			return mirror.PostSHA == ""
+		}
+		return sha256Hex(nb) == mirror.PostSHA
+	}
+	return cSHA == ""
+}
+
+// buildFuzzyPreviewDiff produces a compact unified-style diff between curBytes
+// and newBytes so --allow-fuzzy --dry-run lets the reviewer inspect the exact
+// merged result before writing (#151).
+func buildFuzzyPreviewDiff(relPath string, curBytes, newBytes []byte) string {
+	oldLines := strings.Split(strings.ReplaceAll(string(curBytes), "\r\n", "\n"), "\n")
+	newLines := strings.Split(strings.ReplaceAll(string(newBytes), "\r\n", "\n"), "\n")
+	// Trim common prefix and suffix to emit the changed region with up to 3 lines of context.
+	pref := 0
+	for pref < len(oldLines) && pref < len(newLines) && oldLines[pref] == newLines[pref] {
+		pref++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > pref && newEnd > pref && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	ctxStart := max(0, pref-3)
+	ctxOldEnd := min(len(oldLines), oldEnd+3)
+	ctxNewEnd := min(len(newLines), newEnd+3)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", relPath, relPath)
+	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", ctxStart+1, ctxOldEnd-ctxStart, ctxStart+1, ctxNewEnd-ctxStart)
+	for i := ctxStart; i < pref; i++ {
+		b.WriteString(" " + oldLines[i] + "\n")
+	}
+	for i := pref; i < oldEnd; i++ {
+		b.WriteString("-" + oldLines[i] + "\n")
+	}
+	for i := pref; i < newEnd; i++ {
+		b.WriteString("+" + newLines[i] + "\n")
+	}
+	for i := oldEnd; i < ctxOldEnd; i++ {
+		b.WriteString(" " + oldLines[i] + "\n")
+	}
+	return b.String()
 }
 
 // resolveRevert performs safe one-step rollback of an applied proposal using

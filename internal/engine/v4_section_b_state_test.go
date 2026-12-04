@@ -457,6 +457,7 @@ func TestSectionB107_SnapshotMirrorCrashRecoveryAndRevKeying(t *testing.T) {
 		"snapshot_id":     "snap_post_rev2",
 		"proposal_id":     "P-B107-POST",
 		"patch_rev":       2,
+		"patch_sha":       prop2b.Proposal.PatchSHA,
 		"root_id":         "kb",
 		"rel_path":        "docs/crash.md",
 		"existed":         true,

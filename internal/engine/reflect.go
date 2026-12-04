@@ -3,10 +3,12 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,11 +86,14 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 	}
 
 	if want("duplicates") {
-		dups, err := e.findDuplicatePairs(ctx, req.Scope)
+		dups, total, truncated, err := e.findDuplicatePairs(ctx, req.Scope)
 		if err != nil {
 			recordSectionErr("duplicates", err)
 		} else {
 			resp.DuplicatePairs = dups
+			ensureMeta()
+			resp.Meta["duplicate_pairs_total"] = total
+			resp.Meta["duplicate_pairs_truncated"] = truncated
 		}
 	}
 
@@ -124,13 +129,21 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 		if err != nil {
 			recordSectionErr("drift", err)
 		} else {
-			// #125: Filter out dismissed missing targets so reviewed deletions don't repeat.
+			// #125 + #149: Filter out dismissed missing targets ONLY while the stored
+			// seen_value (content_hash at dismissal) still matches d.OldHash so a file
+			// that reappears with new content and later disappears resurfaces!
 			dismissedMissing := e.loadDismissalsByKind(ctx, "missing_target")
 			if len(dismissedMissing) > 0 {
 				var kept []memory.DriftItem
 				for _, d := range drift {
-					if d.Kind == "missing" && (dismissedMissing[makeTargetKey(d.RootID, d.RelPath)] || dismissedMissing[d.TargetID]) {
-						continue
+					if d.Kind == "missing" {
+						seenVal, ok := dismissedMissing[makeTargetKey(d.RootID, d.RelPath)]
+						if !ok {
+							seenVal, ok = dismissedMissing[d.TargetID]
+						}
+						if ok && (seenVal == "" || d.OldHash == "" || seenVal == d.OldHash) {
+							continue
+						}
 					}
 					kept = append(kept, d)
 				}
@@ -225,30 +238,61 @@ func canonicalDuplicatePairKey(idA, idB string) string {
 	return a + "|" + b
 }
 
-func (e *CoreEngine) loadDismissalsByKind(ctx context.Context, kind string) map[string]bool {
-	out := make(map[string]bool)
-	rows, err := e.handles.RO.QueryContext(ctx, `SELECT item_key FROM diagnose_dismissals WHERE kind = ?`, kind)
+func (e *CoreEngine) loadDismissalsByKind(ctx context.Context, kind string) map[string]string {
+	out := make(map[string]string)
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT item_key, seen_value FROM diagnose_dismissals WHERE kind = ?`, kind)
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var k string
-		if rows.Scan(&k) == nil && k != "" {
-			out[k] = true
+		var k, seen string
+		if rows.Scan(&k, &seen) == nil && k != "" {
+			out[k] = seen
 		}
 	}
 	return out
 }
 
 func (e *CoreEngine) reflectDismiss(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
-	if !e.isCurationAuthorized(req.Actor) {
-		return memory.ReflectResponse{}, fmt.Errorf("%w: reflect dismiss requires a guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
-	}
 	if req.Dismiss == nil {
 		return memory.ReflectResponse{}, fmt.Errorf("%w: dismiss payload is required for mode=dismiss", memory.ErrInvalidInput)
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Dismiss.Kind))
+
+	// #149: Read-only listing of active dismissals (optionally filtered by kind).
+	if req.Dismiss.List {
+		q := `SELECT kind, item_key, seen_value, reason, actor, created_at FROM diagnose_dismissals`
+		var args []any
+		if kind != "" {
+			q += ` WHERE kind = ?`
+			args = append(args, kind)
+		}
+		q += ` ORDER BY kind ASC, item_key ASC`
+		rows, err := e.handles.RO.QueryContext(ctx, q, args...)
+		if err != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("list diagnose dismissals: %w", err)
+		}
+		defer rows.Close()
+		var list []memory.DismissalEntry
+		for rows.Next() {
+			var d memory.DismissalEntry
+			if err := rows.Scan(&d.Kind, &d.Key, &d.SeenValue, &d.Reason, &d.Actor, &d.CreatedAt); err != nil {
+				return memory.ReflectResponse{}, err
+			}
+			list = append(list, d)
+		}
+		return memory.ReflectResponse{
+			Mode:       "dismiss",
+			Status:     "ok",
+			Action:     "list",
+			Dismissals: list,
+		}, rows.Err()
+	}
+
+	if !e.isCurationAuthorized(req.Actor) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: reflect dismiss requires a guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
+	}
 	key := strings.TrimSpace(req.Dismiss.Key)
 	switch kind {
 	case "duplicate_pair":
@@ -257,39 +301,98 @@ func (e *CoreEngine) reflectDismiss(ctx context.Context, req memory.ReflectReque
 			return memory.ReflectResponse{}, fmt.Errorf("%w: duplicate_pair key must be 'idA|idB' (got %q)", memory.ErrInvalidInput, key)
 		}
 		key = canonicalDuplicatePairKey(parts[0], parts[1])
+	case "zero_hit_query":
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: query key is required for dismiss kind %q", memory.ErrInvalidInput, kind)
+		}
 	case "override_suspect", "missing_target":
 		if key == "" {
 			return memory.ReflectResponse{}, fmt.Errorf("%w: key is required for dismiss kind %q", memory.ErrInvalidInput, kind)
 		}
 	default:
-		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid dismiss kind %q (expected duplicate_pair, override_suspect, or missing_target)", memory.ErrInvalidInput, req.Dismiss.Kind)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid dismiss kind %q (expected duplicate_pair, override_suspect, missing_target, or zero_hit_query)", memory.ErrInvalidInput, req.Dismiss.Kind)
 	}
 
-	nowStr := e.nowRFC3339()
 	actor := defaultActor(req.Actor)
+
+	// #149: Undo an existing dismissal cleanly.
+	if req.Dismiss.Undo {
+		res, err := e.handles.RW.ExecContext(ctx, `DELETE FROM diagnose_dismissals WHERE kind = ? AND item_key = ?`, kind, key)
+		if err != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("undo diagnose dismissal: %w", err)
+		}
+		affected, _ := res.RowsAffected()
+		_ = e.logAudit(ctx, e.handles.RW, "diagnose.dismiss_undo", kind, key, actor, nil, map[string]any{
+			"kind":    kind,
+			"key":     key,
+			"removed": affected > 0,
+		})
+		return memory.ReflectResponse{
+			Mode:   "dismiss",
+			Status: "applied",
+			Action: "undo",
+			Meta: map[string]any{
+				"kind":    kind,
+				"key":     key,
+				"removed": affected > 0,
+			},
+		}, nil
+	}
+
+	// #149 + #150: Capture the current state value at dismissal time so the
+	// finding automatically resurfaces if it later worsens or recurs!
+	nowStr := e.nowRFC3339()
+	seenValue := ""
+	switch kind {
+	case "override_suspect":
+		var ovCnt int
+		if err := e.handles.RO.QueryRowContext(ctx, `SELECT override_count FROM memories WHERE id = ?`, key).Scan(&ovCnt); err == nil {
+			seenValue = strconv.Itoa(ovCnt)
+		}
+	case "missing_target":
+		var contentHash string
+		if err := e.handles.RO.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_targets WHERE target_key = ? OR target_id = ? LIMIT 1`, key, key).Scan(&contentHash); err == nil {
+			seenValue = contentHash
+		}
+	case "zero_hit_query":
+		var lastZero string
+		if err := e.handles.RO.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(created_at), '')
+			FROM recall_logs
+			WHERE LOWER(TRIM(query)) = ? AND (memory_hits + target_hits + source_hits) = 0`, key).Scan(&lastZero); err == nil && lastZero != "" {
+			seenValue = lastZero
+		} else {
+			seenValue = nowStr
+		}
+	}
+
 	if _, err := e.handles.RW.ExecContext(ctx, `
-		INSERT INTO diagnose_dismissals (kind, item_key, reason, actor, created_at)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO diagnose_dismissals (kind, item_key, seen_value, reason, actor, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(kind, item_key) DO UPDATE SET
+			seen_value = excluded.seen_value,
 			reason = excluded.reason,
 			actor = excluded.actor,
 			created_at = excluded.created_at`,
-		kind, key, strings.TrimSpace(req.Dismiss.Reason), actor, nowStr,
+		kind, key, seenValue, strings.TrimSpace(req.Dismiss.Reason), actor, nowStr,
 	); err != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("persist diagnose dismissal: %w", err)
 	}
 	_ = e.logAudit(ctx, e.handles.RW, "diagnose.dismiss", kind, key, actor, nil, map[string]any{
-		"kind":   kind,
-		"key":    key,
-		"reason": strings.TrimSpace(req.Dismiss.Reason),
+		"kind":       kind,
+		"key":        key,
+		"seen_value": seenValue,
+		"reason":     strings.TrimSpace(req.Dismiss.Reason),
 	})
 	return memory.ReflectResponse{
 		Mode:   "dismiss",
 		Status: "applied",
 		Action: kind,
 		Meta: map[string]any{
-			"kind": kind,
-			"key":  key,
+			"kind":       kind,
+			"key":        key,
+			"seen_value": seenValue,
 		},
 	}, nil
 }
@@ -353,11 +456,31 @@ func (e *CoreEngine) findStaleMemories(ctx context.Context, scopePrefix string) 
 	return out, total, truncated, nil
 }
 
-func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string) ([]memory.DuplicatePair, error) {
+func sortedUint32Overlap(a, b []uint32) int {
+	i, j, inter := 0, 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i] == b[j] {
+			inter++
+			i++
+			j++
+		} else if a[i] < b[j] {
+			i++
+		} else {
+			j++
+		}
+	}
+	return inter
+}
+
+// findDuplicatePairs detects near-duplicate active/candidate memories within
+// each scope using exact prefix-filtered Jaccard >= 0.55 on pre-tokenized dense
+// integer IDs (#151), maintaining a bounded top-25 result slice while reporting
+// total count and truncation status.
+func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string) ([]memory.DuplicatePair, int, bool, error) {
 	rows, err := e.handles.RO.QueryContext(ctx,
 		`SELECT `+memorySelectCols+` FROM memories m WHERE m.status IN ('active', 'candidate') ORDER BY m.scope, m.created_at ASC, m.id ASC`)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	defer rows.Close()
 
@@ -365,7 +488,7 @@ func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string)
 	for rows.Next() {
 		m, err := scanMemoryRow(rows, false)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		if !scopePrefixMatch(m.Scope, scopePrefix) {
 			continue
@@ -373,7 +496,7 @@ func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string)
 		byScope[m.Scope] = append(byScope[m.Scope], m)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 
 	dismissed := e.loadDismissalsByKind(ctx, "duplicate_pair")
@@ -383,43 +506,159 @@ func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string)
 	}
 	sort.Strings(scopes)
 
-	var pairs []memory.DuplicatePair
-	for _, scope := range scopes {
+	const maxPairs = 25
+	type pairRef struct {
+		scopeIdx int
+		first    int
+		second   int
+		sim      float64
+		idA      string
+		idB      string
+	}
+	lessPair := func(a, b pairRef) bool {
+		if a.scopeIdx != b.scopeIdx {
+			return a.scopeIdx < b.scopeIdx
+		}
+		if a.sim != b.sim {
+			return a.sim > b.sim
+		}
+		if a.idA != b.idA {
+			return a.idA < b.idA
+		}
+		return a.idB < b.idB
+	}
+
+	var top []pairRef
+	total := 0
+
+	for scIdx, scope := range scopes {
 		list := byScope[scope]
-		for i := 0; i < len(list); i++ {
-			for j := i + 1; j < len(list); j++ {
-				if dismissed[canonicalDuplicatePairKey(list[i].ID, list[j].ID)] {
-					continue
+		n := len(list)
+		if n < 2 {
+			continue
+		}
+
+		// Pre-tokenize every memory in this scope ONCE.
+		rawSets := make([]map[string]struct{}, n)
+		df := make(map[string]int, n*4)
+		for i, m := range list {
+			ts := tokenSet(m.Title + " " + m.Summary)
+			rawSets[i] = ts
+			for tok := range ts {
+				df[tok]++
+			}
+		}
+
+		// Intern tokens ordered by ascending document frequency (rarest first)
+		// for exact AllPairs prefix filtering.
+		vocab := make([]string, 0, len(df))
+		for tok := range df {
+			vocab = append(vocab, tok)
+		}
+		sort.Slice(vocab, func(a, b int) bool {
+			if df[vocab[a]] != df[vocab[b]] {
+				return df[vocab[a]] < df[vocab[b]]
+			}
+			return vocab[a] < vocab[b]
+		})
+		tokToID := make(map[string]uint32, len(vocab))
+		for idx, tok := range vocab {
+			tokToID[tok] = uint32(idx)
+		}
+
+		tokIDs := make([][]uint32, n)
+		for i, ts := range rawSets {
+			if len(ts) == 0 {
+				continue
+			}
+			ids := make([]uint32, 0, len(ts))
+			for tok := range ts {
+				ids = append(ids, tokToID[tok])
+			}
+			slices.Sort(ids)
+			tokIDs[i] = ids
+		}
+
+		postings := make([][]int, len(vocab))
+		seenStamp := make([]int, n)
+
+		for i := 0; i < n; i++ {
+			ti := tokIDs[i]
+			lenI := len(ti)
+			if lenI == 0 {
+				continue
+			}
+			minOverlap := int(math.Ceil(0.55 * float64(lenI)))
+			prefLen := lenI - minOverlap + 1
+			if prefLen < 1 {
+				prefLen = 1
+			}
+			if prefLen > lenI {
+				prefLen = lenI
+			}
+
+			stamp := i + 1
+			for _, tid := range ti[:prefLen] {
+				for _, j := range postings[tid] {
+					if seenStamp[j] == stamp {
+						continue
+					}
+					seenStamp[j] = stamp
+					tj := tokIDs[j]
+					lenJ := len(tj)
+					// Exact Jaccard >= 0.55 (= 11/20) length bound.
+					if lenI*20 < lenJ*11 || lenJ*20 < lenI*11 {
+						continue
+					}
+					if _, isDis := dismissed[canonicalDuplicatePairKey(list[j].ID, list[i].ID)]; isDis {
+						continue
+					}
+					inter := sortedUint32Overlap(tj, ti)
+					union := lenI + lenJ - inter
+					if union == 0 {
+						continue
+					}
+					sim := float64(inter) / float64(union)
+					if sim >= 0.55 {
+						total++
+						cand := pairRef{
+							scopeIdx: scIdx,
+							first:    j,
+							second:   i,
+							sim:      sim,
+							idA:      list[j].ID,
+							idB:      list[i].ID,
+						}
+						if len(top) < maxPairs {
+							top = append(top, cand)
+							for k := len(top) - 1; k > 0 && lessPair(top[k], top[k-1]); k-- {
+								top[k], top[k-1] = top[k-1], top[k]
+							}
+						} else if lessPair(cand, top[maxPairs-1]) {
+							top[maxPairs-1] = cand
+							for k := maxPairs - 1; k > 0 && lessPair(top[k], top[k-1]); k-- {
+								top[k], top[k-1] = top[k-1], top[k]
+							}
+						}
+					}
 				}
-				sim := jaccardSimilarity(list[i].Title+" "+list[i].Summary, list[j].Title+" "+list[j].Summary)
-				if sim >= 0.55 {
-					pairs = append(pairs, memory.DuplicatePair{
-						Scope:      scope,
-						Similarity: sim,
-						First:      list[i],
-						Second:     list[j],
-					})
-				}
+				postings[tid] = append(postings[tid], i)
 			}
 		}
 	}
-	// #125: Deterministic ordering before capping at 25!
-	sort.Slice(pairs, func(i, j int) bool {
-		if pairs[i].Scope != pairs[j].Scope {
-			return pairs[i].Scope < pairs[j].Scope
-		}
-		if pairs[i].Similarity != pairs[j].Similarity {
-			return pairs[i].Similarity > pairs[j].Similarity
-		}
-		if pairs[i].First.ID != pairs[j].First.ID {
-			return pairs[i].First.ID < pairs[j].First.ID
-		}
-		return pairs[i].Second.ID < pairs[j].Second.ID
-	})
-	if len(pairs) > 25 {
-		pairs = pairs[:25]
+
+	pairs := make([]memory.DuplicatePair, 0, len(top))
+	for _, ref := range top {
+		sc := scopes[ref.scopeIdx]
+		list := byScope[sc]
+		pairs = append(pairs, memory.DuplicatePair{
+			Scope:      sc,
+			Similarity: ref.sim,
+			First:      list[ref.first],
+			Second:     list[ref.second],
+		})
 	}
-	return pairs, nil
+	return pairs, total, total > maxPairs, nil
 }
 
 func (e *CoreEngine) findOverrideSuspects(ctx context.Context, scopePrefix string) ([]memory.MemoryCard, error) {
@@ -439,8 +678,18 @@ func (e *CoreEngine) findOverrideSuspects(ctx context.Context, scopePrefix strin
 		if err != nil {
 			return nil, err
 		}
-		if dismissed[m.ID] {
-			continue
+		// #149: Suppress dismissed suspect ONLY while override_count has not grown
+		// past the count seen at dismissal (resurfaces automatically if overridden again!).
+		if seenVal, ok := dismissed[m.ID]; ok {
+			seenCnt := e.cfg.Lifecycle.OverrideSuspectThresh
+			if seenVal != "" {
+				if parsed, perr := strconv.Atoi(seenVal); perr == nil {
+					seenCnt = parsed
+				}
+			}
+			if m.OverrideCount <= seenCnt {
+				continue
+			}
 		}
 		if scopePrefixMatch(m.Scope, scopePrefix) {
 			out = append(out, m)
@@ -966,8 +1215,9 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 	}
 	rows.Close()
 
+	dismissedZero := e.loadDismissalsByKind(ctx, "zero_hit_query")
 	var allStats, zeroStats []memory.QueryStat
-	for _, a := range byQ {
+	for key, a := range byQ {
 		qs := memory.QueryStat{
 			Query:       a.query,
 			Count:       a.count,
@@ -977,9 +1227,13 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 			LastZeroAt:  a.lastZeroAt,
 		}
 		allStats = append(allStats, qs)
-		// #124: Surface a query in ZeroHitQueries ONLY while its latest logged
-		// run in the window still returned 0 hits (clears once fixed & verified!).
+		// #124 + #150: Surface a query in ZeroHitQueries ONLY while its latest
+		// logged run still returned 0 hits AND no zero_hit_query dismissal covers
+		// its latest zero-hit timestamp (resurfaces if a NEW zero-hit happens later!).
 		if a.zeroHits > 0 && a.latestHits == 0 {
+			if seenLastZero, ok := dismissedZero[key]; ok && (seenLastZero == "" || a.lastZeroAt <= seenLastZero) {
+				continue
+			}
 			zeroStats = append(zeroStats, qs)
 		}
 	}
@@ -1536,6 +1790,37 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		authors = []string{createdBy}
 	}
 
+	// #78 + #151: Write the Markdown proposal file BEFORE inserting into SQLite
+	// so a failed Markdown write never leaves behind an orphan pending DB row!
+	draftProp := memory.Proposal{
+		ProposalID:  id,
+		Kind:        d.Kind,
+		ChangeKind:  d.ChangeKind,
+		RiskClass:   d.RiskClass,
+		Scope:       d.Scope,
+		TargetRef:   d.TargetRef,
+		TargetPath:  d.TargetPath,
+		BaseSHA:     d.BaseSHA,
+		PatchRev:    1,
+		PatchSHA:    patchSHA,
+		Signature:   d.Signature,
+		Summary:     d.Summary,
+		Rationale:   d.Rationale,
+		Payload:     payload,
+		EvidenceIDs: d.EvidenceIDs,
+		Status:      "pending",
+		CreatedBy:   createdBy,
+		Authors:     authors,
+		CreatedAt:   nowStr,
+	}
+	mdPath, merr := e.writeProposalMarkdown(draftProp)
+	if merr != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("write proposal markdown: %w", merr)
+	}
+	if mdPath != "" {
+		payload["source_file"] = mdPath
+	}
+
 	_, err = e.handles.RW.ExecContext(ctx, `
 		INSERT INTO proposals (
 			proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
@@ -1548,6 +1833,9 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		createdBy, marshalJSONString(authors, "[]"), nowStr,
 	)
 	if err != nil {
+		if mdPath != "" {
+			_ = os.Remove(mdPath)
+		}
 		return memory.ReflectResponse{}, fmt.Errorf("insert proposal: %w", err)
 	}
 
@@ -1563,15 +1851,6 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	prop, err := e.getProposalByID(ctx, id)
 	if err != nil {
 		return memory.ReflectResponse{}, err
-	}
-	if mdPath, merr := e.writeProposalMarkdown(prop); merr != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("write proposal markdown: %w", merr)
-	} else if mdPath != "" {
-		if prop.Payload == nil {
-			prop.Payload = make(map[string]any)
-		}
-		prop.Payload["source_file"] = mdPath
-		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(prop.Payload, "{}"), id)
 	}
 
 	resp := memory.ReflectResponse{
