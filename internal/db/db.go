@@ -79,7 +79,7 @@ func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Han
 		return nil, fmt.Errorf("ping rw sqlite: %w", err)
 	}
 
-	if err := Migrate(ctx, rw, opts.EnableTrigram); err != nil {
+	if err := MigratePath(ctx, absPath, rw, opts.EnableTrigram); err != nil {
 		_ = rw.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
@@ -125,6 +125,7 @@ func (h *Handles) Close() error {
 // DoctorResult summarizes SQLite health and feature availability.
 type DoctorResult struct {
 	SQLiteVersion string `json:"sqlite_version"`
+	SchemaVersion int    `json:"schema_version"`
 	JournalMode   string `json:"journal_mode"`
 	JSONBSupport  bool   `json:"jsonb_support"`
 	FTS5Support   bool   `json:"fts5_support"`
@@ -139,7 +140,8 @@ func (h *Handles) Doctor(ctx context.Context) (DoctorResult, error) {
 	if err := h.RO.QueryRowContext(ctx, `SELECT sqlite_version()`).Scan(&res.SQLiteVersion); err != nil {
 		return res, err
 	}
-	_ = h.RW.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&res.JournalMode)
+	_ = h.RO.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&res.SchemaVersion)
+	_ = h.RO.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&res.JournalMode)
 
 	var jsonOut string
 	if err := h.RO.QueryRowContext(ctx, `SELECT json(jsonb('{"ok":true}'))`).Scan(&jsonOut); err == nil && jsonOut != "" {
@@ -174,11 +176,13 @@ func buildDSN(absPath string, readOnly bool) string {
 	q := url.Values{}
 	if readOnly {
 		q.Add("mode", "ro")
-		q.Add("_pragma", "query_only(ON)")
 		q.Add("_pragma", "busy_timeout(3000)")
+		q.Add("_pragma", "query_only(ON)")
 	} else {
+		// #128: busy_timeout MUST be applied first before any other pragma.
+		// #119: journal_mode(WAL) is checked read-only in OpenWithOptions and
+		// only written when not already WAL, avoiding write-lock contention on open.
 		q.Add("_txlock", "immediate")
-		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "busy_timeout(5000)")
 		q.Add("_pragma", "foreign_keys(ON)")
 		q.Add("_pragma", "synchronous(NORMAL)")

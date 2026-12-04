@@ -102,12 +102,32 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 
 	resp.Total = len(resp.Memories) + len(resp.Targets) + len(resp.Sources)
 
+	// #127: If the DB was just upgraded from pre-v4 and targets haven't been
+	// presaturated yet, attach an explicit warning and skip telemetry so worker
+	// queries during the rebuild window do not pollute zero_hit_queries.
+	needsPresat := e.needsPresaturate(ctx)
+	if needsPresat {
+		if resp.Meta == nil {
+			resp.Meta = make(map[string]any)
+		}
+		resp.Meta["needs_presaturate"] = true
+		resp.Meta["warning"] = "knowledge_targets was cleared during schema upgrade; run 'sidera discover' to presaturate indexed targets"
+	}
+
 	// Best-effort search telemetry logging (Opus N4: never fails Recall).
-	if strings.TrimSpace(req.Query) != "" && !req.SkipTelemetry && !isExcludedTelemetryActor(req.Actor) {
+	if !needsPresat && strings.TrimSpace(req.Query) != "" && !req.SkipTelemetry && !isExcludedTelemetryActor(req.Actor) {
 		e.recordRecallTelemetryBestEffort(ctx, req, layers, resp)
 	}
 
 	return resp, nil
+}
+
+func (e *CoreEngine) needsPresaturate(ctx context.Context) bool {
+	var val string
+	if err := e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = 'needs_presaturate'`).Scan(&val); err != nil {
+		return false
+	}
+	return val == "1" || strings.EqualFold(val, "true")
 }
 
 func isExcludedTelemetryActor(actor string) bool {

@@ -4,12 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
+	"time"
+
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
 
-const currentSchemaVersion = 4
+const currentSchemaVersion = 5
 
 const coreSchemaSQL = `
+CREATE TABLE IF NOT EXISTS sidera_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS knowledge_roots (
     root_id            TEXT PRIMARY KEY,
     abs_path           TEXT NOT NULL UNIQUE,
@@ -78,6 +87,28 @@ CREATE TABLE IF NOT EXISTS target_stats (
     adoption_count   INTEGER NOT NULL DEFAULT 0 CHECK (adoption_count >= 0),
     negative_count   INTEGER NOT NULL DEFAULT 0 CHECK (negative_count >= 0),
     last_recalled_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS target_feedback_events (
+    target_key   TEXT NOT NULL,
+    actor        TEXT NOT NULL,
+    signal       TEXT NOT NULL CHECK (signal IN ('adopted', 'verified', 'misleading')),
+    content_hash TEXT NOT NULL DEFAULT '',
+    day_utc      TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    cleared_at   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (target_key, actor, signal, day_utc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_target_feedback_key ON target_feedback_events (target_key, signal, cleared_at);
+
+CREATE TABLE IF NOT EXISTS diagnose_dismissals (
+    kind       TEXT NOT NULL,
+    item_key   TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    actor      TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (kind, item_key)
 );
 
 CREATE TABLE IF NOT EXISTS recall_logs (
@@ -179,6 +210,12 @@ CREATE TABLE IF NOT EXISTS proposals (
     snapshot_id       TEXT NOT NULL DEFAULT '',
     status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'applied', 'contested', 'reverted')),
     created_by        TEXT NOT NULL DEFAULT '',
+    revised_by        TEXT NOT NULL DEFAULT '',
+    authors_json      TEXT NOT NULL DEFAULT '[]',
+    approved_patch_rev INTEGER NOT NULL DEFAULT 0,
+    approved_patch_sha TEXT NOT NULL DEFAULT '',
+    approved_by       TEXT NOT NULL DEFAULT '',
+    applied_by        TEXT NOT NULL DEFAULT '',
     created_at        TEXT NOT NULL,
     last_evidence_at  TEXT,
     resolved_at       TEXT,
@@ -413,89 +450,232 @@ CREATE TRIGGER IF NOT EXISTS sources_trigram_au AFTER UPDATE OF source_id, descr
 END;
 `
 
-// Migrate applies the idempotent v4 schema, transparently upgrades v1/v2/v3
-// databases while preserving durable state tables (memories, proposals,
-// proposal_evidence, file_snapshots, audit_events, source_registry), drops and
-// recreates derived target index caches on < v4, and stamps PRAGMA user_version.
+// Migrate applies the idempotent v5 schema without a filesystem path (in-memory/test use).
 func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
-	if err := upgradeV1IfNeeded(ctx, rw); err != nil {
+	return MigratePath(ctx, "", rw, enableTrigram)
+}
+
+// MigratePath applies the idempotent v5 schema with full concurrency and upgrade
+// safety (#119, #127, #128, #129):
+//   - Fast read-only path: refuses user_version > currentSchemaVersion and returns
+//     without taking any write lock when already up to date.
+//   - Pre-upgrade backup: takes a VACUUM INTO backup before destructive < v4 drop.
+//   - Atomic migration: serializes concurrent first opens via file lock + a single
+//     BEGIN IMMEDIATE transaction on a pinned connection, re-reading user_version
+//     inside the transaction and treating duplicate-column ALTERs idempotently.
+//   - Presaturate marker: records sidera_meta('needs_presaturate', '1') whenever a
+//     pre-v4 upgrade drops an existing knowledge_targets cache.
+func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram bool) error {
+	isFileDB := strings.TrimSpace(dbPath) != "" && !strings.Contains(dbPath, ":memory:")
+
+	checkReady := func(q interface {
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	}) (ready bool, uv int, jm string, err error) {
+		if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
+			return false, 0, "", fmt.Errorf("read user_version: %w", err)
+		}
+		if uv > currentSchemaVersion {
+			return false, uv, "", fmt.Errorf("database schema user_version %d is newer than this sidera binary supports (%d); upgrade sidera before opening %q", uv, currentSchemaVersion, dbPath)
+		}
+		if isFileDB {
+			if err := q.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&jm); err != nil {
+				return false, uv, "", fmt.Errorf("read journal_mode: %w", err)
+			}
+		} else {
+			jm = "wal"
+		}
+		if uv < currentSchemaVersion || !strings.EqualFold(strings.TrimSpace(jm), "wal") {
+			return false, uv, jm, nil
+		}
+		if enableTrigram {
+			var triCount int
+			if err := q.QueryRowContext(ctx, `
+				SELECT count(*) FROM sqlite_master
+				WHERE type='table' AND name IN ('memories_fts_trigram', 'targets_fts_trigram', 'sources_fts_trigram')`).Scan(&triCount); err != nil {
+				return false, uv, jm, err
+			}
+			if triCount < 3 {
+				return false, uv, jm, nil
+			}
+		}
+		return true, uv, jm, nil
+	}
+
+	// #119: Zero-write-lock fast path for already-migrated WAL databases.
+	ready, _, _, err := checkReady(rw)
+	if err != nil {
+		return err
+	}
+	if ready {
+		return nil
+	}
+
+	// #128: Serialize concurrent first opens / upgrades across processes.
+	if isFileDB {
+		unlock, lerr := fsutil.AcquireFileLock(ctx, dbPath+".migrate.lock")
+		if lerr != nil {
+			return fmt.Errorf("acquire migration lock: %w", lerr)
+		}
+		defer func() { _ = unlock() }()
+
+		// Re-check after acquiring the file lock; a peer may have finished migrating.
+		ready, _, _, err = checkReady(rw)
+		if err != nil {
+			return err
+		}
+		if ready {
+			return nil
+		}
+	}
+
+	// #129: Take a consistent VACUUM INTO backup before any destructive < v4
+	// upgrade that drops knowledge_targets (memories & snapshots live in SQLite).
+	if isFileDB {
+		if berr := backupBeforeDestructiveUpgrade(ctx, dbPath, rw); berr != nil {
+			return fmt.Errorf("pre-upgrade backup: %w", berr)
+		}
+	}
+
+	// Ensure WAL mode outside the migration transaction (SQLite forbids changing
+	// journal_mode inside an explicit transaction).
+	if isFileDB {
+		var curJM string
+		_ = rw.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&curJM)
+		if !strings.EqualFold(strings.TrimSpace(curJM), "wal") {
+			if _, err := rw.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+				return fmt.Errorf("enable WAL journal_mode: %w", err)
+			}
+		}
+	}
+
+	// Run the entire migration atomically inside ONE BEGIN IMMEDIATE transaction
+	// on a pinned connection (PRAGMA foreign_keys must be toggled outside the tx).
+	conn, err := rw.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration conn: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("disable foreign_keys for migration: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+	}()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin immediate migration tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	// Re-read user_version inside BEGIN IMMEDIATE to defeat any lockless peer race.
+	ready, uv, _, err := checkReady(conn)
+	if err != nil {
+		return err
+	}
+	if ready {
+		return nil
+	}
+
+	if err := upgradeV1InTx(ctx, conn); err != nil {
 		return fmt.Errorf("upgrade v1 schema: %w", err)
 	}
-	if err := upgradeEvidenceUniqueV3IfNeeded(ctx, rw); err != nil {
+	if err := upgradeEvidenceUniqueV3InTx(ctx, conn); err != nil {
 		return fmt.Errorf("upgrade v3 proposal_evidence schema: %w", err)
 	}
-	if err := upgradeToV4IfNeeded(ctx, rw); err != nil {
+	droppedTargets, err := upgradeToV4InTx(ctx, conn, uv)
+	if err != nil {
 		return fmt.Errorf("upgrade v4 schema: %w", err)
 	}
-	if _, err := rw.ExecContext(ctx, coreSchemaSQL); err != nil {
+	if _, err := conn.ExecContext(ctx, coreSchemaSQL); err != nil {
 		return fmt.Errorf("apply core schema: %w", err)
 	}
-	if err := ensurePatchSHAColumns(ctx, rw); err != nil {
-		return fmt.Errorf("ensure patch_sha columns: %w", err)
-	}
-	if err := ensureProposalCreatedByColumn(ctx, rw); err != nil {
-		return fmt.Errorf("ensure proposals.created_by: %w", err)
+	if err := ensureIncrementalColumnsInTx(ctx, conn); err != nil {
+		return fmt.Errorf("ensure schema columns: %w", err)
 	}
 	if enableTrigram {
 		var existed int
-		_ = rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'`).Scan(&existed)
+		_ = conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'`).Scan(&existed)
 		var targetsTriExisted int
-		_ = rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='targets_fts_trigram'`).Scan(&targetsTriExisted)
-		if _, err := rw.ExecContext(ctx, trigramSchemaSQL); err != nil {
+		_ = conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='targets_fts_trigram'`).Scan(&targetsTriExisted)
+		if _, err := conn.ExecContext(ctx, trigramSchemaSQL); err != nil {
 			return fmt.Errorf("apply trigram fts5 schema: %w", err)
 		}
 		if existed == 0 {
 			for _, tbl := range []string{"memories_fts_trigram", "targets_fts_trigram", "sources_fts_trigram"} {
-				if _, err := rw.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(%s) VALUES('rebuild')`, tbl, tbl)); err != nil {
+				if _, err := conn.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(%s) VALUES('rebuild')`, tbl, tbl)); err != nil {
 					return fmt.Errorf("rebuild %s: %w", tbl, err)
 				}
 			}
 		} else if targetsTriExisted == 0 {
-			if _, err := rw.ExecContext(ctx, `INSERT INTO targets_fts_trigram(targets_fts_trigram) VALUES('rebuild')`); err != nil {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO targets_fts_trigram(targets_fts_trigram) VALUES('rebuild')`); err != nil {
 				return fmt.Errorf("rebuild targets_fts_trigram: %w", err)
 			}
 		}
 	}
-	if _, err := rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
+	if droppedTargets {
+		if _, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES ('needs_presaturate', '1')`); err != nil {
+			return fmt.Errorf("set needs_presaturate marker: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set user_version: %w", err)
 	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit migration tx: %w", err)
+	}
+	committed = true
 	return nil
 }
 
-// upgradeToV4IfNeeded upgrades any pre-v4 database cleanly: preserves durable
-// tables (memories, proposals, proposal_evidence, file_snapshots, audit_events,
-// source_registry), rebuilds knowledge_roots with 'guardian' CHECK and
-// role_rules_json, and drops/recreates derived target caches (knowledge_targets,
-// targets_fts*, knowledge_links) so presaturate populates fresh v4 indexes.
-func upgradeToV4IfNeeded(ctx context.Context, rw *sql.DB) error {
+func backupBeforeDestructiveUpgrade(ctx context.Context, dbPath string, rw *sql.DB) error {
+	fi, err := os.Stat(dbPath)
+	if err != nil || fi.Size() == 0 {
+		return nil
+	}
 	var uv int
 	if err := rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
 		return err
 	}
-	if uv >= currentSchemaVersion {
+	if uv >= 4 {
 		return nil
+	}
+	var targetsSQL string
+	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
+	if targetsSQL == "" || strings.Contains(targetsSQL, "body_excerpt") {
+		return nil
+	}
+
+	bakPath := dbPath + ".pre-v4.bak"
+	if _, serr := os.Stat(bakPath); serr == nil {
+		bakPath = fmt.Sprintf("%s.pre-v4.%s.bak", dbPath, time.Now().UTC().Format("20060102T150405Z"))
+	}
+	escaped := strings.ReplaceAll(bakPath, "'", "''")
+	if _, err := rw.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
+		return fmt.Errorf("VACUUM INTO %q: %w", bakPath, err)
+	}
+	return nil
+}
+
+// upgradeToV4InTx upgrades any pre-v4 database cleanly inside the caller's
+// BEGIN IMMEDIATE transaction, returning true if an existing knowledge_targets
+// table (with targets or roots) was dropped and requires presaturate (#127).
+func upgradeToV4InTx(ctx context.Context, conn *sql.Conn, uv int) (bool, error) {
+	if uv >= 4 {
+		return false, nil
 	}
 
 	var rootsSQL, targetsSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
 	if rootsSQL == "" && targetsSQL == "" {
-		// Brand-new database; coreSchemaSQL will create v4 directly.
-		return nil
+		return false, nil
 	}
-
-	if _, err := rw.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
-		return err
-	}
-	defer func() {
-		_, _ = rw.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
-	}()
-
-	tx, err := rw.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	if rootsSQL != "" && (!strings.Contains(rootsSQL, "'guardian'") || !strings.Contains(rootsSQL, "role_rules_json")) {
 		hasExclude := strings.Contains(rootsSQL, "exclude_paths_json")
@@ -508,7 +688,7 @@ func upgradeToV4IfNeeded(ctx context.Context, rw *sql.DB) error {
 		if hasPolicyFile {
 			selectPolicyFile = "policy_file"
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`
 			CREATE TABLE knowledge_roots_v4 (
 				root_id            TEXT PRIMARY KEY,
 				abs_path           TEXT NOT NULL UNIQUE,
@@ -534,12 +714,17 @@ func upgradeToV4IfNeeded(ctx context.Context, rw *sql.DB) error {
 			DROP TABLE knowledge_roots;
 			ALTER TABLE knowledge_roots_v4 RENAME TO knowledge_roots;
 		`, selectPolicyFile, selectExcl)); err != nil {
-			return fmt.Errorf("rebuild knowledge_roots to v4: %w", err)
+			return false, fmt.Errorf("rebuild knowledge_roots to v4: %w", err)
 		}
 	}
 
-	// Drop derived target tables & triggers so coreSchemaSQL recreates clean v4 schemas.
+	droppedTargets := false
 	if targetsSQL != "" && !strings.Contains(targetsSQL, "body_excerpt") {
+		var prevTargets, prevRoots int
+		_ = conn.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets`).Scan(&prevTargets)
+		if rootsSQL != "" {
+			_ = conn.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_roots`).Scan(&prevRoots)
+		}
 		dropStmts := []string{
 			`DROP TRIGGER IF EXISTS targets_ai`,
 			`DROP TRIGGER IF EXISTS targets_ad`,
@@ -553,22 +738,25 @@ func upgradeToV4IfNeeded(ctx context.Context, rw *sql.DB) error {
 			`DROP TABLE IF EXISTS knowledge_targets`,
 		}
 		for _, stmt := range dropStmts {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return fmt.Errorf("drop derived table (%s): %w", stmt, err)
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return false, fmt.Errorf("drop derived table (%s): %w", stmt, err)
 			}
+		}
+		if prevTargets > 0 || prevRoots > 0 {
+			droppedTargets = true
 		}
 	}
 
-	return tx.Commit()
+	return droppedTargets, nil
 }
 
-// upgradeV1IfNeeded detects a v0.1 SQLite schema (lacking 'quorum' CHECK
+// upgradeV1InTx detects a v0.1 SQLite schema (lacking 'quorum' CHECK
 // constraints or v0.2 proposals columns) and rebuilds those tables losslessly.
-func upgradeV1IfNeeded(ctx context.Context, rw *sql.DB) error {
+func upgradeV1InTx(ctx context.Context, conn *sql.Conn) error {
 	var rootsSQL, targetsSQL, propsSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
 
 	needRoots := rootsSQL != "" && !strings.Contains(rootsSQL, "'quorum'")
 	needTargets := targetsSQL != "" && !strings.Contains(targetsSQL, "'quorum'")
@@ -578,21 +766,8 @@ func upgradeV1IfNeeded(ctx context.Context, rw *sql.DB) error {
 		return nil
 	}
 
-	if _, err := rw.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
-		return err
-	}
-	defer func() {
-		_, _ = rw.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
-	}()
-
-	tx, err := rw.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	if needRoots {
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := conn.ExecContext(ctx, `
 			CREATE TABLE knowledge_roots_v2 (
 				root_id          TEXT PRIMARY KEY,
 				abs_path         TEXT NOT NULL UNIQUE,
@@ -615,7 +790,7 @@ func upgradeV1IfNeeded(ctx context.Context, rw *sql.DB) error {
 	}
 
 	if needTargets {
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := conn.ExecContext(ctx, `
 			CREATE TABLE knowledge_targets_v2 (
 				target_id        TEXT PRIMARY KEY,
 				root_id          TEXT NOT NULL REFERENCES knowledge_roots(root_id) ON DELETE CASCADE,
@@ -641,7 +816,7 @@ func upgradeV1IfNeeded(ctx context.Context, rw *sql.DB) error {
 	}
 
 	if needProps {
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := conn.ExecContext(ctx, `
 			CREATE TABLE proposals_v2 (
 				proposal_id       TEXT PRIMARY KEY,
 				kind              TEXT NOT NULL CHECK (kind IN ('promote_to_target', 'merge_memories', 'retire_source', 'flag_suspect', 'file_patch', 'custom')),
@@ -681,33 +856,19 @@ func upgradeV1IfNeeded(ctx context.Context, rw *sql.DB) error {
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
-// upgradeEvidenceUniqueV3IfNeeded upgrades an existing proposal_evidence table
-// whose UNIQUE constraint omitted patch_rev so independent sessions can
-// re-verify after SUPERSEDE bumps patch_rev.
-func upgradeEvidenceUniqueV3IfNeeded(ctx context.Context, rw *sql.DB) error {
+// upgradeEvidenceUniqueV3InTx upgrades an existing proposal_evidence table
+// whose UNIQUE constraint omitted patch_rev.
+func upgradeEvidenceUniqueV3InTx(ctx context.Context, conn *sql.Conn) error {
 	var evSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evSQL)
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evSQL)
 	if evSQL == "" || strings.Contains(evSQL, "UNIQUE (proposal_id, patch_rev, root_conv_id, task_id, kind)") {
 		return nil
 	}
 
-	if _, err := rw.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
-		return err
-	}
-	defer func() {
-		_, _ = rw.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
-	}()
-
-	tx, err := rw.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := conn.ExecContext(ctx, `
 		CREATE TABLE proposal_evidence_v3 (
 			evidence_id    TEXT PRIMARY KEY,
 			proposal_id    TEXT NOT NULL REFERENCES proposals(proposal_id) ON DELETE CASCADE,
@@ -737,33 +898,42 @@ func upgradeEvidenceUniqueV3IfNeeded(ctx context.Context, rw *sql.DB) error {
 	`); err != nil {
 		return fmt.Errorf("rebuild proposal_evidence: %w", err)
 	}
-	return tx.Commit()
-}
-
-func ensurePatchSHAColumns(ctx context.Context, rw *sql.DB) error {
-	var propsSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
-	if propsSQL != "" && !strings.Contains(propsSQL, "patch_sha") {
-		if _, err := rw.ExecContext(ctx, `ALTER TABLE proposals ADD COLUMN patch_sha TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	var evSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evSQL)
-	if evSQL != "" && !strings.Contains(evSQL, "patch_sha") {
-		if _, err := rw.ExecContext(ctx, `ALTER TABLE proposal_evidence ADD COLUMN patch_sha TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
-func ensureProposalCreatedByColumn(ctx context.Context, rw *sql.DB) error {
-	var propsSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
-	if propsSQL == "" || strings.Contains(propsSQL, "created_by") {
+func addColumnIdempotent(ctx context.Context, conn *sql.Conn, table, col, def string) error {
+	var tblSQL string
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&tblSQL)
+	if tblSQL == "" || strings.Contains(tblSQL, col) {
 		return nil
 	}
-	_, err := rw.ExecContext(ctx, `ALTER TABLE proposals ADD COLUMN created_by TEXT NOT NULL DEFAULT ''`)
+	_, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, def))
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+		return nil
+	}
 	return err
+}
+
+func ensureIncrementalColumnsInTx(ctx context.Context, conn *sql.Conn) error {
+	cols := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{"proposals", "patch_sha", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "created_by", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "revised_by", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "authors_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"proposals", "approved_patch_rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"proposals", "approved_patch_sha", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "approved_by", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "applied_by", "TEXT NOT NULL DEFAULT ''"},
+		{"proposal_evidence", "patch_sha", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, c := range cols {
+		if err := addColumnIdempotent(ctx, conn, c.table, c.col, c.def); err != nil {
+			return fmt.Errorf("add %s.%s: %w", c.table, c.col, err)
+		}
+	}
+	return nil
 }

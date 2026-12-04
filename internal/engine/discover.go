@@ -424,6 +424,9 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	if linksCount, rerr := e.recomputeLinksAndFamilies(ctx); rerr == nil {
 		resp.Meta = map[string]any{"links_indexed": linksCount}
 	}
+	if len(roots) > 0 {
+		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = 'needs_presaturate'`)
+	}
 	return resp, nil
 }
 
