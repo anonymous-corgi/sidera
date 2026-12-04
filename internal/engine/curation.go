@@ -279,6 +279,39 @@ func (e *CoreEngine) curationFilePath() (string, error) {
 	return "", nil
 }
 
+// dualCurationOverlayWarning returns an actionable warning when curation.file
+// is unset and BOTH <config_dir>/curation.yaml and <db_dir>/curation.yaml exist
+// at distinct paths (#165).
+func (e *CoreEngine) dualCurationOverlayWarning() string {
+	if strings.TrimSpace(e.cfg.Curation.File) != "" {
+		return ""
+	}
+	lf := strings.TrimSpace(e.cfg.LoadedFrom)
+	if lf == "" || e.handles == nil {
+		return ""
+	}
+	dbp := strings.TrimSpace(e.handles.Path)
+	if dbp == "" || dbp == ":memory:" || strings.HasPrefix(dbp, "file::memory:") {
+		return ""
+	}
+	expLF, err := config.ExpandPath(lf)
+	if err != nil || expLF == "" {
+		return ""
+	}
+	cfgSib := filepath.Clean(filepath.Join(filepath.Dir(expLF), "curation.yaml"))
+	dbSib := filepath.Clean(filepath.Join(filepath.Dir(dbp), "curation.yaml"))
+	if cfgSib == dbSib {
+		return ""
+	}
+	if _, err1 := os.Stat(cfgSib); err1 != nil {
+		return ""
+	}
+	if _, err2 := os.Stat(dbSib); err2 != nil {
+		return ""
+	}
+	return fmt.Sprintf("multiple default curation overlays exist (%q and %q); using %q while curation.file is unset (a process using only SIDERA_DB will read %q) — set curation.file explicitly in memory.yaml and merge/remove the duplicate", cfgSib, dbSib, cfgSib, dbSib)
+}
+
 func sameFoldedStringSet(a, b []string) bool {
 	sa := make(map[string]struct{}, len(a))
 	for _, s := range a {
@@ -384,10 +417,15 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		hasEnriched := strings.TrimSpace(enrSum) != "" || len(aliases) > 0 || strings.TrimSpace(verAt) != "" || strings.TrimSpace(enrHash) != ""
 		hasCuratedStatus := canon == "superseded" || canon == "archived" || (canon == "canonical" && !computeVersionFamily(relPath).IsMaster)
 		hasCuratedWeight := math.Abs(weight-1.0) > 0.0001 && weight >= 0.5 && weight <= 2.0
+		isAuditCurated := curatedInAudit[tk]
+		// #162: Fast-skip targets with zero curation signals so ordinary file edits
+		// or config changes (default_role / role_rules) are NEVER pinned as curation.
+		if !isAuditCurated && !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
+			continue
+		}
 
 		// Compare against what a fresh crawl of the file on disk would produce so we
-		// export EVERY curated column (role, scope, title, summary, tags, kind,
-		// volatility, status, weight, enrichment) without exporting uncurated files.
+		// export only fields that actually differ from the file/config defaults.
 		var base *targetUpsertInput
 		if root, ok := loadRoot(rootID); ok {
 			if confined, cerr := confinedPath(root.AbsPath, relPath, false); cerr == nil {
@@ -416,78 +454,77 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			entry.EnrichedHash = strings.TrimSpace(enrHash)
 			changed = true
 		}
-		if hasCuratedStatus {
+		if hasCuratedStatus && (base == nil || canon != base.CanonicalStatus) {
 			entry.CanonicalStatus = canon
 			if canon == "superseded" && strings.TrimSpace(supBy) != "" {
 				entry.SupersededBy = strings.TrimSpace(supBy)
 			}
 			changed = true
 		}
-		if hasCuratedWeight || (base != nil && math.Abs(weight-base.AuthorityWeight) > 0.0001 && weight >= 0.5 && weight <= 2.0) {
+		if hasCuratedWeight && (base == nil || math.Abs(weight-base.AuthorityWeight) > 0.0001) {
 			w := clampAuthorityWeight(weight)
 			entry.AuthorityWeight = &w
 			changed = true
 		}
 
-		if base != nil {
-			if role != "" && role != base.Role {
-				entry.Role = role
+		// #162: Export crawl-derived columns (role, scope, title, summary, tags,
+		// knowledge_kind, volatility) ONLY for targets explicitly curated via
+		// curation_write in audit_events; for other targets, export only the
+		// enrichment/status/weight fields above so edits/config changes still apply.
+		if isAuditCurated {
+			if base != nil {
+				if role != "" && role != base.Role {
+					entry.Role = role
+					changed = true
+				}
+				if scope != "" && scope != base.Scope {
+					entry.Scope = scope
+					changed = true
+				}
+				if title != "" && title != base.Title {
+					entry.Title = title
+					changed = true
+				}
+				if summary != "" && summary != base.Summary {
+					entry.Summary = summary
+					changed = true
+				}
+				if len(tags) > 0 && !sameFoldedStringSet(tags, base.Tags) {
+					entry.Tags = tags
+					changed = true
+				}
+				if kk != "" && kk != base.KnowledgeKind {
+					entry.KnowledgeKind = kk
+					changed = true
+				}
+				if vol != "" && vol != base.Volatility {
+					entry.Volatility = vol
+					changed = true
+				}
+			} else {
+				if role != "" {
+					entry.Role = role
+				}
+				if scope != "" {
+					entry.Scope = scope
+				}
+				if title != "" {
+					entry.Title = title
+				}
+				if summary != "" {
+					entry.Summary = summary
+				}
+				if len(tags) > 0 {
+					entry.Tags = tags
+				}
+				if kk != "" {
+					entry.KnowledgeKind = kk
+				}
+				if vol != "" {
+					entry.Volatility = vol
+				}
 				changed = true
 			}
-			if scope != "" && scope != base.Scope {
-				entry.Scope = scope
-				changed = true
-			}
-			if title != "" && title != base.Title {
-				entry.Title = title
-				changed = true
-			}
-			if summary != "" && summary != base.Summary {
-				entry.Summary = summary
-				changed = true
-			}
-			if len(tags) > 0 && !sameFoldedStringSet(tags, base.Tags) {
-				entry.Tags = tags
-				changed = true
-			}
-			if kk != "" && kk != base.KnowledgeKind {
-				entry.KnowledgeKind = kk
-				changed = true
-			}
-			if vol != "" && vol != base.Volatility {
-				entry.Volatility = vol
-				changed = true
-			}
-		} else {
-			// File unavailable on disk: fall back to audit/curation signals and export
-			// all non-empty curated columns so nothing is dropped.
-			hasFallbackSignal := curatedInAudit[tk] || hasEnriched || hasCuratedStatus || hasCuratedWeight ||
-				(kk != "" && kk != "note") || (vol != "" && vol != "evergreen")
-			if !hasFallbackSignal {
-				continue
-			}
-			if role != "" {
-				entry.Role = role
-			}
-			if scope != "" {
-				entry.Scope = scope
-			}
-			if title != "" {
-				entry.Title = title
-			}
-			if summary != "" {
-				entry.Summary = summary
-			}
-			if len(tags) > 0 {
-				entry.Tags = tags
-			}
-			if kk != "" {
-				entry.KnowledgeKind = kk
-			}
-			if vol != "" {
-				entry.Volatility = vol
-			}
-			changed = true
 		}
 
 		if !changed {

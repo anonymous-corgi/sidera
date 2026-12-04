@@ -692,6 +692,10 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	missingMarked := 0
 	curationExported := 0
 
+	if dualWarn := e.dualCurationOverlayWarning(); dualWarn != "" {
+		warnings = append(warnings, dualWarn)
+	}
+
 	// #158b: When curation.file is explicitly set and its parent directory does
 	// not exist (e.g. unmounted or unavailable shared dir), do NOT create the
 	// directory or export a stale overlay; warn and preserve SQLite curation.

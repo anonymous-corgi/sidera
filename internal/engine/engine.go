@@ -164,6 +164,9 @@ func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
 	if (hasGuardian || hasHumanReview) && len(e.cfg.Governance.HumanActors) == 0 {
 		warnings = append(warnings, "guardian or human_review root configured without governance.human_actors; human_review approvals, Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
 	}
+	if dualWarn := e.dualCurationOverlayWarning(); dualWarn != "" {
+		warnings = append(warnings, dualWarn)
+	}
 	if curPath := e.CurationFilePath(); curPath != "" {
 		if _, _, err := e.loadCurationOverlayWithAnomalies(); err != nil {
 			warnings = append(warnings, fmt.Sprintf("curation overlay %q failed to parse: %v", curPath, err))

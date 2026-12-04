@@ -1,0 +1,169 @@
+package engine_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/engine"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
+)
+
+func TestRound6_162_NoOverlayAllowsOrdinaryFileEditsAndConfigRoleChanges(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "refs"), 0o755)
+
+	docPath := filepath.Join(wsDir, "docs", "router.md")
+	refPath := filepath.Join(wsDir, "refs", "guide.md")
+	_ = os.WriteFile(docPath, []byte("# Router handbook\nHow to reboot the router.\n"), 0o644)
+	_ = os.WriteFile(refPath, []byte("# Reference Guide\nStatic reference details.\n"), 0o644)
+
+	dbPath := filepath.Join(tmp, "db", "memory.db")
+	curPath := filepath.Join(tmp, "db", "curation.yaml")
+
+	cfg1 := config.Default()
+	cfg1.Database.Path = dbPath
+	cfg1.ScanRoots = []config.RootConfig{{
+		ID:          "ws",
+		Path:        wsDir,
+		AccessMode:  "scan_only",
+		DefaultRole: "knowledge",
+	}}
+	eng1, err := engine.Open(ctx, cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(curPath); !os.IsNotExist(statErr) {
+		t.Fatalf("#162: expected no curation.yaml after initial crawl of uncurated files")
+	}
+
+	// Repro 1: edit title & summary of an uncurated file while no curation.yaml exists.
+	_ = os.WriteFile(docPath, []byte("# Router handbook v2\nReboot from the admin page instead.\n"), 0o644)
+	pres1, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pres1.Meta["curation_exported"] != nil {
+		t.Fatalf("#162 repro 1: ordinary file edit must NOT trigger curation export, got meta=%+v", pres1.Meta)
+	}
+	if _, statErr := os.Stat(curPath); !os.IsNotExist(statErr) {
+		t.Fatalf("#162 repro 1: ordinary file edit must NOT create curation.yaml")
+	}
+	cat1, err := eng1.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDoc *memory.TargetSummary
+	for i := range cat1.Targets {
+		if cat1.Targets[i].RelPath == "docs/router.md" {
+			gotDoc = &cat1.Targets[i]
+		}
+	}
+	if gotDoc == nil || gotDoc.Title != "Router handbook v2" || !strings.Contains(gotDoc.Summary, "admin page") {
+		t.Fatalf("#162 repro 1: expected fresh title/summary after file edit, got %+v", gotDoc)
+	}
+	_ = eng1.Close()
+
+	// Repro 2: change default_role and add role_rules while no curation.yaml exists.
+	cfg2 := config.Default()
+	cfg2.Database.Path = dbPath
+	cfg2.ScanRoots = []config.RootConfig{{
+		ID:          "ws",
+		Path:        wsDir,
+		AccessMode:  "scan_only",
+		DefaultRole: "reference",
+		RoleRules: []config.RoleRuleConfig{
+			{Glob: "docs/**", Role: "domain"},
+		},
+	}}
+	eng2, err := engine.Open(ctx, cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	pres2, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pres2.Meta["curation_exported"] != nil {
+		t.Fatalf("#162 repro 2: config role change must NOT trigger curation export, got meta=%+v", pres2.Meta)
+	}
+	if _, statErr := os.Stat(curPath); !os.IsNotExist(statErr) {
+		t.Fatalf("#162 repro 2: config role change must NOT create curation.yaml")
+	}
+	cat2, err := eng2.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rolesByPath := map[string]string{}
+	for _, tgt := range cat2.Targets {
+		rolesByPath[tgt.RelPath] = tgt.Role
+	}
+	if rolesByPath["docs/router.md"] != "domain" || rolesByPath["refs/guide.md"] != "reference" {
+		t.Fatalf("#162 repro 2: expected new role_rules & default_role applied, got roles=%+v", rolesByPath)
+	}
+}
+
+func TestRound6_165a_DualOverlayWarningNamesBothPaths(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	dbDir := filepath.Join(tmp, "db")
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.MkdirAll(dbDir, 0o755)
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "a.md"), []byte("# A\n"), 0o644)
+
+	cfgCur := filepath.Join(cfgDir, "curation.yaml")
+	dbCur := filepath.Join(dbDir, "curation.yaml")
+	_ = os.WriteFile(cfgCur, []byte("version: 1\ntargets: {}\n"), 0o644)
+	_ = os.WriteFile(dbCur, []byte("version: 1\ntargets: {}\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.LoadedFrom = filepath.Join(cfgDir, "memory.yaml")
+	cfg.Database.Path = filepath.Join(dbDir, "memory.db")
+	cfg.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only"}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Both ConfigWarnings (doctor/mcp/diagnose) and discover warnings must name BOTH overlay paths!
+	cw := eng.ConfigWarnings(ctx)
+	foundCW := false
+	for _, w := range cw {
+		if strings.Contains(w, cfgCur) && strings.Contains(w, dbCur) {
+			foundCW = true
+		}
+	}
+	if !foundCW {
+		t.Fatalf("#165a: expected ConfigWarnings to name both %q and %q, got %v", cfgCur, dbCur, cw)
+	}
+
+	pres, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	warns, _ := pres.Meta["warnings"].([]string)
+	foundDW := false
+	for _, w := range warns {
+		if strings.Contains(w, cfgCur) && strings.Contains(w, dbCur) {
+			foundDW = true
+		}
+	}
+	if !foundDW {
+		t.Fatalf("#165a: expected discover warnings to name both %q and %q, got %v", cfgCur, dbCur, warns)
+	}
+}
