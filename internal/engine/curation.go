@@ -239,19 +239,15 @@ func clampAuthorityWeight(w float64) float64 {
 	return w
 }
 
-// curationFilePath resolves the durable curation.yaml path (#109):
+// curationFilePath resolves the durable curation.yaml path (#109, #139c):
 // 1. explicit config curation.file
-// 2. sibling curation.yaml next to memory.yaml (LoadedFrom)
-// 3. sibling curation.yaml next to on-disk memory.db (so curation is always durable on file DBs)
+// 2. sibling curation.yaml next to on-disk memory.db (so -c memory.yaml and
+//    SIDERA_DB=... always agree on the exact same default overlay path)
+// 3. sibling curation.yaml next to memory.yaml (LoadedFrom) for in-memory DBs
 // 4. empty string only for pure in-memory DBs with no config file.
 func (e *CoreEngine) curationFilePath() (string, error) {
 	if p := strings.TrimSpace(e.cfg.Curation.File); p != "" {
 		return config.ExpandPath(p)
-	}
-	if lf := strings.TrimSpace(e.cfg.LoadedFrom); lf != "" {
-		if exp, err := config.ExpandPath(lf); err == nil && exp != "" {
-			return filepath.Join(filepath.Dir(exp), "curation.yaml"), nil
-		}
 	}
 	if e.handles != nil {
 		dbp := strings.TrimSpace(e.handles.Path)
@@ -259,7 +255,97 @@ func (e *CoreEngine) curationFilePath() (string, error) {
 			return filepath.Join(filepath.Dir(dbp), "curation.yaml"), nil
 		}
 	}
+	if lf := strings.TrimSpace(e.cfg.LoadedFrom); lf != "" {
+		if exp, err := config.ExpandPath(lf); err == nil && exp != "" {
+			return filepath.Join(filepath.Dir(exp), "curation.yaml"), nil
+		}
+	}
 	return "", nil
+}
+
+// exportSQLiteCurationIfMissing (#139, #143): when curation.yaml does NOT exist
+// on disk yet (e.g., upgrading a DB curated before curation.file defaulted to
+// durable YAML, or a relocated/missing overlay file), export any SQLite-only
+// curated rows into ov and write curation.yaml instead of wiping them on crawl.
+func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *CurationOverlay) (int, string, error) {
+	curPath, err := e.curationFilePath()
+	if err != nil || curPath == "" {
+		return 0, "", err
+	}
+	if _, statErr := os.Stat(curPath); statErr == nil {
+		return 0, "", nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return 0, "", nil
+	}
+
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT target_key, rel_path, enriched_summary, aliases_json, verified_at, enriched_hash,
+		       canonical_status, superseded_by, authority_weight
+		FROM knowledge_targets
+		WHERE enriched_summary != ''
+		   OR (aliases_json != '' AND aliases_json != '[]')
+		   OR verified_at != ''
+		   OR enriched_hash != ''
+		   OR canonical_status IN ('canonical', 'superseded', 'archived')
+		   OR ABS(authority_weight - 1.0) > 0.0001`)
+	if err != nil {
+		return 0, "", err
+	}
+	defer rows.Close()
+
+	if ov.Targets == nil {
+		ov.Targets = make(map[string]CurationEntry)
+	}
+	nowStr := e.nowRFC3339()
+	exported := 0
+	for rows.Next() {
+		var tk, relPath, enrSum, aliasJSON, verAt, enrHash, canon, supBy string
+		var weight float64
+		if scanErr := rows.Scan(&tk, &relPath, &enrSum, &aliasJSON, &verAt, &enrHash, &canon, &supBy, &weight); scanErr != nil {
+			continue
+		}
+		aliases := unmarshalStringSlice(aliasJSON)
+		hasEnriched := strings.TrimSpace(enrSum) != "" || len(aliases) > 0 || strings.TrimSpace(verAt) != "" || strings.TrimSpace(enrHash) != ""
+		hasCuratedStatus := canon == "superseded" || canon == "archived" || (canon == "canonical" && !computeVersionFamily(relPath).IsMaster)
+		hasCuratedWeight := math.Abs(weight-1.0) > 0.0001 && weight >= 0.5 && weight <= 2.0
+		if !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
+			continue
+		}
+		entry := CurationEntry{
+			EnrichedSummary: strings.TrimSpace(enrSum),
+			Aliases:         aliases,
+			VerifiedAt:      strings.TrimSpace(verAt),
+			EnrichedHash:    strings.TrimSpace(enrHash),
+			UpdatedAt:       nowStr,
+			UpdatedBy:       "sqlite-auto-export",
+		}
+		if hasCuratedStatus {
+			entry.CanonicalStatus = canon
+			if canon == "superseded" && strings.TrimSpace(supBy) != "" {
+				entry.SupersededBy = strings.TrimSpace(supBy)
+			}
+		}
+		if hasCuratedWeight {
+			w := clampAuthorityWeight(weight)
+			entry.AuthorityWeight = &w
+		}
+		ov.Targets[tk] = entry
+		exported++
+	}
+	if exported == 0 {
+		return 0, "", nil
+	}
+
+	unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if lerr != nil {
+		return exported, fmt.Sprintf("curation overlay %q was missing; preserved %d SQLite curated target(s) in memory (lock failed: %v)", curPath, exported, lerr), nil
+	}
+	defer func() { _ = unlock() }()
+	if serr := e.saveCurationOverlay(*ov); serr != nil {
+		return exported, fmt.Sprintf("curation overlay %q was missing; preserved %d SQLite curated target(s) in memory (save failed: %v)", curPath, exported, serr), nil
+	}
+	warn := fmt.Sprintf("curation overlay %q did not exist; exported %d curated target(s) from SQLite to preserve them instead of wiping", curPath, exported)
+	return exported, warn, nil
 }
 
 // CurationFilePath returns the resolved durable curation.yaml path (empty for in-memory DBs).
@@ -672,7 +758,9 @@ func extractTargetLinks(
 }
 
 // detectSupersededByCycle returns an error if setting startKey -> nextKey creates
-// a self-reference or cycle across curation.yaml + SQLite superseded_by links (#115).
+// a self-reference or cycle across explicit curation.yaml + SQLite superseded_by
+// links (#115, #143c: ignores superseded_heuristic links so curating a heuristic
+// head as superseded by an older version is never falsely rejected as a cycle).
 func (e *CoreEngine) detectSupersededByCycle(ctx context.Context, ov CurationOverlay, startKey, nextKey string) error {
 	start := strings.TrimSpace(startKey)
 	cur := strings.TrimSpace(nextKey)
@@ -683,7 +771,10 @@ func (e *CoreEngine) detectSupersededByCycle(ctx context.Context, ov CurationOve
 		return fmt.Errorf("%w: target %q cannot supersede itself", memory.ErrInvalidInput, start)
 	}
 	dbSup := make(map[string]string)
-	if rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_key, superseded_by FROM knowledge_targets WHERE superseded_by != ''`); err == nil {
+	if rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT target_key, superseded_by
+		FROM knowledge_targets
+		WHERE superseded_by != '' AND canonical_status != 'superseded_heuristic'`); err == nil {
 		for rows.Next() {
 			var tk, sb string
 			if rows.Scan(&tk, &sb) == nil {
@@ -699,7 +790,7 @@ func (e *CoreEngine) detectSupersededByCycle(ctx context.Context, ov CurationOve
 		}
 		visited[cur] = true
 		next := ""
-		if entry, ok := ov.Targets[cur]; ok && strings.TrimSpace(entry.SupersededBy) != "" {
+		if entry, ok := ov.Targets[cur]; ok && strings.TrimSpace(entry.SupersededBy) != "" && entry.CanonicalStatus != "superseded_heuristic" {
 			next = strings.TrimSpace(entry.SupersededBy)
 		} else {
 			next = dbSup[cur]
@@ -869,11 +960,30 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 	for i := range all {
 		heurStatus[i] = "active"
 	}
+	isExplicitlyDemoted := func(tk, curStatus string) bool {
+		if entry, ok := ov.Targets[tk]; ok {
+			if entry.CanonicalStatus == "superseded" || entry.CanonicalStatus == "archived" {
+				return true
+			}
+			if entry.CanonicalStatus == "canonical" || entry.CanonicalStatus == "active" {
+				return false
+			}
+		}
+		return curStatus == "superseded" || curStatus == "archived"
+	}
+
 	for _, members := range families {
 		if len(members) < 2 {
 			continue
 		}
 		sort.Slice(members, func(a, b int) bool {
+			// #143c: Never choose a curated superseded/archived member as the
+			// heuristic family head over an active/canonical member!
+			da := isExplicitlyDemoted(all[members[a].idx].TargetKey, all[members[a].idx].CanonicalStatus)
+			db := isExplicitlyDemoted(all[members[b].idx].TargetKey, all[members[b].idx].CanonicalStatus)
+			if da != db {
+				return !da
+			}
 			if members[a].info.Rank != members[b].info.Rank {
 				return members[a].info.Rank > members[b].info.Rank
 			}
@@ -881,6 +991,9 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 		})
 		headIdx := members[0].idx
 		headKey := all[headIdx].TargetKey
+		if isExplicitlyDemoted(headKey, all[headIdx].CanonicalStatus) {
+			continue
+		}
 		if members[0].info.IsMaster {
 			heurStatus[headIdx] = "canonical"
 		} else {
@@ -973,27 +1086,29 @@ func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root me
 	relSlash := cleanRelPath(relPath)
 	famInfo := computeVersionFamily(relSlash)
 
-	// Load lightweight key & basename lookup maps from SQLite (no disk reads for other files).
-	rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_id, target_key, root_id, rel_path, family_key, canonical_status, superseded_by FROM knowledge_targets WHERE status = 'active'`)
+	// Load lightweight key, basename, and body_excerpt lookup maps from SQLite (no disk reads for other files).
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_id, target_key, root_id, rel_path, family_key, canonical_status, superseded_by, body_excerpt FROM knowledge_targets WHERE status = 'active'`)
 	if err != nil {
 		return err
 	}
 	type liteRec struct {
-		targetID, targetKey, rootID, relPath, familyKey, canonicalStatus, supersededBy string
+		targetID, targetKey, rootID, relPath, familyKey, canonicalStatus, supersededBy, bodyExcerpt string
 	}
 	byKey := make(map[string]bool)
 	byRootRel := make(map[string]string)
 	byBasename := make(map[string][]string)
 	skillDirToKey := make(map[string]string)
+	var allLite []liteRec
 	var famMembers []liteRec
 	var thisRec *liteRec
 
 	for rows.Next() {
 		var r liteRec
-		if err := rows.Scan(&r.targetID, &r.targetKey, &r.rootID, &r.relPath, &r.familyKey, &r.canonicalStatus, &r.supersededBy); err != nil {
+		if err := rows.Scan(&r.targetID, &r.targetKey, &r.rootID, &r.relPath, &r.familyKey, &r.canonicalStatus, &r.supersededBy, &r.bodyExcerpt); err != nil {
 			rows.Close()
 			return err
 		}
+		allLite = append(allLite, r)
 		byKey[r.targetKey] = true
 		byRootRel[r.rootID+":"+strings.ToLower(r.relPath)] = r.targetKey
 		bn := strings.ToLower(filepath.Base(r.relPath))
@@ -1021,9 +1136,44 @@ func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root me
 
 	// Read ONLY this target file from disk for outbound links.
 	var newEdges []linkEdge
+	var inboundEdges []linkEdge
 	if thisRec != nil {
 		if full, rerr := os.ReadFile(filepath.Join(root.AbsPath, relSlash)); rerr == nil {
 			newEdges = extractTargetLinks(root.RootID, relSlash, targetKey, string(full), byKey, byRootRel, byBasename)
+		}
+
+		// #143b: Also discover inbound links pointing TO this newly indexed/updated
+		// target from existing targets' SQLite body_excerpt and memories.source_ref.
+		onlyKey := map[string]bool{targetKey: true}
+		onlyRootRel := map[string]string{root.RootID + ":" + strings.ToLower(relSlash): targetKey}
+		onlyBasename := map[string][]string{}
+		thisBN := strings.ToLower(filepath.Base(relSlash))
+		if cands := byBasename[thisBN]; len(cands) == 1 && cands[0] == targetKey {
+			onlyBasename[thisBN] = cands
+		}
+		thisStem := strings.TrimSuffix(thisBN, filepath.Ext(thisBN))
+		for _, other := range allLite {
+			if other.targetKey == targetKey || other.bodyExcerpt == "" {
+				continue
+			}
+			lowBody := strings.ToLower(other.bodyExcerpt)
+			if !strings.Contains(lowBody, thisBN) && (thisStem == "" || !strings.Contains(lowBody, "[["+thisStem)) {
+				continue
+			}
+			inboundEdges = append(inboundEdges, extractTargetLinks(other.rootID, other.relPath, other.targetKey, other.bodyExcerpt, onlyKey, onlyRootRel, onlyBasename)...)
+		}
+		if mRows, merr := e.handles.RO.QueryContext(ctx, `SELECT id, source_ref FROM memories WHERE status IN ('active', 'candidate') AND source_ref != ''`); merr == nil {
+			for mRows.Next() {
+				var mid, ref string
+				if mRows.Scan(&mid, &ref) == nil {
+					if ref == targetKey {
+						inboundEdges = append(inboundEdges, linkEdge{srcType: "memory", srcKey: mid, dstKey: targetKey, kind: "source_ref"})
+					} else if len(onlyBasename) > 0 && strings.ToLower(filepath.Base(ref)) == thisBN {
+						inboundEdges = append(inboundEdges, linkEdge{srcType: "memory", srcKey: mid, dstKey: targetKey, kind: "source_ref"})
+					}
+				}
+			}
+			mRows.Close()
 		}
 	}
 
@@ -1074,6 +1224,17 @@ func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root me
 			return err
 		}
 	}
+	if len(inboundEdges) > 0 {
+		affectedDst[targetKey] = true
+		for _, edge := range inboundEdges {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO knowledge_links (src_type, src_key, dst_key, link_kind) VALUES (?, ?, ?, ?)`,
+				edge.srcType, edge.srcKey, edge.dstKey, edge.kind,
+			); err != nil {
+				return err
+			}
+		}
+	}
 	for dk := range affectedDst {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE knowledge_targets
@@ -1091,6 +1252,17 @@ func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root me
 
 	// Recompute version-family heuristic ONLY for members of this family.
 	if len(famMembers) > 0 {
+		isExplicitlyDemoted := func(tk, curStatus string) bool {
+			if entry, ok := ov.Targets[tk]; ok {
+				if entry.CanonicalStatus == "superseded" || entry.CanonicalStatus == "archived" {
+					return true
+				}
+				if entry.CanonicalStatus == "canonical" || entry.CanonicalStatus == "active" {
+					return false
+				}
+			}
+			return curStatus == "superseded" || curStatus == "archived"
+		}
 		type mf struct {
 			rec  liteRec
 			info versionFamilyInfo
@@ -1111,6 +1283,11 @@ func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root me
 			}
 			sort.Slice(order, func(a, b int) bool {
 				ia, ib := mfs[order[a]], mfs[order[b]]
+				da := isExplicitlyDemoted(ia.rec.targetKey, ia.rec.canonicalStatus)
+				db := isExplicitlyDemoted(ib.rec.targetKey, ib.rec.canonicalStatus)
+				if da != db {
+					return !da
+				}
 				if ia.info.Rank != ib.info.Rank {
 					return ia.info.Rank > ib.info.Rank
 				}
@@ -1118,19 +1295,21 @@ func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root me
 			})
 			head := order[0]
 			headKey := mfs[head].rec.targetKey
-			if mfs[head].info.IsMaster {
-				heurStatus[head] = "canonical"
-			} else {
-				heurStatus[head] = "active"
-			}
-			for _, idx := range order[1:] {
-				if mfs[idx].info.Rank < mfs[head].info.Rank {
-					if mfs[idx].info.IsDraft {
-						heurStatus[idx] = "draft"
-					} else {
-						heurStatus[idx] = "superseded_heuristic"
+			if !isExplicitlyDemoted(headKey, mfs[head].rec.canonicalStatus) {
+				if mfs[head].info.IsMaster {
+					heurStatus[head] = "canonical"
+				} else {
+					heurStatus[head] = "active"
+				}
+				for _, idx := range order[1:] {
+					if mfs[idx].info.Rank < mfs[head].info.Rank {
+						if mfs[idx].info.IsDraft {
+							heurStatus[idx] = "draft"
+						} else {
+							heurStatus[idx] = "superseded_heuristic"
+						}
+						heurSup[idx] = headKey
 					}
-					heurSup[idx] = headKey
 				}
 			}
 		}

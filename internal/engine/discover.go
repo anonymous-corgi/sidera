@@ -204,6 +204,19 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 			return memory.RootEntry{}, fmt.Errorf("%w: root conflict: path %q is already registered under root_id %q while %q points to %q",
 				memory.ErrConflict, absPath, byPath.RootID, byID.RootID, byID.AbsPath)
 		}
+		// #81: If an ad-hoc (non-config) root was created first by presaturate/runtime
+		// and memory.yaml now declares an explicit root_id for that exact path, adopt
+		// the declared root_id atomically across SQLite and curation.yaml.
+		if origin == "config" && byPath.Origin != "config" {
+			effPolicyFile := policyFile
+			if effPolicyFile == "" {
+				effPolicyFile = byPath.PolicyFile
+			}
+			if err := e.adoptRootID(ctx, byPath.RootID, reqID, absPath, accessMode, role, policy, effPolicyFile, excludeJSON, roleRulesJSON, actor); err != nil {
+				return memory.RootEntry{}, err
+			}
+			return e.getRootByID(ctx, reqID)
+		}
 		return memory.RootEntry{}, fmt.Errorf("%w: root_id conflict: path %q is already registered under root_id %q (cannot silently rename to %q)",
 			memory.ErrConflict, absPath, byPath.RootID, reqID)
 	}
@@ -349,6 +362,159 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 	})
 
 	return e.getRootByID(ctx, rootID)
+}
+
+// adoptRootID atomically migrates a non-config root (e.g. created by ad-hoc
+// presaturate) to an explicit config-declared root_id (#81), preserving all
+// indexed targets, links, stats, feedback, proposals, snapshots, and curation.yaml.
+func (e *CoreEngine) adoptRootID(
+	ctx context.Context,
+	oldID, newID, absPath, accessMode, role, policy, policyFile, excludeJSON, roleRulesJSON, actor string,
+) error {
+	nowStr := e.nowRFC3339()
+	oldPrefix := oldID + ":"
+	newPrefix := newID + ":"
+	oldPrefLen := len(oldPrefix)
+
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin adopt root_id tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Move old row's abs_path temporarily to satisfy UNIQUE(abs_path) without
+	// triggering ON DELETE CASCADE on knowledge_targets before repointing them.
+	if _, err := tx.ExecContext(ctx, `UPDATE knowledge_roots SET abs_path = ? WHERE root_id = ?`, absPath+"\x00adopt:"+oldID, oldID); err != nil {
+		return fmt.Errorf("stage old root %q: %w", oldID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'config', 'active', created_at, ?
+		FROM knowledge_roots WHERE root_id = ?`,
+		newID, absPath, accessMode, role, policy, policyFile, excludeJSON, roleRulesJSON, nowStr, oldID,
+	); err != nil {
+		return fmt.Errorf("insert adopted root %q: %w", newID, err)
+	}
+
+	// Re-key knowledge_targets rows belonging to oldID with new target_key and deterministic target_id.
+	type tgtRow struct{ oldTID, relPath string }
+	var toUpdate []tgtRow
+	rows, err := tx.QueryContext(ctx, `SELECT target_id, rel_path FROM knowledge_targets WHERE root_id = ?`, oldID)
+	if err != nil {
+		return fmt.Errorf("query targets for adopt root_id: %w", err)
+	}
+	for rows.Next() {
+		var tr tgtRow
+		if err := rows.Scan(&tr.oldTID, &tr.relPath); err != nil {
+			rows.Close()
+			return err
+		}
+		toUpdate = append(toUpdate, tr)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, tr := range toUpdate {
+		nk := makeTargetKey(newID, tr.relPath)
+		ntid := deterministicTargetID(nk)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE knowledge_targets
+			SET root_id = ?, target_key = ?, target_id = ?, updated_at = ?
+			WHERE target_id = ?`,
+			newID, nk, ntid, nowStr, tr.oldTID,
+		); err != nil {
+			return fmt.Errorf("rekey target %q: %w", tr.relPath, err)
+		}
+	}
+
+	// Rewrite cross-target references, links, stats, impressions, feedback, snapshots, and proposals.
+	rewriteStmts := []struct {
+		sql  string
+		args []any
+	}{
+		{
+			`UPDATE knowledge_targets SET parent_skill_key = ? || SUBSTR(parent_skill_key, ?) WHERE SUBSTR(parent_skill_key, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+		{
+			`UPDATE knowledge_targets SET superseded_by = ? || SUBSTR(superseded_by, ?) WHERE SUBSTR(superseded_by, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+		{
+			`UPDATE knowledge_links SET src_key = ? || SUBSTR(src_key, ?) WHERE src_type = 'target' AND SUBSTR(src_key, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+		{
+			`UPDATE knowledge_links SET dst_key = ? || SUBSTR(dst_key, ?) WHERE SUBSTR(dst_key, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+		{
+			`UPDATE target_stats SET target_key = ? || SUBSTR(target_key, ?) WHERE SUBSTR(target_key, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+		{
+			`UPDATE target_feedback_events SET target_key = ? || SUBSTR(target_key, ?) WHERE SUBSTR(target_key, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+		{
+			`UPDATE recall_impressions SET target_key = ? || SUBSTR(target_key, ?) WHERE SUBSTR(target_key, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+		{
+			`UPDATE file_snapshots SET root_id = ? WHERE root_id = ?`,
+			[]any{newID, oldID},
+		},
+		{
+			`UPDATE proposals SET target_ref = ? || SUBSTR(target_ref, ?) WHERE SUBSTR(target_ref, 1, ?) = ?`,
+			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
+		},
+	}
+	for _, st := range rewriteStmts {
+		if _, err := tx.ExecContext(ctx, st.sql, st.args...); err != nil {
+			return fmt.Errorf("adopt root_id rewrite: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_roots WHERE root_id = ?`, oldID); err != nil {
+		return fmt.Errorf("remove old root %q after adopt: %w", oldID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit adopt root_id: %w", err)
+	}
+
+	// Best-effort rekey matching entries in curation.yaml as well.
+	if curPath := e.CurationFilePath(); curPath != "" {
+		if unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock"); lerr == nil {
+			if ov, oerr := e.loadCurationOverlay(); oerr == nil && len(ov.Targets) > 0 {
+				changed := false
+				updated := make(map[string]CurationEntry, len(ov.Targets))
+				for k, v := range ov.Targets {
+					nk := k
+					if strings.HasPrefix(k, oldPrefix) {
+						nk = newPrefix + strings.TrimPrefix(k, oldPrefix)
+						changed = true
+					}
+					if strings.HasPrefix(v.SupersededBy, oldPrefix) {
+						v.SupersededBy = newPrefix + strings.TrimPrefix(v.SupersededBy, oldPrefix)
+						changed = true
+					}
+					updated[nk] = v
+				}
+				if changed {
+					ov.Targets = updated
+					_ = e.saveCurationOverlay(ov)
+				}
+			}
+			_ = unlock()
+		}
+	}
+
+	_ = e.logAudit(ctx, e.handles.RW, "root.adopt_id", "root", newID, defaultActor(actor),
+		map[string]any{"root_id": oldID, "abs_path": absPath},
+		map[string]any{"root_id": newID, "abs_path": absPath, "targets_migrated": len(toUpdate)},
+	)
+	return nil
 }
 
 func (e *CoreEngine) getRootByID(ctx context.Context, rootID string) (memory.RootEntry, error) {
@@ -534,7 +700,22 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 
 	var resp memory.DiscoverResponse
 	resp.Status = "ok"
+	var warnings []string
+	var skippedRoots []string
+	skippedFiles := 0
 	missingMarked := 0
+	curationExported := 0
+
+	// #139 + #143: If curation.yaml does not exist yet but SQLite holds curated
+	// rows (e.g. upgrade from pre-overlay DB or missing overlay file), export
+	// those rows into curation.yaml and warn instead of wiping them on crawl.
+	if expCnt, expWarn, expErr := e.exportSQLiteCurationIfMissing(ctx, &ov); expErr == nil && expCnt > 0 {
+		curationExported = expCnt
+		if expWarn != "" {
+			warnings = append(warnings, expWarn)
+		}
+	}
+
 	preserveCurated := e.CurationFilePath() == ""
 
 	for _, pt := range targets {
@@ -542,15 +723,22 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		walkRoot := pt.walkRoot
 		info, err := os.Stat(walkRoot)
 		if err != nil || !info.IsDir() {
+			skippedRoots = append(skippedRoots, root.RootID)
+			warnings = append(warnings, fmt.Sprintf("root %q (%s) unavailable or not a directory; skipped", root.RootID, walkRoot))
 			continue
 		}
-		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "", true)
+		// #141: Keep memory.yaml and policy_file visible to crawl/recall/drift (forWrite=false).
+		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "", false, false)
 		seenRelPaths := make(map[string]bool)
 		walkHadErr := false
 
 		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				walkHadErr = true
+				if rel, rerr := filepath.Rel(root.AbsPath, path); rerr == nil {
+					seenRelPaths[cleanRelPath(filepath.ToSlash(rel))] = true
+				}
+				skippedFiles++
 				return nil
 			}
 			if path == root.AbsPath {
@@ -561,7 +749,8 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 				return nil
 			}
 			relSlash := filepath.ToSlash(rel)
-			depth := strings.Count(relSlash, "/") + 1
+			cleanRel := cleanRelPath(relSlash)
+			depth := strings.Count(cleanRel, "/") + 1
 
 			if d.IsDir() {
 				if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > maxDepth ||
@@ -582,22 +771,34 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			if !indexableExts[ext] {
 				return nil
 			}
+			// #140a: Files skipped due to stat error, size > maxIndexedFileBytes,
+			// non-regular mode, confinement failure, or read error are still present
+			// on disk — count them as seen so they are NOT falsely marked missing!
 			fi, err := d.Info()
 			if err != nil || fi.Size() > maxIndexedFileBytes || !fi.Mode().IsRegular() {
+				seenRelPaths[cleanRel] = true
+				skippedFiles++
+				if err == nil && fi.Size() > maxIndexedFileBytes {
+					warnings = append(warnings, fmt.Sprintf("skipped oversized file %s:%s (%d bytes > %d limit)", root.RootID, cleanRel, fi.Size(), maxIndexedFileBytes))
+				}
 				return nil
 			}
 
 			confined, err := confinedPath(root.AbsPath, rel, false)
 			if err != nil {
+				seenRelPaths[cleanRel] = true
+				skippedFiles++
 				return nil
 			}
 
 			meta, hashHex, err := extractFileMetadata(confined, relSlash, root)
 			if err != nil {
+				seenRelPaths[cleanRel] = true
+				skippedFiles++
+				warnings = append(warnings, fmt.Sprintf("skipped unreadable file %s:%s: %v", root.RootID, cleanRel, err))
 				return nil
 			}
 
-			cleanRel := cleanRelPath(relSlash)
 			seenRelPaths[cleanRel] = true
 			rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, ov.Targets[makeTargetKey(root.RootID, relSlash)], nil)
 			target, err := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated)
@@ -619,46 +820,78 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		if err != nil {
 			return resp, fmt.Errorf("presaturate %q: %w", walkRoot, err)
 		}
+		if walkHadErr {
+			skippedRoots = append(skippedRoots, root.RootID)
+			warnings = append(warnings, fmt.Sprintf("root %q encountered walk errors; skipped mark-missing for safety", root.RootID))
+		}
 
-		// #111 + #135: Only mark missing on a full-root unfiltered walk (never on subfolder prefix crawls).
-		if pt.subPrefix == "" && len(req.IgnoreGlobs) == 0 && !walkHadErr && maxDepth >= 5 {
+		// #111 + #135 + #140: Only mark missing on a full-root unfiltered clean walk;
+		// skip rows deeper than maxDepth and protect against empty/unmounted roots or bulk wipes.
+		if pt.subPrefix == "" && len(req.IgnoreGlobs) == 0 && !walkHadErr {
 			nowStr := e.nowRFC3339()
 			if activeRows, qerr := e.handles.RO.QueryContext(ctx,
 				`SELECT target_id, rel_path FROM knowledge_targets WHERE root_id = ? AND status = 'active'`,
 				root.RootID); qerr == nil {
 				type staleRow struct{ id, rel string }
 				var toMark []staleRow
+				prevWithinDepth := 0
 				for activeRows.Next() {
 					var id, rp string
 					if activeRows.Scan(&id, &rp) == nil {
 						cRel := cleanRelPath(rp)
+						// #140a: Never mark rows deeper than current maxDepth missing!
+						if strings.Count(cRel, "/")+1 > maxDepth {
+							continue
+						}
+						prevWithinDepth++
 						if !seenRelPaths[cRel] {
 							toMark = append(toMark, staleRow{id: id, rel: cRel})
 						}
 					}
 				}
 				activeRows.Close()
-				for _, sr := range toMark {
-					if _, uerr := e.handles.RW.ExecContext(ctx,
-						`UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`,
-						nowStr, sr.id); uerr == nil {
-						missingMarked++
+
+				if len(toMark) > 0 {
+					if len(seenRelPaths) == 0 && prevWithinDepth > 0 && !req.Force {
+						warnings = append(warnings, fmt.Sprintf("root %q yielded 0 indexable files (previously had %d active targets); skipped mark-missing to protect against unmounted/empty mount (pass force=true to override)", root.RootID, prevWithinDepth))
+					} else if prevWithinDepth >= 4 && len(toMark)*2 > prevWithinDepth && !req.Force {
+						warnings = append(warnings, fmt.Sprintf("root %q would mark %d/%d active targets missing (>50%%); skipped bulk mark-missing for safety (pass force=true to override)", root.RootID, len(toMark), prevWithinDepth))
+					} else {
+						for _, sr := range toMark {
+							if _, uerr := e.handles.RW.ExecContext(ctx,
+								`UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`,
+								nowStr, sr.id); uerr == nil {
+								missingMarked++
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 
+	resp.Meta = map[string]any{}
 	if linksCount, rerr := e.recomputeLinksAndFamilies(ctx); rerr == nil {
-		resp.Meta = map[string]any{"links_indexed": linksCount}
+		resp.Meta["links_indexed"] = linksCount
 	}
 	if missingMarked > 0 {
-		if resp.Meta == nil {
-			resp.Meta = map[string]any{}
-		}
 		resp.Meta["missing_marked"] = missingMarked
 	}
-	if len(targets) > 0 && len(req.RootPaths) == 0 {
+	if skippedFiles > 0 {
+		resp.Meta["skipped_files"] = skippedFiles
+	}
+	if len(skippedRoots) > 0 {
+		resp.Meta["skipped_roots"] = skippedRoots
+	}
+	if curationExported > 0 {
+		resp.Meta["curation_exported"] = curationExported
+	}
+	if len(warnings) > 0 {
+		resp.Meta["warnings"] = warnings
+	}
+	// #140b: Clear needs_presaturate ONLY after an unfiltered crawl that walked
+	// every active root without error or unavailable root.
+	if len(targets) > 0 && len(req.RootPaths) == 0 && len(req.IgnoreGlobs) == 0 && len(skippedRoots) == 0 {
 		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = 'needs_presaturate'`)
 	}
 	// #126: Run telemetry retention pruning during presaturate (instead of inside read-only diagnose).
@@ -999,6 +1232,22 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		_ = unlock()
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation entry %q not found in curation.yaml", memory.ErrNotFound, oldKey)
 	}
+	// #142: Refuse silently overwriting an existing curated destination unless --merge or --force is given.
+	destEntry, destExists := ov.Targets[newKey]
+	merged := false
+	overwritten := false
+	if destExists {
+		if !req.Force && !req.MergeCuration {
+			_ = unlock()
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: destination curation entry %q already exists in curation.yaml (pass --merge to keep existing destination fields or --force to overwrite)", memory.ErrConflict, newKey)
+		}
+		if req.MergeCuration && !req.Force {
+			entry = mergeCurationEntries(destEntry, entry)
+			merged = true
+		} else {
+			overwritten = true
+		}
+	}
 	entry.UpdatedAt = e.nowRFC3339()
 	entry.UpdatedBy = defaultActor(req.Actor)
 	delete(ov.Targets, oldKey)
@@ -1043,7 +1292,7 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 
 	_ = e.logAudit(ctx, e.handles.RW, "target.curation_rename", "target", newKey, defaultActor(req.Actor),
 		map[string]any{"old_key": oldKey},
-		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "curation_file": curPath},
+		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "merged": merged, "overwritten": overwritten, "curation_file": curPath},
 	)
 	return memory.DiscoverResponse{
 		Status:       "ok",
@@ -1053,9 +1302,77 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 			"old_key":                 oldKey,
 			"new_key":                 newKey,
 			"rewritten_superseded_by": rewrittenRefs,
+			"merged":                  merged,
+			"overwritten":             overwritten,
 			"curation_file":           curPath,
 		},
 	}, nil
+}
+
+func mergeCurationEntries(dest, src CurationEntry) CurationEntry {
+	out := dest
+	if out.Role == "" {
+		out.Role = src.Role
+	}
+	if out.Scope == "" {
+		out.Scope = src.Scope
+	}
+	if out.Title == "" {
+		out.Title = src.Title
+	}
+	if out.Summary == "" {
+		out.Summary = src.Summary
+	}
+	if out.KnowledgeKind == "" {
+		out.KnowledgeKind = src.KnowledgeKind
+	}
+	if out.Volatility == "" {
+		out.Volatility = src.Volatility
+	}
+	if out.CanonicalStatus == "" {
+		out.CanonicalStatus = src.CanonicalStatus
+	}
+	if out.SupersededBy == "" {
+		out.SupersededBy = src.SupersededBy
+	}
+	if out.AuthorityWeight == nil {
+		out.AuthorityWeight = src.AuthorityWeight
+	}
+	if out.EnrichedSummary == "" {
+		out.EnrichedSummary = src.EnrichedSummary
+	}
+	if out.VerifiedAt == "" {
+		out.VerifiedAt = src.VerifiedAt
+	}
+	if out.EnrichedHash == "" {
+		out.EnrichedHash = src.EnrichedHash
+	}
+	out.Aliases = unionFoldedStrings(out.Aliases, src.Aliases)
+	out.Tags = unionFoldedStrings(out.Tags, src.Tags)
+	return out
+}
+
+func unionFoldedStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, s := range list {
+			t := strings.TrimSpace(s)
+			if t == "" {
+				continue
+			}
+			k := strings.ToLower(t)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // reindexSingleTargetBestEffort refreshes one target after apply/revert while
@@ -1252,14 +1569,6 @@ func (e *CoreEngine) getTargetByKey(ctx context.Context, targetKey string) (memo
 	return scanTargetSummary(row)
 }
 
-func (e *CoreEngine) upsertTargetRow(
-	ctx context.Context,
-	root memory.RootEntry,
-	in targetUpsertInput,
-) (memory.TargetSummary, error) {
-	return e.upsertTargetRowWithOpts(ctx, root, in, e.CurationFilePath() == "")
-}
-
 func (e *CoreEngine) upsertTargetRowWithOpts(
 	ctx context.Context,
 	root memory.RootEntry,
@@ -1274,12 +1583,18 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 	// Track content_changed_at accurately (Opus P1 #10): preserve prior timestamp
 	// when content_hash is unchanged. ONLY carry forward prior SQLite curation
 	// columns when preserveCurated is true (in-memory DB without curation.yaml,
-	// or temporarily unparseable curation.yaml during apply/revert — #110, #112).
-	var prevHash, prevChangedAt, prevEnrichedSummary, prevAliases, prevVerifiedAt, prevEnrichedHash string
+	// or temporarily unparseable curation.yaml during apply/revert — #110, #112, #143).
+	var prevHash, prevChangedAt, prevRole, prevKnowledgeKind, prevVolatility, prevCanonicalStatus, prevSupersededBy string
+	var prevEnrichedSummary, prevAliases, prevVerifiedAt, prevEnrichedHash string
+	var prevAuthWeight float64
 	hasExisting := e.handles.RO.QueryRowContext(ctx, `
-		SELECT content_hash, content_changed_at, enriched_summary, aliases_json, verified_at, enriched_hash
+		SELECT content_hash, content_changed_at, role, knowledge_kind, volatility,
+		       canonical_status, superseded_by, authority_weight,
+		       enriched_summary, aliases_json, verified_at, enriched_hash
 		FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(
-		&prevHash, &prevChangedAt, &prevEnrichedSummary, &prevAliases, &prevVerifiedAt, &prevEnrichedHash,
+		&prevHash, &prevChangedAt, &prevRole, &prevKnowledgeKind, &prevVolatility,
+		&prevCanonicalStatus, &prevSupersededBy, &prevAuthWeight,
+		&prevEnrichedSummary, &prevAliases, &prevVerifiedAt, &prevEnrichedHash,
 	) == nil
 
 	contentChangedAt := nowStr
@@ -1290,7 +1605,7 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		// file's filesystem mtime so stale_stateful_targets remains accurate!
 		contentChangedAt = in.FileModTime
 	}
-	if preserveCurated {
+	if preserveCurated && hasExisting {
 		if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
 			in.EnrichedSummary = prevEnrichedSummary
 		}
@@ -1302,6 +1617,26 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		}
 		if in.EnrichedHash == "" && prevEnrichedHash != "" {
 			in.EnrichedHash = prevEnrichedHash
+		}
+		// #143a: Preserve curated classification/ranking fields when curation.yaml
+		// is temporarily unparseable or unavailable.
+		if prevRole != "" && validRoles[prevRole] {
+			in.Role = prevRole
+		}
+		if prevKnowledgeKind != "" && validKnowledgeKinds[prevKnowledgeKind] {
+			in.KnowledgeKind = prevKnowledgeKind
+		}
+		if prevVolatility != "" && validVolatilities[prevVolatility] {
+			in.Volatility = prevVolatility
+		}
+		if prevCanonicalStatus != "" && validCanonicalStatuses[prevCanonicalStatus] {
+			in.CanonicalStatus = prevCanonicalStatus
+		}
+		if prevSupersededBy != "" {
+			in.SupersededBy = prevSupersededBy
+		}
+		if prevAuthWeight >= 0.5 && prevAuthWeight <= 2.0 {
+			in.AuthorityWeight = prevAuthWeight
 		}
 	}
 
@@ -1502,11 +1837,13 @@ func resolveAbsForExclusion(raw string) string {
 }
 
 // effectiveExclusionsForRoot returns (glob/prefix patterns, internal abs paths)
-// to exclude during presaturate and check_drift. Sidera automatically skips its
-// own control-plane files (proposal_store, manifest_path, curation.yaml,
-// memory.yaml, memory.db*, policy_file, and .sidera-tmp-*) when they reside
-// inside a root, in addition to any user-configured exclude_paths (#115).
-func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlobs []string, extraManifest string, skipPolicyFile bool) (patterns []string, skipAbs []string) {
+// to exclude during presaturate, check_drift, or write checks.
+// Always excludes Sidera's generated state files (proposal_store, manifest_path,
+// curation.yaml, memory.db*, .sidera-tmp-*). When forWrite is true, ALSO walls
+// writes to memory.yaml and (when blockPolicyFile is true) root.PolicyFile;
+// when forWrite is false (#141), memory.yaml and policy_file remain visible to
+// crawl, recall (e.g. Markdown policy prose), and check_drift!
+func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlobs []string, extraManifest string, forWrite bool, blockPolicyFile bool) (patterns []string, skipAbs []string) {
 	patterns = append(patterns, cleanExcludeList(root.ExcludePaths)...)
 	patterns = append(patterns, cleanExcludeList(extraGlobs)...)
 
@@ -1528,9 +1865,6 @@ func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlob
 	if curPath, err := e.curationFilePath(); err == nil && curPath != "" {
 		addSkip(curPath)
 	}
-	if lf := strings.TrimSpace(e.cfg.LoadedFrom); lf != "" {
-		addSkip(lf)
-	}
 	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
 		addSkip(e.handles.Path)
 		addSkip(e.handles.Path + "-wal")
@@ -1538,12 +1872,17 @@ func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlob
 		addSkip(e.handles.Path + ".lock")
 		addSkip(e.handles.Path + ".migrate.lock")
 	}
-	if skipPolicyFile && strings.TrimSpace(root.PolicyFile) != "" {
-		pf := strings.TrimSpace(root.PolicyFile)
-		if filepath.IsAbs(pf) || strings.HasPrefix(pf, "~/") {
-			addSkip(pf)
-		} else if root.AbsPath != "" {
-			addSkip(filepath.Join(root.AbsPath, pf))
+	if forWrite {
+		if lf := strings.TrimSpace(e.cfg.LoadedFrom); lf != "" {
+			addSkip(lf)
+		}
+		if blockPolicyFile && strings.TrimSpace(root.PolicyFile) != "" {
+			pf := strings.TrimSpace(root.PolicyFile)
+			if filepath.IsAbs(pf) || strings.HasPrefix(pf, "~/") {
+				addSkip(pf)
+			} else if root.AbsPath != "" {
+				addSkip(filepath.Join(root.AbsPath, pf))
+			}
 		}
 	}
 	return patterns, skipAbs
@@ -1565,7 +1904,7 @@ func (e *CoreEngine) checkRootWriteExclusion(root memory.RootEntry, lexicalRel, 
 		return fmt.Errorf("refusing write through symlink path %q (resolves to %q) under root %q", lexSlash, resSlash, root.RootID)
 	}
 
-	patterns, skipAbs := e.effectiveExclusionsForRoot(root, nil, "", blockPolicyFile)
+	patterns, skipAbs := e.effectiveExclusionsForRoot(root, nil, "", true, blockPolicyFile)
 
 	addSkip := func(p string) {
 		if abs := resolveAbsForExclusion(p); abs != "" {
@@ -1710,7 +2049,7 @@ func (e *CoreEngine) computeDriftDetailed(
 			RootID:       rid,
 			AbsPath:      rAbs,
 			ExcludePaths: unmarshalStringSlice(exclJSON),
-		}, ignoreGlobs, manifestOut, true)
+		}, ignoreGlobs, manifestOut, false, false)
 		exclCache[rid] = struct {
 			patterns []string
 			skipAbs  []string
@@ -1861,7 +2200,7 @@ func (e *CoreEngine) computeDriftDetailed(
 			if err != nil || !info.IsDir() {
 				continue
 			}
-			exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, ignoreGlobs, manifestOut, true)
+			exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, ignoreGlobs, manifestOut, false, false)
 			_ = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil || path == root.AbsPath {
 					return nil

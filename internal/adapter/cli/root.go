@@ -383,7 +383,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	var discPresat, discExcludes []string
 	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discRetireRootID, discPromoPolicy, discPolicyFile, discActor string
-	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks bool
+	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks, discForce bool
 	var discMaxDepth int
 	discoverCmd := &cobra.Command{
 		Use:   "discover",
@@ -466,6 +466,7 @@ func NewRootCmd() *cobra.Command {
 				req.Role = discRole
 				req.MaxDepth = discMaxDepth
 				req.IgnoreGlobs = discExcludes
+				req.Force = discForce
 			}
 
 			resp, err := eng.Discover(cmd.Context(), req)
@@ -493,6 +494,7 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "exclude", nil, "Relative path prefixes or /** globs to exclude (for presaturate, check-drift, or register-root)")
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "ignore", nil, "Alias for --exclude")
 	discoverCmd.Flags().IntVar(&discMaxDepth, "max-depth", 5, "Max recursion depth")
+	discoverCmd.Flags().BoolVar(&discForce, "force", false, "Allow bulk mark-missing during presaturate even when a root is empty or >50% of targets disappear")
 	discoverCmd.Flags().StringVar(&discActor, "actor", "", "Caller identity for audit trail (defaults to $SIDERA_ACTOR or cli)")
 
 	// discover curate — Tier-0 curation overlay mutation for Guardian/admin/human sessions
@@ -500,7 +502,7 @@ func NewRootCmd() *cobra.Command {
 	var curateKind, curateVol, curateCanonical, curateSupersededBy, curateVerifiedAt, curateActor, curateRenameTo string
 	var curateTags, curateAliases []string
 	var curateAuthWeight float64
-	var curateMarkEnriched, curateRemove bool
+	var curateMarkEnriched, curateRemove, curateMerge, curateForce bool
 	var curateClearAliases, curateClearTags, curateClearEnriched, curateClearSuperseded bool
 	var curateClearVerified, curateClearCanonical, curateClearRole, curateClearTitle, curateClearSummary, curateClearScope bool
 	discoverCurateCmd := &cobra.Command{
@@ -562,6 +564,8 @@ func NewRootCmd() *cobra.Command {
 				ClearScope:           curateClearScope,
 				RemoveCuration:       curateRemove,
 				RenameTo:             curateRenameTo,
+				MergeCuration:        curateMerge,
+				Force:                curateForce,
 				Actor:                actor,
 			})
 			if err != nil {
@@ -598,6 +602,8 @@ func NewRootCmd() *cobra.Command {
 	discoverCurateCmd.Flags().BoolVar(&curateClearScope, "clear-scope", false, "Clear scope override")
 	discoverCurateCmd.Flags().BoolVar(&curateRemove, "remove", false, "Remove target entry from curation.yaml (works even if file is deleted)")
 	discoverCurateCmd.Flags().StringVar(&curateRenameTo, "rename-to", "", "Rename curation.yaml entry to new rel_path or root_id:rel_path")
+	discoverCurateCmd.Flags().BoolVar(&curateMerge, "merge", false, "Merge into an existing destination entry on --rename-to (keeps existing destination fields, unions aliases/tags)")
+	discoverCurateCmd.Flags().BoolVar(&curateForce, "force", false, "Overwrite an existing destination entry on --rename-to")
 	discoverCurateCmd.Flags().StringVar(&curateActor, "actor", "", "Curation actor (required unless $SIDERA_ACTOR is set; e.g. guardian-agent or a configured human_actors identity)")
 	discoverCmd.AddCommand(discoverCurateCmd)
 	rootCmd.AddCommand(discoverCmd)
@@ -1074,13 +1080,18 @@ func NewRootCmd() *cobra.Command {
 				return err
 			}
 			dbAbs, _ := config.ExpandPath(cfg.Database.Path)
+			policyErrs := eng.ValidateRootPolicies(cmd.Context())
 			docOut := map[string]any{
-				"database":      dbAbs,
-				"curation_file": eng.CurationFilePath(),
-				"health":        doc,
+				"database":       dbAbs,
+				"curation_file":  eng.CurationFilePath(),
+				"proposal_store": eng.ProposalStorePath(),
+				"health":         doc,
 			}
 			if warnings := eng.ConfigWarnings(cmd.Context()); len(warnings) > 0 {
 				docOut["warnings"] = warnings
+			}
+			if len(policyErrs) > 0 {
+				docOut["policy_errors"] = policyErrs
 			}
 			if err := printJSON(cmd, docOut); err != nil {
 				return err
@@ -1100,6 +1111,9 @@ func NewRootCmd() *cobra.Command {
 			}
 			if !cfg.Database.AllowNetworkFS && !doc.LocalDiskOK {
 				failures = append(failures, "local_disk_ok=false")
+			}
+			if len(policyErrs) > 0 {
+				return fmt.Errorf("%w: doctor policy checks failed: %s", memory.ErrInvalidInput, strings.Join(policyErrs, "; "))
 			}
 			if len(failures) > 0 {
 				return fmt.Errorf("doctor checks failed: %s", strings.Join(failures, ", "))

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
 	"gopkg.in/yaml.v3"
 )
 
@@ -88,20 +89,20 @@ func LoadQuorumPolicy(rootAbs, policyPath string) (QuorumPolicy, error) {
 	if filepath.IsAbs(policyPath) || strings.HasPrefix(policyPath, "~/") {
 		p, err := config.ExpandPath(policyPath)
 		if err != nil {
-			return QuorumPolicy{}, fmt.Errorf("expand policy_file: %w", err)
+			return QuorumPolicy{}, fmt.Errorf("%w: expand policy_file: %v", memory.ErrInvalidInput, err)
 		}
 		absPath = p
 	} else {
 		p, err := confinedPath(rootAbs, policyPath, false)
 		if err != nil {
-			return QuorumPolicy{}, fmt.Errorf("resolve policy_file %q under root: %w", policyPath, err)
+			return QuorumPolicy{}, fmt.Errorf("%w: resolve policy_file %q under root: %v", memory.ErrInvalidInput, policyPath, err)
 		}
 		absPath = p
 	}
 
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
-		return QuorumPolicy{}, fmt.Errorf("read policy_file %q: %w", absPath, err)
+		return QuorumPolicy{}, fmt.Errorf("%w: read policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
 	}
 
 	yamlBytes := extractYAMLOrFrontmatter(raw)
@@ -110,12 +111,12 @@ func LoadQuorumPolicy(rootAbs, policyPath string) (QuorumPolicy, error) {
 		dec := yaml.NewDecoder(bytes.NewReader(yamlBytes))
 		dec.KnownFields(true)
 		if err := dec.Decode(&pol); err != nil && !errors.Is(err, io.EOF) {
-			return QuorumPolicy{}, fmt.Errorf("parse policy_file %q: %w", absPath, err)
+			return QuorumPolicy{}, fmt.Errorf("%w: parse policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
 		}
 	}
 	normalizePolicy(&pol)
 	if err := validatePolicy(pol); err != nil {
-		return QuorumPolicy{}, fmt.Errorf("invalid policy_file %q: %w", absPath, err)
+		return QuorumPolicy{}, fmt.Errorf("%w: invalid policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
 	}
 	return pol, nil
 }

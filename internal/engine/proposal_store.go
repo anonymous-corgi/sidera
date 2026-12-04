@@ -534,10 +534,6 @@ func (e *CoreEngine) loadSnapshotMirrorForRev(proposalID string, patchRev int) (
 	return e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json"))
 }
 
-func (e *CoreEngine) loadSnapshotMirror(proposalID string) (*fileSnapshotDisk, error) {
-	return e.loadSnapshotMirrorForRev(proposalID, 0)
-}
-
 // retryPendingWriteBacks repairs terminal proposal statuses whose Markdown
 // mirror lagged behind local SQLite (#106), independent of quorum_live_apply.
 func (e *CoreEngine) retryPendingWriteBacks(ctx context.Context, proposalIDs []string) (repaired int, warnings []string) {

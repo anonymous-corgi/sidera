@@ -246,6 +246,10 @@ func Load(path string) (Config, error) {
 		} else {
 			cfg.LoadedFrom = expanded
 		}
+		// #139: Resolve relative paths declared in memory.yaml against the config
+		// file's directory so running sidera from another CWD never reads or writes
+		// a second database, curation overlay, proposal store, or policy file.
+		resolveConfigRelativePaths(&cfg, filepath.Dir(cfg.LoadedFrom))
 	}
 
 	if envDB := os.Getenv("SIDERA_DB"); envDB != "" {
@@ -257,6 +261,58 @@ func Load(path string) (Config, error) {
 
 	normalize(&cfg)
 	return cfg, nil
+}
+
+func resolveRelativePath(baseDir, raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == ":memory:" || strings.HasPrefix(p, "file:") || filepath.IsAbs(p) || p == "~" || strings.HasPrefix(p, "~/") {
+		return raw
+	}
+	return filepath.Clean(filepath.Join(baseDir, p))
+}
+
+func resolveConfigRelativePaths(cfg *Config, cfgDir string) {
+	if strings.TrimSpace(cfgDir) == "" {
+		return
+	}
+	cfg.Database.Path = resolveRelativePath(cfgDir, cfg.Database.Path)
+	cfg.Curation.File = resolveRelativePath(cfgDir, cfg.Curation.File)
+	cfg.ProposalStore.Dir = resolveRelativePath(cfgDir, cfg.ProposalStore.Dir)
+	cfg.ProposalStore.ManifestPath = resolveRelativePath(cfgDir, cfg.ProposalStore.ManifestPath)
+
+	resolveRoot := func(r *RootConfig) {
+		r.Path = resolveRelativePath(cfgDir, r.Path)
+		pf := strings.TrimSpace(r.PolicyFile)
+		if pf == "" || filepath.IsAbs(pf) || pf == "~" || strings.HasPrefix(pf, "~/") {
+			return
+		}
+		// Explicit ./ or ../ relative paths in memory.yaml always anchor to cfgDir (#139b).
+		if strings.HasPrefix(pf, "./") || strings.HasPrefix(pf, "../") || pf == ".." {
+			r.PolicyFile = filepath.Clean(filepath.Join(cfgDir, pf))
+			return
+		}
+		// Plain relative names (e.g. "policy.yaml"): prefer cfgDir if present there,
+		// else keep root-relative if present inside the root directory, else anchor to cfgDir.
+		cfgCand := filepath.Clean(filepath.Join(cfgDir, pf))
+		if _, err := os.Stat(cfgCand); err == nil {
+			r.PolicyFile = cfgCand
+			return
+		}
+		if r.Path != "" {
+			if rootExp, err := ExpandPath(r.Path); err == nil {
+				if _, err := os.Stat(filepath.Join(rootExp, pf)); err == nil {
+					return
+				}
+			}
+		}
+		r.PolicyFile = cfgCand
+	}
+	for i := range cfg.ScanRoots {
+		resolveRoot(&cfg.ScanRoots[i])
+	}
+	for i := range cfg.WriteRoots {
+		resolveRoot(&cfg.WriteRoots[i])
+	}
 }
 
 func normalize(cfg *Config) {

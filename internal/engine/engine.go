@@ -103,6 +103,36 @@ func (e *CoreEngine) attachConfigMeta(meta map[string]any) map[string]any {
 	return meta
 }
 
+// ProposalStorePath returns the resolved proposal_store directory (empty if disabled).
+func (e *CoreEngine) ProposalStorePath() string {
+	dir := strings.TrimSpace(e.cfg.ProposalStore.Dir)
+	if dir == "" {
+		return ""
+	}
+	if exp, err := config.ExpandPath(dir); err == nil {
+		return exp
+	}
+	return dir
+}
+
+// ValidateRootPolicies loads and validates every active root's policy_file (#139, #153).
+func (e *CoreEngine) ValidateRootPolicies(ctx context.Context) []string {
+	var errs []string
+	sr, wr, err := e.listRoots(ctx, false)
+	if err != nil {
+		return []string{fmt.Sprintf("list active roots: %v", err)}
+	}
+	for _, r := range append(sr, wr...) {
+		if strings.TrimSpace(r.PolicyFile) == "" {
+			continue
+		}
+		if _, perr := LoadQuorumPolicy(r.AbsPath, r.PolicyFile); perr != nil {
+			errs = append(errs, fmt.Sprintf("root %q policy_file %q: %v", r.RootID, r.PolicyFile, perr))
+		}
+	}
+	return errs
+}
+
 // ConfigWarnings returns actionable startup/diagnostic warnings about the
 // active configuration (e.g. a guardian root configured without governance.human_actors, #136).
 func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
@@ -122,6 +152,11 @@ func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
 	}
 	if hasGuardian && len(e.cfg.Governance.HumanActors) == 0 {
 		warnings = append(warnings, "guardian root configured without governance.human_actors; Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
+	}
+	if curPath := e.CurationFilePath(); curPath != "" {
+		if _, _, err := e.loadCurationOverlayWithAnomalies(); err != nil {
+			warnings = append(warnings, fmt.Sprintf("curation overlay %q failed to parse: %v", curPath, err))
+		}
 	}
 	return warnings
 }

@@ -428,6 +428,7 @@ type DiscoverRequest struct {
 	ClearScope           bool           `json:"clear_scope,omitempty" jsonschema:"Curation: explicitly clear scope override"`
 	RemoveCuration       bool           `json:"remove_curation,omitempty" jsonschema:"Curation: remove target's entry from curation.yaml (works even if file is deleted)"`
 	RenameTo             string         `json:"rename_to,omitempty" jsonschema:"Curation: move target's curation.yaml entry to new rel_path or root_id:rel_path"`
+	MergeCuration        bool           `json:"merge_curation,omitempty" jsonschema:"Curation: merge into an existing destination entry on rename_curation instead of failing with conflict"`
 	Source           *SourceSpec    `json:"source,omitempty" jsonschema:"External/self-managed table definition for register_source/update_source"`
 	SourceID         string         `json:"source_id,omitempty" jsonschema:"Source ID for mark_source_dormant or retire_source"`
 	Force            bool           `json:"force,omitempty" jsonschema:"Bypass reuse-first duplicate guard on register_source"`
