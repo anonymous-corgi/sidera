@@ -1030,14 +1030,18 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		patchSHA = canonicalPatchSHA(formatted)
 	}
 
-	// #58 & P0-a/b: Validate exclusions and policy rules at propose time so
-	// excluded/internal paths, unmatched default-deny guardian paths, or unknown
-	// risk classes fail loudly instead of silently entering pending state.
+	// #58 & P0-a/b + symlink defense: Validate confinement, symlink resolution,
+	// exclusions, and dual-path policy rules at propose time so excluded/internal
+	// paths, intra-root symlink escapes, or unmatched default-deny guardian paths
+	// fail loudly instead of entering pending state.
 	if targetRoot != nil {
-		if confined, cerr := confinedPath(targetRoot.AbsPath, targetRelPath, true); cerr == nil {
-			if xerr := e.checkRootWriteExclusion(*targetRoot, targetRelPath, confined, targetRoot.PromotionPolicy == "guardian"); xerr != nil {
-				return memory.ReflectResponse{}, xerr
-			}
+		confined, resolvedRel, hasSymlink, cerr := confinedPathWithRel(targetRoot.AbsPath, targetRelPath, true)
+		if cerr != nil {
+			return memory.ReflectResponse{}, cerr
+		}
+		rejectSymlink := targetRoot.PromotionPolicy == "guardian"
+		if xerr := e.checkRootWriteExclusion(*targetRoot, targetRelPath, resolvedRel, confined, hasSymlink, targetRoot.PromotionPolicy == "guardian", rejectSymlink); xerr != nil {
+			return memory.ReflectResponse{}, xerr
 		}
 		if targetRoot.PromotionPolicy == "quorum" || targetRoot.PromotionPolicy == "guardian" || targetRoot.PolicyFile != "" {
 			pol, perr := LoadQuorumPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
@@ -1045,7 +1049,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", targetRoot.RootID, perr)
 			}
 			defaultDeny := targetRoot.PromotionPolicy == "guardian"
-			if _, rerr := pol.ResolveRuleForChangeStrict(targetRelPath, d.RiskClass, d.ChangeKind, defaultDeny); rerr != nil {
+			if _, rerr := pol.ResolveRuleForDualPaths(targetRelPath, resolvedRel, d.RiskClass, d.ChangeKind, defaultDeny); rerr != nil {
 				return memory.ReflectResponse{}, rerr
 			}
 		}

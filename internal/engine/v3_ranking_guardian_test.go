@@ -761,3 +761,199 @@ func TestV3OpusProbeUnprotectedPathsRefused(t *testing.T) {
 		t.Fatalf("expected guardian_live_apply=false to block live write, got err=%v", err)
 	}
 }
+
+// TestV3OpusProbeSymlinkEscapeRefused permanently blocks Opus Round 4's
+// intra-root symlink escape probes:
+//   1. dir symlink skills/proj -> ../projects targeting projects/sidera/internal/engine/resolve.go
+//   2. dir symlink skills/rl -> ../rules targeting rules/workflow.md (Tier 2)
+//   3. file symlink skills/demo/file-link.md -> ../../projects/sidera/internal/engine/resolve.go
+//   4. dangling leaf symlink skills/demo/dangling.md -> ../../rules/new-rule.md
+// Verified at propose, approve (incl. direct DB bypass), and snapshot revert.
+func TestV3OpusProbeSymlinkEscapeRefused(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "agentic")
+
+	localPolicy := filepath.Join("testdata", "guardian-policy-local.yaml")
+	if liveDir := os.Getenv("SIDERA_LIVE_POLICY_DIR"); liveDir != "" {
+		localPolicy = filepath.Join(liveDir, "guardian-policy-local.yaml")
+	}
+	absLocalPolicy, err := filepath.Abs(localPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile := func(rel, content string) string {
+		p := filepath.Join(rootDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return sha256Hex([]byte(content))
+	}
+
+	origCode := "package engine\nline1\n"
+	origRule := "# Workflow\nline1\n"
+	codeSHA := writeFile("projects/sidera/internal/engine/resolve.go", origCode)
+	ruleSHA := writeFile("rules/workflow.md", origRule)
+	_ = os.MkdirAll(filepath.Join(rootDir, "skills", "demo"), 0o755)
+
+	// Create the 4 intra-root symlinks.
+	if err := os.Symlink("../projects", filepath.Join(rootDir, "skills", "proj")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../rules", filepath.Join(rootDir, "skills", "rl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../projects/sidera/internal/engine/resolve.go", filepath.Join(rootDir, "skills", "demo", "file-link.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../rules/new-rule.md", filepath.Join(rootDir, "skills", "demo", "dangling.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(rootDir, "sidera", "memory.db")
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.WriteRoots = []config.RootConfig{
+		{
+			ID:              "agentic-local",
+			Path:            rootDir,
+			AccessMode:      "read_write",
+			DefaultRole:     "knowledge",
+			PromotionPolicy: "guardian",
+			PolicyFile:      absLocalPolicy,
+			ExcludePaths:    []string{"sidera/**", "projects/**"},
+		},
+	}
+
+	eng, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	cases := []struct {
+		name       string
+		rel        string
+		changeKind string
+		baseSHA    string
+		patch      string
+	}{
+		{
+			name:       "dir-symlink-to-projects",
+			rel:        "skills/proj/sidera/internal/engine/resolve.go",
+			changeKind: "modify",
+			baseSHA:    codeSHA,
+			patch:      "--- a/skills/proj/sidera/internal/engine/resolve.go\n+++ b/skills/proj/sidera/internal/engine/resolve.go\n@@ -1,2 +1,2 @@\n package engine\n-line1\n+pwned\n",
+		},
+		{
+			name:       "dir-symlink-to-rules",
+			rel:        "skills/rl/workflow.md",
+			changeKind: "modify",
+			baseSHA:    ruleSHA,
+			patch:      "--- a/skills/rl/workflow.md\n+++ b/skills/rl/workflow.md\n@@ -1,2 +1,2 @@\n # Workflow\n-line1\n+pwned\n",
+		},
+		{
+			name:       "file-symlink-to-code",
+			rel:        "skills/demo/file-link.md",
+			changeKind: "modify",
+			baseSHA:    codeSHA,
+			patch:      "--- a/skills/demo/file-link.md\n+++ b/skills/demo/file-link.md\n@@ -1,2 +1,2 @@\n package engine\n-line1\n+pwned\n",
+		},
+		{
+			name:       "dangling-symlink-to-rules",
+			rel:        "skills/demo/dangling.md",
+			changeKind: "add",
+			baseSHA:    "",
+			patch:      "--- /dev/null\n+++ b/skills/demo/dangling.md\n@@ -0,0 +1,2 @@\n+# New Rule\n+pwned\n",
+		},
+	}
+
+	for _, tc := range cases {
+		// 1. Propose MUST reject symlink path on guardian root.
+		if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode:  "propose",
+			Actor: "worker-session",
+			Proposal: &memory.ProposalDraft{
+				Kind:       "file_patch",
+				ChangeKind: tc.changeKind,
+				TargetRef:  "agentic-local:" + tc.rel,
+				BaseSHA:    tc.baseSHA,
+				Summary:    tc.name,
+				Rationale:  "symlink escape probe",
+				Patch:      tc.patch,
+			},
+		}); err == nil {
+			t.Fatalf("SYMLINK BREACH (%s): Reflect(propose) accepted symlink target %q", tc.name, tc.rel)
+		}
+
+		// 2. Direct DB-injected proposal bypassing propose MUST STILL be rejected by Resolve!
+		directID := "prop_sym_" + tc.name
+		_, ierr := eng.handles.RW.ExecContext(ctx, `
+			INSERT INTO proposals (
+				proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
+				base_sha, patch_rev, patch_sha, signature, summary, rationale,
+				payload_json, evidence_ids_json, discussion_json, status, created_by, created_at
+			) VALUES (?, 'file_patch', ?, 'skill_update', 'test', ?, ?, ?, 1, '', 'sig', ?, 'probe', ?, '[]', '[]', 'pending', 'worker-session', ?)`,
+			directID, tc.changeKind, "agentic-local:"+tc.rel, tc.rel, tc.baseSHA, tc.name,
+			marshalJSONString(map[string]any{"patch": tc.patch}, "{}"), eng.nowRFC3339(),
+		)
+		if ierr != nil {
+			t.Fatalf("seed direct symlink proposal (%s): %v", tc.name, ierr)
+		}
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: directID,
+			Decision:   "approve",
+			ApplyWrite: true,
+			Actor:      "guardian-agent",
+		}); err == nil {
+			t.Fatalf("SYMLINK BREACH (%s): Resolve(approve) overwrote through symlink %q", tc.name, tc.rel)
+		}
+	}
+
+	// 3. Snapshot revert MUST also refuse if target path was swapped to a symlink post-apply!
+	cleanRel := "skills/demo/clean.md"
+	cleanSHA := writeFile(cleanRel, "# Clean\nline1\n")
+	cleanPatch := "--- a/" + cleanRel + "\n+++ b/" + cleanRel + "\n@@ -1,2 +1,2 @@\n # Clean\n-line1\n+line2\n"
+	p, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode:  "propose",
+		Actor: "worker-session",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "agentic-local:" + cleanRel,
+			BaseSHA: cleanSHA, Summary: "legit", Rationale: "legit", Patch: cleanPatch,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: p.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "guardian-agent",
+	})
+	if err != nil || res.Status != "applied" {
+		t.Fatalf("expected clean apply to succeed, got err=%v res=%+v", err, res)
+	}
+	// Replace clean.md with a symlink pointing to rules/workflow.md and attempt forced revert.
+	_ = os.Remove(filepath.Join(rootDir, cleanRel))
+	if err := os.Symlink("../../rules/workflow.md", filepath.Join(rootDir, cleanRel)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: p.Proposal.ProposalID, Decision: "revert", Force: true, Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("SYMLINK BREACH (revert): Resolve(revert) wrote through symlink into rules/workflow.md")
+	}
+
+	// Confirm every protected target on disk is 100% untouched.
+	if b, _ := os.ReadFile(filepath.Join(rootDir, "projects/sidera/internal/engine/resolve.go")); string(b) != origCode {
+		t.Fatalf("resolve.go was modified: %q", string(b))
+	}
+	if b, _ := os.ReadFile(filepath.Join(rootDir, "rules/workflow.md")); string(b) != origRule {
+		t.Fatalf("rules/workflow.md was modified: %q", string(b))
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, "rules/new-rule.md")); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink created rules/new-rule.md!")
+	}
+}

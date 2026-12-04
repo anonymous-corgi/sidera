@@ -994,11 +994,22 @@ func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlob
 	return patterns, skipAbs
 }
 
-// checkRootWriteExclusion enforces P0-a: refuses writes to any path excluded by
-// root.ExcludePaths or pointing to Sidera's own control plane (DB files,
+// checkRootWriteExclusion enforces P0-a + symlink escape defense: refuses writes
+// if EITHER lexicalRel or symlink-resolved resolvedRel is excluded by
+// root.ExcludePaths or points to Sidera's own control plane (DB files,
 // memory.yaml, curation.yaml, proposal_store, and optionally policy_file).
-func (e *CoreEngine) checkRootWriteExclusion(root memory.RootEntry, relPath, confinedAbs string, blockPolicyFile bool) error {
-	relSlash := cleanRelPath(relPath)
+// When rejectSymlink is true (enforced on guardian roots), ANY symlink component
+// along the path (dir symlink, file symlink, or dangling leaf symlink) is hard-refused.
+func (e *CoreEngine) checkRootWriteExclusion(root memory.RootEntry, lexicalRel, resolvedRel, confinedAbs string, hasSymlink, blockPolicyFile, rejectSymlink bool) error {
+	lexSlash := cleanRelPath(lexicalRel)
+	resSlash := cleanRelPath(resolvedRel)
+	if resSlash == "" || resSlash == "." {
+		resSlash = lexSlash
+	}
+	if rejectSymlink && (hasSymlink || lexSlash != resSlash) {
+		return fmt.Errorf("refusing write through symlink path %q (resolves to %q) under root %q", lexSlash, resSlash, root.RootID)
+	}
+
 	patterns, skipAbs := e.effectiveExclusionsForRoot(root, nil, "")
 
 	addSkip := func(p string) {
@@ -1028,8 +1039,9 @@ func (e *CoreEngine) checkRootWriteExclusion(root memory.RootEntry, relPath, con
 		}
 	}
 
-	if isPathExcluded(confinedAbs, relSlash, false, patterns, skipAbs) {
-		return fmt.Errorf("refusing write to excluded or Sidera-internal path %q under root %q", relSlash, root.RootID)
+	if isPathExcluded(confinedAbs, lexSlash, false, patterns, skipAbs) ||
+		isPathExcluded(confinedAbs, resSlash, false, patterns, skipAbs) {
+		return fmt.Errorf("refusing write to excluded or Sidera-internal path %q (resolved %q) under root %q", lexSlash, resSlash, root.RootID)
 	}
 	return nil
 }
@@ -1616,15 +1628,24 @@ func resolveRootPath(raw string) (string, error) {
 }
 
 func confinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
+	targetReal, _, _, err := confinedPathWithRel(rootAbs, relPath, allowMissing)
+	return targetReal, err
+}
+
+// confinedPathWithRel verifies that relPath stays inside rootAbs after resolving
+// symlinks AND returns (targetReal, resolvedRel, hasSymlink). It inspects every
+// path component with Lstat so dir symlinks, file symlinks, and dangling leaf
+// symlinks are all detected even when they point inside the same root.
+func confinedPathWithRel(rootAbs, relPath string, allowMissing bool) (string, string, bool, error) {
 	if strings.TrimSpace(relPath) == "" {
-		return "", fmt.Errorf("empty rel_path")
+		return "", "", false, fmt.Errorf("empty rel_path")
 	}
 	if filepath.IsAbs(relPath) {
-		return "", fmt.Errorf("rel_path %q must be relative", relPath)
+		return "", "", false, fmt.Errorf("rel_path %q must be relative", relPath)
 	}
 	cleaned := filepath.Clean(relPath)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("path traversal rejected: %q", relPath)
+		return "", "", false, fmt.Errorf("path traversal rejected: %q", relPath)
 	}
 
 	rootReal, err := filepath.EvalSymlinks(rootAbs)
@@ -1632,44 +1653,94 @@ func confinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
 		if allowMissing && errors.Is(err, os.ErrNotExist) {
 			rootReal = filepath.Clean(rootAbs)
 		} else {
-			return "", fmt.Errorf("resolve root %q: %w", rootAbs, err)
+			return "", "", false, fmt.Errorf("resolve root %q: %w", rootAbs, err)
 		}
 	}
 	rootReal = filepath.Clean(rootReal)
+
+	// Walk each component from rootReal downward with Lstat to detect ANY symlink
+	// component (including dangling leaf symlinks).
+	hasSymlink := false
+	walkCur := rootReal
+	for _, seg := range strings.Split(filepath.ToSlash(cleaned), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		walkCur = filepath.Join(walkCur, seg)
+		fi, lerr := os.Lstat(walkCur)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				break
+			}
+			return "", "", false, fmt.Errorf("lstat %q: %w", walkCur, lerr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hasSymlink = true
+			break
+		}
+	}
 
 	joined := filepath.Join(rootReal, cleaned)
 
 	targetReal, err := filepath.EvalSymlinks(joined)
 	if err != nil {
 		if !allowMissing || !errors.Is(err, os.ErrNotExist) {
-			return "", err
+			return "", "", hasSymlink, err
 		}
-		cur := filepath.Dir(joined)
-		var tail []string
-		tail = append(tail, filepath.Base(joined))
-		for {
-			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
-				parts := append([]string{resolved}, reverseStrings(tail)...)
-				targetReal = filepath.Clean(filepath.Join(parts...))
-				break
+		// If the leaf itself is a dangling symlink, resolve its link target cleanly
+		// so resolvedRel reflects the real destination (and catches cross-tier escapes).
+		if fi, lerr := os.Lstat(joined); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			hasSymlink = true
+			if linkDest, rerr := os.Readlink(joined); rerr == nil {
+				if !filepath.IsAbs(linkDest) {
+					linkDest = filepath.Join(filepath.Dir(joined), linkDest)
+				}
+				linkDest = filepath.Clean(linkDest)
+				if realDest, eerr := resolveDeepestExisting(linkDest); eerr == nil {
+					targetReal = realDest
+				} else {
+					targetReal = linkDest
+				}
 			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				return "", fmt.Errorf("cannot resolve ancestor for %q", relPath)
+		}
+		if targetReal == "" {
+			resolved, rerr := resolveDeepestExisting(joined)
+			if rerr != nil {
+				return "", "", hasSymlink, fmt.Errorf("cannot resolve ancestor for %q: %w", relPath, rerr)
 			}
-			tail = append(tail, filepath.Base(cur))
-			cur = parent
+			targetReal = resolved
 		}
 	}
 
 	relCheck, err := filepath.Rel(rootReal, targetReal)
 	if err != nil {
-		return "", fmt.Errorf("path confinement check failed: %w", err)
+		return "", "", hasSymlink, fmt.Errorf("path confinement check failed: %w", err)
 	}
 	if relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("path %q escapes root %q via symlink or traversal", relPath, rootAbs)
+		return "", "", hasSymlink, fmt.Errorf("path %q escapes root %q via symlink or traversal", relPath, rootAbs)
 	}
-	return targetReal, nil
+	resolvedRel := cleanRelPath(relCheck)
+	if resolvedRel != cleanRelPath(cleaned) {
+		hasSymlink = true
+	}
+	return targetReal, resolvedRel, hasSymlink, nil
+}
+
+func resolveDeepestExisting(joined string) (string, error) {
+	cur := filepath.Dir(joined)
+	tail := []string{filepath.Base(joined)}
+	for {
+		if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+			parts := append([]string{resolved}, reverseStrings(tail)...)
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("cannot resolve ancestor")
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func reverseStrings(in []string) []string {

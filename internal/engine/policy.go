@@ -229,6 +229,57 @@ func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind st
 	return p.ResolveRuleForChangeStrict(relPath, declaredClass, changeKind, false)
 }
 
+// ResolveRuleForDualPaths evaluates policy rules against BOTH lexicalRel and
+// symlink-resolved resolvedRel, returning an error if EITHER is denied and
+// merging component-wise strictest limits if both match (if either is
+// Protected/HumanOnly, the merged rule is Protected/HumanOnly).
+func (p QuorumPolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, declaredClass, changeKind string, defaultDeny bool) (EffectiveRule, error) {
+	lexRule, err := p.ResolveRuleForChangeStrict(lexicalRel, declaredClass, changeKind, defaultDeny)
+	if err != nil {
+		return EffectiveRule{}, err
+	}
+	resNorm := cleanRelPath(resolvedRel)
+	lexNorm := cleanRelPath(lexicalRel)
+	if resNorm == "" || resNorm == "." || resNorm == lexNorm {
+		return lexRule, nil
+	}
+	resRule, err := p.ResolveRuleForChangeStrict(resNorm, declaredClass, changeKind, defaultDeny)
+	if err != nil {
+		return EffectiveRule{}, fmt.Errorf("resolved path %q: %w", resNorm, err)
+	}
+	if lexRule.Protected || resRule.Protected {
+		return EffectiveRule{
+			RiskClass: declaredClass,
+			HumanOnly: true,
+			Protected: true,
+		}, nil
+	}
+	merged := lexRule
+	merged.HumanOnly = merged.HumanOnly || resRule.HumanOnly
+	if resRule.Quorum > merged.Quorum {
+		merged.Quorum = resRule.Quorum
+	}
+	if resRule.RequireVerified > merged.RequireVerified {
+		merged.RequireVerified = resRule.RequireVerified
+	}
+	if resRule.CooldownDays > merged.CooldownDays {
+		merged.CooldownDays = resRule.CooldownDays
+	}
+	if resRule.MaxDiffLines > 0 && (merged.MaxDiffLines == 0 || resRule.MaxDiffLines < merged.MaxDiffLines) {
+		merged.MaxDiffLines = resRule.MaxDiffLines
+	}
+	if resRule.MaxAddedLines > 0 && (merged.MaxAddedLines == 0 || resRule.MaxAddedLines < merged.MaxAddedLines) {
+		merged.MaxAddedLines = resRule.MaxAddedLines
+	}
+	if resRule.MaxRemovedLines > 0 && (merged.MaxRemovedLines == 0 || resRule.MaxRemovedLines < merged.MaxRemovedLines) {
+		merged.MaxRemovedLines = resRule.MaxRemovedLines
+	}
+	if resRule.MinDistinctTaskTypes > merged.MinDistinctTaskTypes {
+		merged.MinDistinctTaskTypes = resRule.MinDistinctTaskTypes
+	}
+	return merged, nil
+}
+
 // ResolveRuleForChangeStrict evaluates policy rules with optional default-deny
 // enforcement (used on promotion_policy: guardian roots). When defaultDeny is
 // true, relPath MUST match at least one path_rule; a proposer-declared

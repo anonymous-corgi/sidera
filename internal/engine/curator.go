@@ -247,9 +247,26 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		pd = &ParsedDiff{IsDelete: true}
 	}
 
-	// 2. Resolve component-wise strictest effective rule across declared risk_class,
-	//    matching path_rules, and derived change_kind floors (e.g. delete floor).
-	rule, err := pol.ResolveRuleForChange(relPath, prop.RiskClass, effectiveKind)
+	// 2. Verify path confinement, symlink resolution, and root write exclusions
+	//    BEFORE resolving policy so intra-root symlinks cannot smuggle writes
+	//    across policy tiers or into excluded paths.
+	confined, resolvedRel, hasSymlink, err := confinedPathWithRel(root.AbsPath, relPath, true)
+	if err != nil {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{fmt.Sprintf("path_confinement: %v", err)}
+		out.Reason = err.Error()
+		return out, ""
+	}
+	if xerr := e.checkRootWriteExclusion(root, relPath, resolvedRel, confined, hasSymlink, false, root.PromotionPolicy == "guardian"); xerr != nil {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{fmt.Sprintf("excluded_path: %v", xerr)}
+		out.Reason = xerr.Error()
+		return out, ""
+	}
+
+	// 3. Resolve component-wise strictest effective rule across BOTH lexical and
+	//    symlink-resolved paths, declared risk_class, and derived change_kind floors.
+	rule, err := pol.ResolveRuleForDualPaths(relPath, resolvedRel, prop.RiskClass, effectiveKind, root.PromotionPolicy == "guardian")
 	if err != nil {
 		out.Status = "skipped"
 		out.Reason = err.Error()
@@ -304,21 +321,8 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		return out, ""
 	}
 
-	// Verify path confinement and read target file early so hunkless deletes
-	// count actual target lines against max_removed_lines / max_diff_lines (#29).
-	confined, err := confinedPath(root.AbsPath, relPath, true)
-	if err != nil {
-		out.Status = "lint_failed"
-		out.LintIssues = []string{fmt.Sprintf("path_confinement: %v", err)}
-		out.Reason = err.Error()
-		return out, ""
-	}
-	if xerr := e.checkRootWriteExclusion(root, relPath, confined, false); xerr != nil {
-		out.Status = "lint_failed"
-		out.LintIssues = []string{fmt.Sprintf("excluded_path: %v", xerr)}
-		out.Reason = xerr.Error()
-		return out, ""
-	}
+	// Read target file early so hunkless deletes count actual target lines
+	// against max_removed_lines / max_diff_lines (#29).
 	targetKey := root.RootID + ":" + relPath
 	var curBytes []byte
 	var existed bool

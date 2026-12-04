@@ -156,18 +156,19 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, fmt.Errorf("refusing to write into scan_only root %q (%s); configure a write_target or read_write root", root.RootID, root.AbsPath)
 	}
 
-	confined, err := confinedPath(root.AbsPath, relPath, true)
+	confined, resolvedRel, hasSymlink, err := confinedPathWithRel(root.AbsPath, relPath, true)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
 
-	// P0-a: Hard-refuse writes to any path excluded by root.ExcludePaths or Sidera's
-	// own control plane (DB files, memory.yaml, curation.yaml, proposal_store, and
-	// policy_file for non-human/guardian actors).
+	// P0-a + symlink defense: Hard-refuse writes to any path excluded by
+	// root.ExcludePaths (lexical OR symlink-resolved), Sidera's own control plane,
+	// or any symlink component on guardian roots.
 	blockPolicy := isGuardianActor(actor) || !req.AllowProtected
-	if xerr := e.checkRootWriteExclusion(root, relPath, confined, blockPolicy); xerr != nil {
+	rejectSymlink := root.PromotionPolicy == "guardian"
+	if xerr := e.checkRootWriteExclusion(root, relPath, resolvedRel, confined, hasSymlink, blockPolicy, rejectSymlink); xerr != nil {
 		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, actor,
-			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath},
+			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "has_symlink": hasSymlink},
 			map[string]any{"reason": xerr.Error()},
 		)
 		return memory.ResolveResponse{}, xerr
@@ -218,18 +219,18 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 	}
 
 	// On quorum and guardian roots (or any root declaring a policy_file), enforce
-	// declarative path_rules (default-deny on guardian roots, P0-b), protected/human_only
-	// guard, deterministic lint, and base_sha.
+	// declarative path_rules on BOTH lexical and symlink-resolved rel paths
+	// (default-deny on guardian roots, P0-b), protected/human_only guard, lint, and base_sha.
 	if root.PromotionPolicy == "quorum" || root.PromotionPolicy == "guardian" || root.PolicyFile != "" {
 		pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
 		if perr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("load policy for root %q: %w", root.RootID, perr)
 		}
 		defaultDeny := root.PromotionPolicy == "guardian"
-		rule, rerr := pol.ResolveRuleForChangeStrict(relPath, prop.RiskClass, effectiveKind, defaultDeny)
+		rule, rerr := pol.ResolveRuleForDualPaths(relPath, resolvedRel, prop.RiskClass, effectiveKind, defaultDeny)
 		if rerr != nil {
 			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_policy", "proposal", prop.ProposalID, actor,
-				map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "risk_class": prop.RiskClass},
+				map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "risk_class": prop.RiskClass},
 				map[string]any{"reason": rerr.Error()},
 			)
 			return memory.ResolveResponse{}, rerr
@@ -461,6 +462,27 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		}
 	}
 
+	// TOCTOU symlink + exclusion re-check right before writing/deleting disk.
+	reConfined, reResolvedRel, reHasSymlink, reErr := confinedPathWithRel(root.AbsPath, relPath, true)
+	if reErr != nil {
+		if mirrorPath != "" {
+			_ = os.Remove(mirrorPath)
+		}
+		return "", reErr
+	}
+	if reConfined != confined {
+		if mirrorPath != "" {
+			_ = os.Remove(mirrorPath)
+		}
+		return "", fmt.Errorf("refusing write: target path %q resolved differently before write (%q -> %q)", relPath, confined, reConfined)
+	}
+	if xerr := e.checkRootWriteExclusion(root, relPath, reResolvedRel, reConfined, reHasSymlink, isGuardianActor(actor), root.PromotionPolicy == "guardian"); xerr != nil {
+		if mirrorPath != "" {
+			_ = os.Remove(mirrorPath)
+		}
+		return "", xerr
+	}
+
 	// #33: Re-check target file right before mutating disk so a concurrent external
 	// edit (or accidental second writer) triggers needs_rebase instead of silent overwrite.
 	latestBytes, lrerr := os.ReadFile(confined)
@@ -679,21 +701,30 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	if root.AccessMode == "scan_only" {
 		return memory.ResolveResponse{}, fmt.Errorf("refusing to revert inside scan_only root %q", root.RootID)
 	}
-	confined, err := confinedPath(root.AbsPath, relPath, true)
+	confined, resolvedRel, hasSymlink, err := confinedPathWithRel(root.AbsPath, relPath, true)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
 
-	// P0-a: Hard-refuse writes to any path excluded by root.ExcludePaths or Sidera's
-	// own control plane (DB files, memory.yaml, curation.yaml, proposal_store, and
-	// policy_file for non-human/guardian actors).
+	// P0-a + symlink defense: Hard-refuse writes to any path excluded by
+	// root.ExcludePaths (lexical OR symlink-resolved), Sidera's own control plane,
+	// or any symlink component on guardian roots.
 	blockPolicy := isGuardianActor(actor) || !req.AllowProtected
-	if xerr := e.checkRootWriteExclusion(root, relPath, confined, blockPolicy); xerr != nil {
+	rejectSymlink := root.PromotionPolicy == "guardian"
+	if xerr := e.checkRootWriteExclusion(root, relPath, resolvedRel, confined, hasSymlink, blockPolicy, rejectSymlink); xerr != nil {
 		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, actor,
-			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath},
+			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "has_symlink": hasSymlink},
 			map[string]any{"reason": xerr.Error()},
 		)
 		return memory.ResolveResponse{}, xerr
+	}
+	if hasSymlink && (root.PromotionPolicy == "quorum" || root.PolicyFile != "") {
+		if pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile); perr == nil {
+			rule, rerr := pol.ResolveRuleForDualPaths(relPath, resolvedRel, prop.RiskClass, "modify", root.PromotionPolicy == "guardian")
+			if rerr != nil || ((rule.Protected || rule.HumanOnly) && !req.AllowProtected) {
+				return memory.ResolveResponse{}, fmt.Errorf("refusing revert through symlink %q -> %q into protected/disallowed policy path", relPath, resolvedRel)
+			}
+		}
 	}
 
 	// Inspect current file state to verify post_sha and capture a pre-revert safety snapshot.
