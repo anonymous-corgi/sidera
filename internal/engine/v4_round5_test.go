@@ -352,6 +352,9 @@ func TestRound5_158_CurationFullExportLegacyDefaultAndMissingParentDir(t *testin
 	_ = os.MkdirAll(wsDir, 0o755)
 	_ = os.WriteFile(filepath.Join(wsDir, "a.md"), []byte("# A\nPlain doc content.\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(wsDir, "b.md"), []byte("# B\nUncurated sibling doc.\n"), 0o644)
+	// Also include an uncurated version family so export must NOT export auto-computed superseded_heuristic!
+	_ = os.WriteFile(filepath.Join(wsDir, "plan-v1.md"), []byte("# Plan V1\nOld version.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "plan-v2.md"), []byte("# Plan V2\nNew version.\n"), 0o644)
 
 	// (a) Full-column export when curation.yaml vanishes: role, title, tags, knowledge_kind, volatility preserved!
 	cfg := config.Default()

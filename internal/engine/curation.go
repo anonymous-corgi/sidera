@@ -416,7 +416,7 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			entry.EnrichedHash = strings.TrimSpace(enrHash)
 			changed = true
 		}
-		if hasCuratedStatus || (base != nil && canon != "" && canon != base.CanonicalStatus) {
+		if hasCuratedStatus {
 			entry.CanonicalStatus = canon
 			if canon == "superseded" && strings.TrimSpace(supBy) != "" {
 				entry.SupersededBy = strings.TrimSpace(supBy)
