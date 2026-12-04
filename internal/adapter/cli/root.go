@@ -286,7 +286,7 @@ func NewRootCmd() *cobra.Command {
 	// record
 	// -----------------------------------------------------------------------
 	var wrScope, wrType, wrTitle, wrSummary, wrDecision, wrTargetID, wrOverrideID, wrOp, wrMode, wrSourceRef, wrPayloadJSON, wrReason, wrActor string
-	var wrTags, wrEntities []string
+	var wrTags, wrEntities, wrSupersedeIDs []string
 	var wrPin bool
 	recordCmd := &cobra.Command{
 		Use:   "record",
@@ -315,6 +315,7 @@ func NewRootCmd() *cobra.Command {
 					Op:               wrOp,
 					Decision:         wrDecision,
 					TargetID:         wrTargetID,
+					SupersedeIDs:     wrSupersedeIDs,
 					OverrideTargetID: wrOverrideID,
 					Scope:            wrScope,
 					MemoryType:       wrType,
@@ -341,6 +342,7 @@ func NewRootCmd() *cobra.Command {
 	recordCmd.Flags().StringVar(&wrSummary, "summary", "", "Memory summary")
 	recordCmd.Flags().StringVar(&wrDecision, "decision", "", "Explicit decision: ADD, REINFORCE, SUPERSEDE, NOOP")
 	recordCmd.Flags().StringVar(&wrTargetID, "target-id", "", "Target memory ID")
+	recordCmd.Flags().StringSliceVar(&wrSupersedeIDs, "supersede-id", nil, "Additional memory IDs to supersede atomically in the same SUPERSEDE tx (repeatable)")
 	recordCmd.Flags().StringVar(&wrOverrideID, "override-id", "", "Memory ID to increment override_count")
 	recordCmd.Flags().StringVar(&wrOp, "op", "", "State op: override, pin, unpin, archive, restore")
 	recordCmd.Flags().StringVar(&wrMode, "mode", "auto_check", "auto_check or force")
@@ -770,10 +772,46 @@ func NewRootCmd() *cobra.Command {
 	}
 	reflectFeedbackCmd.Flags().StringVar(&fbTargetKey, "target-key", "", "Natural target key 'root_id:rel_path'")
 	reflectFeedbackCmd.Flags().StringVar(&fbTargetID, "target-id", "", "Target ID fallback")
-	reflectFeedbackCmd.Flags().StringVar(&fbSignal, "signal", "", "Signal: adopted, verified, or misleading")
+	reflectFeedbackCmd.Flags().StringVar(&fbSignal, "signal", "", "Signal: adopted, verified, misleading, or clear_misleading")
 	reflectFeedbackCmd.Flags().StringVar(&fbNote, "note", "", "Optional feedback note")
 	reflectFeedbackCmd.Flags().StringVar(&fbActor, "actor", "", "Actor identity (defaults to $SIDERA_ACTOR or cli)")
 	reflectCmd.AddCommand(reflectFeedbackCmd)
+
+	var disKind, disKey, disReason, disActor string
+	reflectDismissCmd := &cobra.Command{
+		Use:   "dismiss",
+		Short: "Dismiss a reviewed diagnose finding (duplicate_pair, override_suspect, or missing_target; requires --actor or SIDERA_ACTOR)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			actor := resolveCLIActor(disActor, "")
+			if actor == "" {
+				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for reflect dismiss", memory.ErrInvalidInput)
+			}
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
+				Mode:  "dismiss",
+				Actor: actor,
+				Dismiss: &memory.DismissInput{
+					Kind:   disKind,
+					Key:    disKey,
+					Reason: disReason,
+				},
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	reflectDismissCmd.Flags().StringVar(&disKind, "kind", "", "Finding kind: duplicate_pair, override_suspect, or missing_target (required)")
+	reflectDismissCmd.Flags().StringVar(&disKey, "key", "", "Finding key: 'memA|memB', memory ID, or 'root_id:rel_path' (required)")
+	reflectDismissCmd.Flags().StringVar(&disReason, "reason", "", "Reason for dismissal")
+	reflectDismissCmd.Flags().StringVar(&disActor, "actor", "", "Authorized guardian/admin/human actor (required unless $SIDERA_ACTOR is set)")
+	reflectCmd.AddCommand(reflectDismissCmd)
 
 	rootCmd.AddCommand(reflectCmd)
 

@@ -401,26 +401,56 @@ func (e *CoreEngine) recordReinforceTx(ctx context.Context, tx *sql.Tx, item mem
 }
 
 func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item memory.RecordItem) (memory.RecordResponse, error) {
-	if item.TargetID == "" {
-		return memory.RecordResponse{}, fmt.Errorf("target_id is required for SUPERSEDE")
+	// #125: Collect primary TargetID plus any extra SupersedeIDs so duplicate
+	// pairs can be merged & superseded atomically in a single transaction.
+	var supersedeIDs []string
+	seenID := make(map[string]bool)
+	addID := func(id string) {
+		s := strings.TrimSpace(id)
+		if s == "" || seenID[s] {
+			return
+		}
+		seenID[s] = true
+		supersedeIDs = append(supersedeIDs, s)
 	}
+	addID(item.TargetID)
+	for _, id := range item.SupersedeIDs {
+		addID(id)
+	}
+	if len(supersedeIDs) == 0 {
+		return memory.RecordResponse{}, fmt.Errorf("%w: target_id (or supersede_ids) is required for SUPERSEDE", memory.ErrInvalidInput)
+	}
+	primaryID := supersedeIDs[0]
 	if item.Summary == "" {
-		return memory.RecordResponse{}, fmt.Errorf("summary is required for SUPERSEDE")
+		return memory.RecordResponse{}, fmt.Errorf("%w: summary is required for SUPERSEDE", memory.ErrInvalidInput)
 	}
 	expiresNorm, err := normalizeExpiresAt(item.ExpiresAt)
 	if err != nil {
 		return memory.RecordResponse{}, err
 	}
 
-	oldMem, err := e.getMemoryByIDTx(ctx, tx, item.TargetID)
+	oldMem, err := e.getMemoryByIDTx(ctx, tx, primaryID)
 	if err != nil {
 		return memory.RecordResponse{}, err
 	}
 	if oldMem == nil {
-		return memory.RecordResponse{}, fmt.Errorf("memory %q not found", item.TargetID)
+		return memory.RecordResponse{}, fmt.Errorf("%w: memory %q not found", memory.ErrNotFound, primaryID)
 	}
 	if oldMem.Status != "active" && oldMem.Status != "candidate" {
-		return memory.RecordResponse{}, fmt.Errorf("conflict: cannot SUPERSEDE memory %q with status %q (superseded_by=%q)", item.TargetID, oldMem.Status, oldMem.SupersededBy)
+		return memory.RecordResponse{}, fmt.Errorf("%w: cannot SUPERSEDE memory %q with status %q (superseded_by=%q)", memory.ErrConflict, primaryID, oldMem.Status, oldMem.SupersededBy)
+	}
+	// Validate every extra ID in supersedeIDs before inserting replacement.
+	for _, extraID := range supersedeIDs[1:] {
+		m, merr := e.getMemoryByIDTx(ctx, tx, extraID)
+		if merr != nil {
+			return memory.RecordResponse{}, merr
+		}
+		if m == nil {
+			return memory.RecordResponse{}, fmt.Errorf("%w: memory %q in supersede_ids not found", memory.ErrNotFound, extraID)
+		}
+		if m.Status != "active" && m.Status != "candidate" {
+			return memory.RecordResponse{}, fmt.Errorf("%w: cannot SUPERSEDE memory %q with status %q (superseded_by=%q)", memory.ErrConflict, extraID, m.Status, m.SupersededBy)
+		}
 	}
 
 	scope := item.Scope
@@ -501,27 +531,32 @@ func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item mem
 		return memory.RecordResponse{}, fmt.Errorf("insert superseding memory: %w", err)
 	}
 
-	bumpOverride := 0
-	if item.OverrideTargetID == item.TargetID {
-		bumpOverride = 1
-	}
-	// #50: Guard SUPERSEDE with status IN ('active', 'candidate') + RowsAffected.
-	res, err := tx.ExecContext(ctx, `
-		UPDATE memories
-		SET status = 'superseded', valid_until = ?, superseded_by = ?, override_count = override_count + ?, updated_at = ?
-		WHERE id = ? AND status IN ('active', 'candidate')`,
-		nowStr, newID, bumpOverride, nowStr, item.TargetID,
-	)
-	if err != nil {
-		return memory.RecordResponse{}, fmt.Errorf("mark superseded memory: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		var curStatus, curSup string
-		_ = tx.QueryRowContext(ctx, `SELECT status, COALESCE(superseded_by, '') FROM memories WHERE id = ?`, item.TargetID).Scan(&curStatus, &curSup)
-		return memory.RecordResponse{}, fmt.Errorf("conflict: memory %q is already %q (superseded_by=%q)", item.TargetID, curStatus, curSup)
+	// #50 + #125: Mark primary target and all extra SupersedeIDs as superseded
+	// inside the same tx, guarding each with status IN ('active', 'candidate').
+	overrideBumped := false
+	for _, sid := range supersedeIDs {
+		bumpOverride := 0
+		if item.OverrideTargetID == sid {
+			bumpOverride = 1
+			overrideBumped = true
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE memories
+			SET status = 'superseded', valid_until = ?, superseded_by = ?, override_count = override_count + ?, updated_at = ?
+			WHERE id = ? AND status IN ('active', 'candidate')`,
+			nowStr, newID, bumpOverride, nowStr, sid,
+		)
+		if err != nil {
+			return memory.RecordResponse{}, fmt.Errorf("mark superseded memory %q: %w", sid, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			var curStatus, curSup string
+			_ = tx.QueryRowContext(ctx, `SELECT status, COALESCE(superseded_by, '') FROM memories WHERE id = ?`, sid).Scan(&curStatus, &curSup)
+			return memory.RecordResponse{}, fmt.Errorf("%w: memory %q is already %q (superseded_by=%q)", memory.ErrConflict, sid, curStatus, curSup)
+		}
 	}
 
-	if item.OverrideTargetID != "" && item.OverrideTargetID != item.TargetID {
+	if item.OverrideTargetID != "" && !overrideBumped {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE memories SET override_count = override_count + 1, updated_at = ? WHERE id = ?`,
 			nowStr, item.OverrideTargetID,
@@ -530,8 +565,8 @@ func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item mem
 		}
 	}
 
-	if err := e.logAudit(ctx, tx, "memory.supersede", "memory", item.TargetID, item.Actor,
-		map[string]any{"status": oldMem.Status, "title": oldMem.Title},
+	if err := e.logAudit(ctx, tx, "memory.supersede", "memory", primaryID, item.Actor,
+		map[string]any{"status": oldMem.Status, "title": oldMem.Title, "superseded_ids": supersedeIDs},
 		map[string]any{"status": "superseded", "superseded_by": newID, "reason": item.Reason},
 	); err != nil {
 		return memory.RecordResponse{}, err
@@ -542,7 +577,8 @@ func (e *CoreEngine) recordSupersedeTx(ctx context.Context, tx *sql.Tx, item mem
 		Action:   "SUPERSEDE",
 		MemoryID: newID,
 		Meta: map[string]any{
-			"superseded_id": item.TargetID,
+			"superseded_id":  primaryID,
+			"superseded_ids": supersedeIDs,
 		},
 	}, nil
 }

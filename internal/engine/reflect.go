@@ -37,8 +37,10 @@ func (e *CoreEngine) Reflect(ctx context.Context, req memory.ReflectRequest) (me
 		return e.reflectEvidence(ctx, req)
 	case "feedback":
 		return e.reflectFeedback(ctx, req)
+	case "dismiss":
+		return e.reflectDismiss(ctx, req)
 	default:
-		return memory.ReflectResponse{}, fmt.Errorf("unsupported reflect mode %q (expected diagnose, propose, evidence, or feedback)", req.Mode)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: unsupported reflect mode %q (expected diagnose, propose, evidence, feedback, or dismiss)", memory.ErrInvalidInput, req.Mode)
 	}
 }
 
@@ -63,12 +65,21 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 		}
 	}
 
+	ensureMeta := func() {
+		if resp.Meta == nil {
+			resp.Meta = make(map[string]any)
+		}
+	}
+
 	if want("stale") {
-		stale, err := e.findStaleMemories(ctx, req.Scope)
+		stale, total, truncated, err := e.findStaleMemories(ctx, req.Scope)
 		if err != nil {
 			recordSectionErr("stale", err)
 		} else {
 			resp.StaleMemories = stale
+			ensureMeta()
+			resp.Meta["stale_memories_total"] = total
+			resp.Meta["stale_memories_truncated"] = truncated
 		}
 	}
 
@@ -113,6 +124,18 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 		if err != nil {
 			recordSectionErr("drift", err)
 		} else {
+			// #125: Filter out dismissed missing targets so reviewed deletions don't repeat.
+			dismissedMissing := e.loadDismissalsByKind(ctx, "missing_target")
+			if len(dismissedMissing) > 0 {
+				var kept []memory.DriftItem
+				for _, d := range drift {
+					if d.Kind == "missing" && (dismissedMissing[makeTargetKey(d.RootID, d.RelPath)] || dismissedMissing[d.TargetID]) {
+						continue
+					}
+					kept = append(kept, d)
+				}
+				drift = kept
+			}
 			resp.FileDrift = drift
 		}
 	}
@@ -123,9 +146,7 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 			recordSectionErr("pending_proposals", err)
 		} else {
 			resp.PendingProposals = pending
-			if resp.Meta == nil {
-				resp.Meta = make(map[string]any)
-			}
+			ensureMeta()
 			resp.Meta["pending_proposals_total"] = total
 			resp.Meta["pending_proposals_truncated"] = truncated
 			if unsynced := e.findUnsyncedProposalWriteBacks(ctx); len(unsynced) > 0 {
@@ -135,11 +156,14 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 	}
 
 	if want("unenriched_targets") {
-		unenriched, err := e.findUnenrichedTargets(ctx, req.Scope)
+		unenriched, total, truncated, err := e.findUnenrichedTargets(ctx, req.Scope)
 		if err != nil {
 			recordSectionErr("unenriched_targets", err)
 		} else {
 			resp.UnenrichedTargets = unenriched
+			ensureMeta()
+			resp.Meta["unenriched_targets_total"] = total
+			resp.Meta["unenriched_targets_truncated"] = truncated
 		}
 	}
 
@@ -190,11 +214,89 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 	return resp, nil
 }
 
-func (e *CoreEngine) findStaleMemories(ctx context.Context, scopePrefix string) ([]memory.MemoryCard, error) {
+func canonicalDuplicatePairKey(idA, idB string) string {
+	a := strings.TrimSpace(idA)
+	b := strings.TrimSpace(idB)
+	if a > b {
+		a, b = b, a
+	}
+	return a + "|" + b
+}
+
+func (e *CoreEngine) loadDismissalsByKind(ctx context.Context, kind string) map[string]bool {
+	out := make(map[string]bool)
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT item_key FROM diagnose_dismissals WHERE kind = ?`, kind)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		if rows.Scan(&k) == nil && k != "" {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func (e *CoreEngine) reflectDismiss(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
+	if !e.isCurationAuthorized(req.Actor) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: reflect dismiss requires a guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
+	}
+	if req.Dismiss == nil {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: dismiss payload is required for mode=dismiss", memory.ErrInvalidInput)
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.Dismiss.Kind))
+	key := strings.TrimSpace(req.Dismiss.Key)
+	switch kind {
+	case "duplicate_pair":
+		parts := strings.Split(key, "|")
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: duplicate_pair key must be 'idA|idB' (got %q)", memory.ErrInvalidInput, key)
+		}
+		key = canonicalDuplicatePairKey(parts[0], parts[1])
+	case "override_suspect", "missing_target":
+		if key == "" {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: key is required for dismiss kind %q", memory.ErrInvalidInput, kind)
+		}
+	default:
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid dismiss kind %q (expected duplicate_pair, override_suspect, or missing_target)", memory.ErrInvalidInput, req.Dismiss.Kind)
+	}
+
+	nowStr := e.nowRFC3339()
+	actor := defaultActor(req.Actor)
+	if _, err := e.handles.RW.ExecContext(ctx, `
+		INSERT INTO diagnose_dismissals (kind, item_key, reason, actor, created_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(kind, item_key) DO UPDATE SET
+			reason = excluded.reason,
+			actor = excluded.actor,
+			created_at = excluded.created_at`,
+		kind, key, strings.TrimSpace(req.Dismiss.Reason), actor, nowStr,
+	); err != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("persist diagnose dismissal: %w", err)
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "diagnose.dismiss", kind, key, actor, nil, map[string]any{
+		"kind":   kind,
+		"key":    key,
+		"reason": strings.TrimSpace(req.Dismiss.Reason),
+	})
+	return memory.ReflectResponse{
+		Mode:   "dismiss",
+		Status: "applied",
+		Action: kind,
+		Meta: map[string]any{
+			"kind": kind,
+			"key":  key,
+		},
+	}, nil
+}
+
+func (e *CoreEngine) findStaleMemories(ctx context.Context, scopePrefix string) ([]memory.MemoryCard, int, bool, error) {
 	rows, err := e.handles.RO.QueryContext(ctx,
 		`SELECT `+memorySelectCols+` FROM memories m WHERE m.status IN ('active', 'candidate') AND m.pinned = 0`)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	defer rows.Close()
 
@@ -206,7 +308,7 @@ func (e *CoreEngine) findStaleMemories(ctx context.Context, scopePrefix string) 
 	for rows.Next() {
 		m, err := scanMemoryRow(rows, false)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		if !scopePrefixMatch(m.Scope, scopePrefix) {
 			continue
@@ -230,12 +332,28 @@ func (e *CoreEngine) findStaleMemories(ctx context.Context, scopePrefix string) 
 			out = append(out, m)
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	// #126: Sort deterministically (oldest last_used_at first) and cap at 100.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastUsedAt != out[j].LastUsedAt {
+			return out[i].LastUsedAt < out[j].LastUsedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	total := len(out)
+	const maxStale = 100
+	truncated := total > maxStale
+	if truncated {
+		out = out[:maxStale]
+	}
+	return out, total, truncated, nil
 }
 
 func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string) ([]memory.DuplicatePair, error) {
 	rows, err := e.handles.RO.QueryContext(ctx,
-		`SELECT `+memorySelectCols+` FROM memories m WHERE m.status IN ('active', 'candidate') ORDER BY m.scope, m.created_at ASC`)
+		`SELECT `+memorySelectCols+` FROM memories m WHERE m.status IN ('active', 'candidate') ORDER BY m.scope, m.created_at ASC, m.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -256,10 +374,21 @@ func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string)
 		return nil, err
 	}
 
+	dismissed := e.loadDismissalsByKind(ctx, "duplicate_pair")
+	scopes := make([]string, 0, len(byScope))
+	for sc := range byScope {
+		scopes = append(scopes, sc)
+	}
+	sort.Strings(scopes)
+
 	var pairs []memory.DuplicatePair
-	for scope, list := range byScope {
+	for _, scope := range scopes {
+		list := byScope[scope]
 		for i := 0; i < len(list); i++ {
 			for j := i + 1; j < len(list); j++ {
+				if dismissed[canonicalDuplicatePairKey(list[i].ID, list[j].ID)] {
+					continue
+				}
 				sim := jaccardSimilarity(list[i].Title+" "+list[i].Summary, list[j].Title+" "+list[j].Summary)
 				if sim >= 0.55 {
 					pairs = append(pairs, memory.DuplicatePair{
@@ -268,19 +397,32 @@ func (e *CoreEngine) findDuplicatePairs(ctx context.Context, scopePrefix string)
 						First:      list[i],
 						Second:     list[j],
 					})
-					if len(pairs) >= 25 {
-						return pairs, nil
-					}
 				}
 			}
 		}
+	}
+	// #125: Deterministic ordering before capping at 25!
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].Scope != pairs[j].Scope {
+			return pairs[i].Scope < pairs[j].Scope
+		}
+		if pairs[i].Similarity != pairs[j].Similarity {
+			return pairs[i].Similarity > pairs[j].Similarity
+		}
+		if pairs[i].First.ID != pairs[j].First.ID {
+			return pairs[i].First.ID < pairs[j].First.ID
+		}
+		return pairs[i].Second.ID < pairs[j].Second.ID
+	})
+	if len(pairs) > 25 {
+		pairs = pairs[:25]
 	}
 	return pairs, nil
 }
 
 func (e *CoreEngine) findOverrideSuspects(ctx context.Context, scopePrefix string) ([]memory.MemoryCard, error) {
 	rows, err := e.handles.RO.QueryContext(ctx,
-		`SELECT `+memorySelectCols+` FROM memories m WHERE m.status IN ('active', 'candidate') AND m.override_count >= ? ORDER BY m.override_count DESC`,
+		`SELECT `+memorySelectCols+` FROM memories m WHERE m.status IN ('active', 'candidate') AND m.override_count >= ? ORDER BY m.override_count DESC, m.id ASC`,
 		e.cfg.Lifecycle.OverrideSuspectThresh,
 	)
 	if err != nil {
@@ -288,11 +430,15 @@ func (e *CoreEngine) findOverrideSuspects(ctx context.Context, scopePrefix strin
 	}
 	defer rows.Close()
 
+	dismissed := e.loadDismissalsByKind(ctx, "override_suspect")
 	var out []memory.MemoryCard
 	for rows.Next() {
 		m, err := scanMemoryRow(rows, false)
 		if err != nil {
 			return nil, err
+		}
+		if dismissed[m.ID] {
+			continue
 		}
 		if scopePrefixMatch(m.Scope, scopePrefix) {
 			out = append(out, m)
@@ -555,32 +701,47 @@ func (e *CoreEngine) findUnsyncedProposalWriteBacks(ctx context.Context) []strin
 	return unsynced
 }
 
-func (e *CoreEngine) findUnenrichedTargets(ctx context.Context, scopePrefix string) ([]memory.TargetSummary, error) {
+func (e *CoreEngine) findUnenrichedTargets(ctx context.Context, scopePrefix string) ([]memory.TargetSummary, int, bool, error) {
+	// #123: Push scope prefix filter into SQL BEFORE LIMIT 100 and return exact total/truncated.
+	whereSQL := `WHERE t.status = 'active' AND t.canonical_status != 'archived' AND t.enriched_hash != t.content_hash`
+	var args []any
+	if strings.TrimSpace(scopePrefix) != "" {
+		sp := strings.TrimSpace(scopePrefix)
+		esc := escapeSQLLike(sp)
+		whereSQL += ` AND (t.scope = ? OR t.scope LIKE ? ESCAPE '\' OR t.scope LIKE ? ESCAPE '\')`
+		args = append(args, sp, esc+":%", esc+"/%")
+	}
+
+	var total int
+	_ = e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_targets t `+whereSQL, args...).Scan(&total)
+
 	rows, err := e.handles.RO.QueryContext(ctx, `
 		SELECT `+targetSelectCols+`
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
 		LEFT JOIN target_stats ts ON ts.target_key = t.target_key
-		WHERE t.status = 'active'
-		  AND t.canonical_status != 'archived'
-		  AND t.enriched_hash != t.content_hash
-		ORDER BY COALESCE(ts.impression_count, 0) DESC, t.inlink_count DESC, t.updated_at DESC
-		LIMIT 100`)
+		`+whereSQL+`
+		ORDER BY COALESCE(ts.impression_count, 0) DESC, t.inlink_count DESC, t.updated_at DESC, t.target_key ASC
+		LIMIT 100`, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	defer rows.Close()
 	var out []memory.TargetSummary
 	for rows.Next() {
 		t, err := scanTargetSummary(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
-		if scopePrefixMatch(t.Scope, scopePrefix) {
-			out = append(out, t)
-		}
+		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	if total < len(out) {
+		total = len(out)
+	}
+	return out, total, total > len(out), nil
 }
 
 func (e *CoreEngine) findVersionConflicts(ctx context.Context, scopePrefix string) ([]memory.VersionConflictGroup, error) {
@@ -730,15 +891,8 @@ func (e *CoreEngine) findStaleStatefulTargets(ctx context.Context, scopePrefix s
 }
 
 func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefix string) (*memory.SearchTelemetrySummary, error) {
-	// Best-effort retention pruning of old recall_logs and recall_impressions (Opus #14).
-	retDays := e.cfg.Search.RecallLogRetentionDays
-	if retDays <= 0 {
-		retDays = 90
-	}
-	retCutoff := e.now().AddDate(0, 0, -retDays)
-	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM recall_logs WHERE created_at < ?`, retCutoff.Format(time.RFC3339))
-	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM recall_impressions WHERE day_utc < ?`, retCutoff.Format("2006-01-02"))
-
+	// #126: Strictly read-only — retention pruning moved to discoverPresaturate /
+	// Discover(mode="prune_telemetry"), and scan the full 30-day window (no LIMIT 2000).
 	const windowDays = 30
 	winCutoff := e.now().AddDate(0, 0, -windowDays).Format(time.RFC3339)
 
@@ -747,18 +901,19 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 		SELECT query, scope, (memory_hits + target_hits + source_hits) AS total_hits, top_score, created_at
 		FROM recall_logs
 		WHERE created_at >= ?
-		ORDER BY created_at DESC
-		LIMIT 2000`, winCutoff)
+		ORDER BY created_at DESC, log_id DESC`, winCutoff)
 	if err != nil {
 		return summary, nil
 	}
 
 	type agg struct {
-		query    string
-		count    int
-		zeroHits int
-		scoreSum float64
-		lastSeen string
+		query      string
+		count      int
+		zeroHits   int
+		scoreSum   float64
+		lastSeen   string
+		lastZeroAt string
+		latestHits int
 	}
 	byQ := make(map[string]*agg)
 	for rows.Next() {
@@ -778,12 +933,17 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 		key := strings.ToLower(strings.TrimSpace(q))
 		a, ok := byQ[key]
 		if !ok {
-			a = &agg{query: q, lastSeen: created}
+			// Rows arrive ordered by created_at DESC, log_id DESC, so the first
+			// occurrence seen for a normalized query is its latest run (#124).
+			a = &agg{query: q, lastSeen: created, latestHits: hits}
 			byQ[key] = a
 		}
 		a.count++
 		if hits == 0 {
 			a.zeroHits++
+			if created > a.lastZeroAt {
+				a.lastZeroAt = created
+			}
 		}
 		a.scoreSum += topScore
 		if created > a.lastSeen {
@@ -800,9 +960,12 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 			AvgTopScore: a.scoreSum / float64(a.count),
 			ZeroHits:    a.zeroHits,
 			LastSeenAt:  a.lastSeen,
+			LastZeroAt:  a.lastZeroAt,
 		}
 		allStats = append(allStats, qs)
-		if a.zeroHits > 0 {
+		// #124: Surface a query in ZeroHitQueries ONLY while its latest logged
+		// run in the window still returned 0 hits (clears once fixed & verified!).
+		if a.zeroHits > 0 && a.latestHits == 0 {
 			zeroStats = append(zeroStats, qs)
 		}
 	}
@@ -810,7 +973,10 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 		if allStats[i].Count != allStats[j].Count {
 			return allStats[i].Count > allStats[j].Count
 		}
-		return allStats[i].LastSeenAt > allStats[j].LastSeenAt
+		if allStats[i].LastSeenAt != allStats[j].LastSeenAt {
+			return allStats[i].LastSeenAt > allStats[j].LastSeenAt
+		}
+		return allStats[i].Query < allStats[j].Query
 	})
 	if len(allStats) > 15 {
 		allStats = allStats[:15]
@@ -819,7 +985,10 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 		if zeroStats[i].ZeroHits != zeroStats[j].ZeroHits {
 			return zeroStats[i].ZeroHits > zeroStats[j].ZeroHits
 		}
-		return zeroStats[i].LastSeenAt > zeroStats[j].LastSeenAt
+		if zeroStats[i].LastSeenAt != zeroStats[j].LastSeenAt {
+			return zeroStats[i].LastSeenAt > zeroStats[j].LastSeenAt
+		}
+		return zeroStats[i].Query < zeroStats[j].Query
 	})
 	if len(zeroStats) > 15 {
 		zeroStats = zeroStats[:15]

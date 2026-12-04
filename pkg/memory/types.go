@@ -297,6 +297,7 @@ type RecordItem struct {
 	Op               string         `json:"op,omitempty" jsonschema:"Optional state op: override, pin, unpin, archive, restore"`
 	Decision         string         `json:"decision,omitempty" jsonschema:"Explicit 4-way admission: ADD, REINFORCE, SUPERSEDE, NOOP"`
 	TargetID         string         `json:"target_id,omitempty" jsonschema:"Existing memory ID for REINFORCE, SUPERSEDE, or state op"`
+	SupersedeIDs     []string       `json:"supersede_ids,omitempty" jsonschema:"Additional memory IDs to supersede atomically in the same SUPERSEDE transaction (e.g. duplicate pair merge)"`
 	OverrideTargetID string         `json:"override_target_id,omitempty" jsonschema:"Optional existing memory ID whose override_count should increment"`
 	Scope            string         `json:"scope,omitempty" jsonschema:"Logical scope (e.g. domain:shopping, project:sidera)"`
 	SourceID         string         `json:"source_id,omitempty" jsonschema:"Optional registered source_id associated with this memory"`
@@ -537,6 +538,7 @@ type QueryStat struct {
 	AvgTopScore float64 `json:"avg_top_score"`
 	ZeroHits    int     `json:"zero_hits"`
 	LastSeenAt  string  `json:"last_seen_at"`
+	LastZeroAt  string  `json:"last_zero_at,omitempty"`
 }
 
 // TargetAdoptionStat highlights high-impression targets with low adoption or negative feedback.
@@ -558,20 +560,28 @@ type SearchTelemetrySummary struct {
 	LowAdoptionTargets []TargetAdoptionStat `json:"low_adoption_targets,omitempty"`
 }
 
-// CurationAnomaly flags orphan curation overlay keys or dangling superseded_by pointers.
+// CurationAnomaly flags orphan curation overlay keys, invalid overlay values, or dangling superseded_by pointers.
 type CurationAnomaly struct {
-	Kind      string `json:"kind"` // orphan_overlay_key | dangling_superseded_by
+	Kind      string `json:"kind"` // orphan_overlay_key | dangling_superseded_by | invalid_overlay_value | invalid_overlay_yaml
 	TargetKey string `json:"target_key"`
 	Detail    string `json:"detail"`
 }
 
+// DismissInput suppresses a reviewed diagnose finding from repeating across future runs (#125).
+type DismissInput struct {
+	Kind   string `json:"kind" jsonschema:"Finding kind: duplicate_pair, override_suspect, or missing_target"`
+	Key    string `json:"key" jsonschema:"Finding identifier: 'memA|memB' for duplicate_pair, memory ID for override_suspect, or 'root_id:rel_path' for missing_target"`
+	Reason string `json:"reason,omitempty" jsonschema:"Optional rationale recorded in audit log"`
+}
+
 type ReflectRequest struct {
-	Mode     string               `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), evidence (record typed session evidence), or feedback (record target adoption/verification/misleading signal)"`
+	Mode     string               `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), evidence (record typed session evidence), feedback (record target adoption/verification/misleading/clear_misleading signal), or dismiss (suppress a reviewed diagnose finding)"`
 	Scope    string               `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
 	Tasks    []string             `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies (defaults to all)"`
 	Proposal *ProposalDraft       `json:"proposal,omitempty" jsonschema:"Proposal draft when mode=propose"`
 	Evidence *EvidenceInput       `json:"evidence,omitempty" jsonschema:"Typed session evidence when mode=evidence"`
 	Feedback *TargetFeedbackInput `json:"feedback,omitempty" jsonschema:"Target usage/accuracy feedback when mode=feedback"`
+	Dismiss  *DismissInput        `json:"dismiss,omitempty" jsonschema:"Finding to dismiss when mode=dismiss"`
 	Actor    string               `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
 	Options  map[string]any       `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }

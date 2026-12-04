@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
@@ -70,6 +71,15 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		return memory.DiscoverResponse{
 			Status: "ok",
 			Meta:   map[string]any{"links_indexed": edges},
+		}, nil
+	case "prune_telemetry":
+		prunedLogs, prunedImp := e.pruneRecallTelemetry(ctx)
+		return memory.DiscoverResponse{
+			Status: "ok",
+			Meta: map[string]any{
+				"pruned_recall_logs":        prunedLogs,
+				"pruned_recall_impressions": prunedImp,
+			},
 		}, nil
 	case "check_drift":
 		return e.discoverCheckDrift(ctx, req)
@@ -577,7 +587,25 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	if len(roots) > 0 {
 		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = 'needs_presaturate'`)
 	}
+	// #126: Run telemetry retention pruning during presaturate (instead of inside read-only diagnose).
+	e.pruneRecallTelemetry(ctx)
 	return resp, nil
+}
+
+// pruneRecallTelemetry enforces search.recall_log_retention_days outside read-only paths (#126).
+func (e *CoreEngine) pruneRecallTelemetry(ctx context.Context) (logsDeleted, impressionsDeleted int64) {
+	retDays := e.cfg.Search.RecallLogRetentionDays
+	if retDays <= 0 {
+		retDays = 90
+	}
+	retCutoff := e.now().AddDate(0, 0, -retDays)
+	if res, err := e.handles.RW.ExecContext(ctx, `DELETE FROM recall_logs WHERE created_at < ?`, retCutoff.Format(time.RFC3339)); err == nil {
+		logsDeleted, _ = res.RowsAffected()
+	}
+	if res, err := e.handles.RW.ExecContext(ctx, `DELETE FROM recall_impressions WHERE day_utc < ?`, retCutoff.Format("2006-01-02")); err == nil {
+		impressionsDeleted, _ = res.RowsAffected()
+	}
+	return logsDeleted, impressionsDeleted
 }
 
 func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
@@ -996,6 +1024,7 @@ type targetUpsertInput struct {
 	VerifiedAt      string
 	EnrichedHash    string
 	ContentHash     string
+	FileModTime     string
 	PromotionPolicy string
 }
 
@@ -1134,6 +1163,7 @@ func mergeTargetPrecedence(
 		VerifiedAt:      verifiedAt,
 		EnrichedHash:    enrichedHash,
 		ContentHash:     contentHash,
+		FileModTime:     meta.ModTime,
 		PromotionPolicy: policy,
 	}
 }
@@ -1181,6 +1211,10 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 	contentChangedAt := nowStr
 	if hasExisting && prevHash == in.ContentHash && prevChangedAt != "" {
 		contentChangedAt = prevChangedAt
+	} else if !hasExisting && in.FileModTime != "" {
+		// #126: On first index / rebuild, initialize content_changed_at from the
+		// file's filesystem mtime so stale_stateful_targets remains accurate!
+		contentChangedAt = in.FileModTime
 	}
 	if preserveCurated {
 		if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
@@ -2252,6 +2286,7 @@ type parsedFileMeta struct {
 	SupersededBy    string
 	AuthorityWeight float64
 	VerifiedAt      string
+	ModTime         string
 	Snippet         string
 	Unresolved      bool
 }
@@ -2260,6 +2295,10 @@ func extractFileMetadata(absPath, relPath string, root memory.RootEntry) (parsed
 	data, err := os.ReadFile(absPath)
 	if err != nil {
 		return parsedFileMeta{}, "", err
+	}
+	modTime := ""
+	if fi, serr := os.Stat(absPath); serr == nil {
+		modTime = fi.ModTime().UTC().Format(time.RFC3339)
 	}
 	hashHex := sha256Hex(data)
 	relSlash := cleanRelPath(relPath)
@@ -2292,6 +2331,7 @@ func extractFileMetadata(absPath, relPath string, root memory.RootEntry) (parsed
 		Role:            role,
 		KnowledgeKind:   crawlKind,
 		Volatility:      crawlVol,
+		ModTime:         modTime,
 		AuthorityWeight: 1.0,
 	}
 
