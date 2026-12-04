@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +33,9 @@ type CurationOverlay struct {
 // CurationEntry stores Guardian/human-curated overrides for one target_key.
 type CurationEntry struct {
 	Role            string   `yaml:"role,omitempty"`
+	Scope           string   `yaml:"scope,omitempty"`
+	Title           string   `yaml:"title,omitempty"`
+	Summary         string   `yaml:"summary,omitempty"`
 	KnowledgeKind   string   `yaml:"knowledge_kind,omitempty"`
 	Volatility      string   `yaml:"volatility,omitempty"`
 	CanonicalStatus string   `yaml:"canonical_status,omitempty"`
@@ -72,6 +76,9 @@ var (
 	dirVersionSegRe     = regexp.MustCompile(`(?i)^v(\d+)$`)
 	mdLinkRe            = regexp.MustCompile(`\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)`)
 	wikiLinkRe          = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]`)
+	// Linear-time filename token extractor (#113, #115): greedily captures full
+	// filename tokens so "plan.md" never false-matches inside "backup-plan.md".
+	filenameTokenRe = regexp.MustCompile(`(?i)[a-z0-9][a-z0-9._-]*\.(?:md|mdx|txt|rst|yaml|yml|toml|json)`)
 )
 
 func makeTargetKey(rootID, relPath string) string {
@@ -189,7 +196,12 @@ func isValidSHA256Hex(s string) bool {
 // HasCurationFields reports whether a DiscoverRequest attempts to mutate
 // privileged Tier-0 curation fields (used by both CoreEngine and MCP adapter).
 func HasCurationFields(req memory.DiscoverRequest) bool {
-	return strings.TrimSpace(req.KnowledgeKind) != "" ||
+	return strings.TrimSpace(req.Role) != "" ||
+		strings.TrimSpace(req.Scope) != "" ||
+		strings.TrimSpace(req.Title) != "" ||
+		strings.TrimSpace(req.Summary) != "" ||
+		len(req.Tags) > 0 ||
+		strings.TrimSpace(req.KnowledgeKind) != "" ||
 		strings.TrimSpace(req.Volatility) != "" ||
 		strings.TrimSpace(req.CanonicalStatus) != "" ||
 		strings.TrimSpace(req.SupersededBy) != "" ||
@@ -197,11 +209,23 @@ func HasCurationFields(req memory.DiscoverRequest) bool {
 		strings.TrimSpace(req.EnrichedSummary) != "" ||
 		len(req.Aliases) > 0 ||
 		strings.TrimSpace(req.VerifiedAt) != "" ||
-		req.MarkEnriched
+		req.MarkEnriched ||
+		req.ClearAliases ||
+		req.ClearTags ||
+		req.ClearEnrichedSummary ||
+		req.ClearSupersededBy ||
+		req.ClearVerifiedAt ||
+		req.ClearCanonicalStatus ||
+		req.ClearRole ||
+		req.ClearTitle ||
+		req.ClearSummary ||
+		req.ClearScope ||
+		req.RemoveCuration ||
+		strings.TrimSpace(req.RenameTo) != ""
 }
 
 func clampAuthorityWeight(w float64) float64 {
-	if w <= 0 {
+	if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
 		return 1.0
 	}
 	if w < 0.5 {
@@ -213,37 +237,64 @@ func clampAuthorityWeight(w float64) float64 {
 	return w
 }
 
+// curationFilePath resolves the durable curation.yaml path (#109):
+// 1. explicit config curation.file
+// 2. sibling curation.yaml next to memory.yaml (LoadedFrom)
+// 3. sibling curation.yaml next to on-disk memory.db (so curation is always durable on file DBs)
+// 4. empty string only for pure in-memory DBs with no config file.
 func (e *CoreEngine) curationFilePath() (string, error) {
-	p := strings.TrimSpace(e.cfg.Curation.File)
-	if p == "" {
-		return "", nil
+	if p := strings.TrimSpace(e.cfg.Curation.File); p != "" {
+		return config.ExpandPath(p)
 	}
-	return config.ExpandPath(p)
+	if lf := strings.TrimSpace(e.cfg.LoadedFrom); lf != "" {
+		if exp, err := config.ExpandPath(lf); err == nil && exp != "" {
+			return filepath.Join(filepath.Dir(exp), "curation.yaml"), nil
+		}
+	}
+	if e.handles != nil {
+		dbp := strings.TrimSpace(e.handles.Path)
+		if dbp != "" && dbp != ":memory:" && !strings.HasPrefix(dbp, "file::memory:") {
+			return filepath.Join(filepath.Dir(dbp), "curation.yaml"), nil
+		}
+	}
+	return "", nil
 }
 
-func (e *CoreEngine) loadCurationOverlay() (CurationOverlay, error) {
+// CurationFilePath returns the resolved durable curation.yaml path (empty for in-memory DBs).
+func (e *CoreEngine) CurationFilePath() string {
+	p, err := e.curationFilePath()
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
+// loadCurationOverlayWithAnomalies loads curation.yaml, normalizes enum fields,
+// and reports any invalid field values as CurationAnomaly items instead of
+// silently dropping them (#112).
+func (e *CoreEngine) loadCurationOverlayWithAnomalies() (CurationOverlay, []memory.CurationAnomaly, error) {
 	out := CurationOverlay{
 		Version: 1,
 		Targets: make(map[string]CurationEntry),
 	}
 	path, err := e.curationFilePath()
 	if err != nil || path == "" {
-		return out, err
+		return out, nil, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return out, nil
+			return out, nil, nil
 		}
-		return out, fmt.Errorf("read curation overlay %q: %w", path, err)
+		return out, nil, fmt.Errorf("read curation overlay %q: %w", path, err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return out, nil
+		return out, nil, nil
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&out); err != nil && !errors.Is(err, io.EOF) {
-		return out, fmt.Errorf("parse curation overlay %q: %w", path, err)
+		return out, nil, fmt.Errorf("parse curation overlay %q: %w", path, err)
 	}
 	if out.Version == 0 {
 		out.Version = 1
@@ -251,7 +302,90 @@ func (e *CoreEngine) loadCurationOverlay() (CurationOverlay, error) {
 	if out.Targets == nil {
 		out.Targets = make(map[string]CurationEntry)
 	}
-	return out, nil
+
+	var anomalies []memory.CurationAnomaly
+	for tk, entry := range out.Targets {
+		if r := strings.ToLower(strings.TrimSpace(entry.Role)); r != "" {
+			if !validRoles[r] {
+				anomalies = append(anomalies, memory.CurationAnomaly{
+					Kind:      "invalid_overlay_value",
+					TargetKey: tk,
+					Detail:    fmt.Sprintf("invalid role %q in curation.yaml (ignored)", entry.Role),
+				})
+				entry.Role = ""
+			} else {
+				entry.Role = r
+			}
+		}
+		if kk := strings.ToLower(strings.TrimSpace(entry.KnowledgeKind)); kk != "" {
+			if !validKnowledgeKinds[kk] {
+				anomalies = append(anomalies, memory.CurationAnomaly{
+					Kind:      "invalid_overlay_value",
+					TargetKey: tk,
+					Detail:    fmt.Sprintf("invalid knowledge_kind %q in curation.yaml (ignored)", entry.KnowledgeKind),
+				})
+				entry.KnowledgeKind = ""
+			} else {
+				entry.KnowledgeKind = kk
+			}
+		}
+		if vol := strings.ToLower(strings.TrimSpace(entry.Volatility)); vol != "" {
+			if !validVolatilities[vol] {
+				anomalies = append(anomalies, memory.CurationAnomaly{
+					Kind:      "invalid_overlay_value",
+					TargetKey: tk,
+					Detail:    fmt.Sprintf("invalid volatility %q in curation.yaml (ignored)", entry.Volatility),
+				})
+				entry.Volatility = ""
+			} else {
+				entry.Volatility = vol
+			}
+		}
+		if cs := strings.ToLower(strings.TrimSpace(entry.CanonicalStatus)); cs != "" {
+			if !validCanonicalStatuses[cs] {
+				anomalies = append(anomalies, memory.CurationAnomaly{
+					Kind:      "invalid_overlay_value",
+					TargetKey: tk,
+					Detail:    fmt.Sprintf("invalid canonical_status %q in curation.yaml (ignored)", entry.CanonicalStatus),
+				})
+				entry.CanonicalStatus = ""
+			} else {
+				entry.CanonicalStatus = cs
+			}
+		}
+		if va := strings.TrimSpace(entry.VerifiedAt); va != "" {
+			if norm, verr := normalizeRFC3339UTC(va, ""); verr != nil {
+				anomalies = append(anomalies, memory.CurationAnomaly{
+					Kind:      "invalid_overlay_value",
+					TargetKey: tk,
+					Detail:    fmt.Sprintf("invalid verified_at %q in curation.yaml (ignored): %v", entry.VerifiedAt, verr),
+				})
+				entry.VerifiedAt = ""
+			} else {
+				entry.VerifiedAt = norm
+			}
+		}
+		if entry.AuthorityWeight != nil {
+			w := *entry.AuthorityWeight
+			if math.IsNaN(w) || math.IsInf(w, 0) || w < 0.5 || w > 2.0 {
+				anomalies = append(anomalies, memory.CurationAnomaly{
+					Kind:      "invalid_overlay_value",
+					TargetKey: tk,
+					Detail:    fmt.Sprintf("authority_weight %v out of [0.5, 2.0] in curation.yaml (clamped)", w),
+				})
+				clamped := clampAuthorityWeight(w)
+				entry.AuthorityWeight = &clamped
+			}
+		}
+		entry.SupersededBy = strings.TrimSpace(entry.SupersededBy)
+		out.Targets[tk] = entry
+	}
+	return out, anomalies, nil
+}
+
+func (e *CoreEngine) loadCurationOverlay() (CurationOverlay, error) {
+	ov, _, err := e.loadCurationOverlayWithAnomalies()
+	return ov, err
 }
 
 func (e *CoreEngine) saveCurationOverlay(ov CurationOverlay) error {
@@ -442,6 +576,137 @@ func inferCrawlDefaults(relPath, role string) (knowledgeKind, volatility string)
 	}
 }
 
+type linkEdge struct {
+	srcType string
+	srcKey  string
+	dstKey  string
+	kind    string
+}
+
+func isFilenameBoundaryChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// extractTargetLinks extracts markdown links, wiki links, and bounded unique
+// filename mentions from a single document in linear O(len(content)) time (#113, #115).
+func extractTargetLinks(
+	rootID, relPath, srcKey, content string,
+	byKey map[string]bool,
+	byRootRel map[string]string,
+	byBasename map[string][]string,
+) []linkEdge {
+	seen := make(map[linkEdge]bool)
+	var out []linkEdge
+	add := func(dstKey, kind string) {
+		if dstKey == "" || dstKey == srcKey || !byKey[dstKey] {
+			return
+		}
+		e := linkEdge{srcType: "target", srcKey: srcKey, dstKey: dstKey, kind: kind}
+		if !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+
+	srcDir := filepath.Dir(relPath)
+
+	// 1. Markdown links: [text](path.md)
+	for _, m := range mdLinkRe.FindAllStringSubmatch(content, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		rawTarget := strings.TrimSpace(m[1])
+		if strings.HasPrefix(rawTarget, "http://") || strings.HasPrefix(rawTarget, "https://") || strings.HasPrefix(rawTarget, "mailto:") {
+			continue
+		}
+		rawTarget = strings.TrimPrefix(rawTarget, "file://")
+		relCandidate := cleanRelPath(filepath.Join(srcDir, rawTarget))
+		if dst, ok := byRootRel[rootID+":"+strings.ToLower(relCandidate)]; ok {
+			add(dst, "md_link")
+			continue
+		}
+		if dst, ok := byRootRel[rootID+":"+strings.ToLower(cleanRelPath(rawTarget))]; ok {
+			add(dst, "md_link")
+			continue
+		}
+		bn := strings.ToLower(filepath.Base(rawTarget))
+		if cands := byBasename[bn]; len(cands) == 1 {
+			add(cands[0], "md_link")
+		}
+	}
+
+	// 2. Wiki links: [[note]]
+	for _, m := range wikiLinkRe.FindAllStringSubmatch(content, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(m[1]))
+		if !strings.HasSuffix(name, ".md") {
+			name += ".md"
+		}
+		if cands := byBasename[name]; len(cands) == 1 {
+			add(cands[0], "md_link")
+		}
+	}
+
+	// 3. Linear-time bounded filename mentions in prose (#113, #115):
+	//    filenameTokenRe matches full tokens greedily (so "backup-plan.md" never
+	//    emits a sub-match for "plan.md"), and boundary checks guard left/right edges.
+	for _, loc := range filenameTokenRe.FindAllStringIndex(content, -1) {
+		start, end := loc[0], loc[1]
+		if start > 0 && isFilenameBoundaryChar(content[start-1]) {
+			continue
+		}
+		if end < len(content) && isFilenameBoundaryChar(content[end]) {
+			continue
+		}
+		bn := strings.ToLower(content[start:end])
+		if cands := byBasename[bn]; len(cands) == 1 {
+			add(cands[0], "path_mention")
+		}
+	}
+
+	return out
+}
+
+// detectSupersededByCycle returns an error if setting startKey -> nextKey creates
+// a self-reference or cycle across curation.yaml + SQLite superseded_by links (#115).
+func (e *CoreEngine) detectSupersededByCycle(ctx context.Context, ov CurationOverlay, startKey, nextKey string) error {
+	start := strings.TrimSpace(startKey)
+	cur := strings.TrimSpace(nextKey)
+	if cur == "" {
+		return nil
+	}
+	if cur == start {
+		return fmt.Errorf("%w: target %q cannot supersede itself", memory.ErrInvalidInput, start)
+	}
+	dbSup := make(map[string]string)
+	if rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_key, superseded_by FROM knowledge_targets WHERE superseded_by != ''`); err == nil {
+		for rows.Next() {
+			var tk, sb string
+			if rows.Scan(&tk, &sb) == nil {
+				dbSup[tk] = strings.TrimSpace(sb)
+			}
+		}
+		rows.Close()
+	}
+	visited := map[string]bool{start: true}
+	for hop := 0; hop < 64 && cur != ""; hop++ {
+		if visited[cur] {
+			return fmt.Errorf("%w: superseded_by cycle detected involving %q -> %q", memory.ErrInvalidInput, start, nextKey)
+		}
+		visited[cur] = true
+		next := ""
+		if entry, ok := ov.Targets[cur]; ok && strings.TrimSpace(entry.SupersededBy) != "" {
+			next = strings.TrimSpace(entry.SupersededBy)
+		} else {
+			next = dbSup[cur]
+		}
+		cur = next
+	}
+	return nil
+}
+
 // recomputeLinksAndFamilies rebuilds knowledge_links, updates inlink_count and
 // parent_skill_key, applies deterministic version-family heuristics, and replays
 // curation.yaml overlay so precedence (overlay > frontmatter > heuristic > default)
@@ -478,7 +743,7 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 		return 0, err
 	}
 	var all []targetRec
-	byKey := make(map[string]*targetRec)
+	byKey := make(map[string]bool)
 	byRootRel := make(map[string]string)   // root_id + ":" + lower(rel) -> target_key
 	byBasename := make(map[string][]string) // lower(basename) -> []target_key
 	skillDirToKey := make(map[string]string) // root_id + ":" + skill_dir -> SKILL.md target_key
@@ -501,7 +766,7 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 
 	for i := range all {
 		r := &all[i]
-		byKey[r.TargetKey] = r
+		byKey[r.TargetKey] = true
 		byRootRel[r.RootID+":"+strings.ToLower(r.RelPath)] = r.TargetKey
 		bn := strings.ToLower(filepath.Base(r.RelPath))
 		if bn != "readme.md" && bn != "index.md" && bn != "skill.md" && bn != "00-index.md" && len(bn) >= 6 {
@@ -536,27 +801,18 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 		}
 	}
 
-	// 2. Extract internal links (markdown links + unique basename mentions + memories.source_ref).
-	type linkEdge struct {
-		srcType string
-		srcKey  string
-		dstKey  string
-		kind    string
-	}
+	// 2. Extract internal links (markdown links + bounded unique filename mentions + memories.source_ref).
 	edges := make(map[linkEdge]struct{})
 	inlinks := make(map[string]map[string]struct{}) // dst_key -> set(src_key)
-	addEdge := func(srcType, srcKey, dstKey, kind string) {
-		if dstKey == "" || dstKey == srcKey {
+	addEdge := func(edge linkEdge) {
+		if edge.dstKey == "" || edge.dstKey == edge.srcKey || !byKey[edge.dstKey] {
 			return
 		}
-		if _, exists := byKey[dstKey]; !exists {
-			return
+		edges[edge] = struct{}{}
+		if inlinks[edge.dstKey] == nil {
+			inlinks[edge.dstKey] = make(map[string]struct{})
 		}
-		edges[linkEdge{srcType: srcType, srcKey: srcKey, dstKey: dstKey, kind: kind}] = struct{}{}
-		if inlinks[dstKey] == nil {
-			inlinks[dstKey] = make(map[string]struct{})
-		}
-		inlinks[dstKey][srcType+":"+srcKey] = struct{}{}
+		inlinks[edge.dstKey][edge.srcType+":"+edge.srcKey] = struct{}{}
 	}
 
 	for _, r := range all {
@@ -565,59 +821,8 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 		if full, err := os.ReadFile(filepath.Join(r.RootAbs, r.RelPath)); err == nil {
 			content = string(full)
 		}
-		srcDir := filepath.Dir(r.RelPath)
-
-		// Markdown links: [text](path.md)
-		for _, m := range mdLinkRe.FindAllStringSubmatch(content, -1) {
-			if len(m) < 2 {
-				continue
-			}
-			rawTarget := strings.TrimSpace(m[1])
-			if strings.HasPrefix(rawTarget, "http://") || strings.HasPrefix(rawTarget, "https://") || strings.HasPrefix(rawTarget, "mailto:") {
-				continue
-			}
-			rawTarget = strings.TrimPrefix(rawTarget, "file://")
-			// Try relative to current file's dir.
-			relCandidate := cleanRelPath(filepath.Join(srcDir, rawTarget))
-			if dst, ok := byRootRel[r.RootID+":"+strings.ToLower(relCandidate)]; ok {
-				addEdge("target", r.TargetKey, dst, "md_link")
-				continue
-			}
-			// Try relative to root.
-			if dst, ok := byRootRel[r.RootID+":"+strings.ToLower(cleanRelPath(rawTarget))]; ok {
-				addEdge("target", r.TargetKey, dst, "md_link")
-				continue
-			}
-			// Try matching suffix across any root (e.g. absolute path inside ai-space).
-			bn := strings.ToLower(filepath.Base(rawTarget))
-			if cands := byBasename[bn]; len(cands) == 1 {
-				addEdge("target", r.TargetKey, cands[0], "md_link")
-			}
-		}
-
-		// Wiki links: [[note]]
-		for _, m := range wikiLinkRe.FindAllStringSubmatch(content, -1) {
-			if len(m) < 2 {
-				continue
-			}
-			name := strings.ToLower(strings.TrimSpace(m[1]))
-			if !strings.HasSuffix(name, ".md") {
-				name += ".md"
-			}
-			if cands := byBasename[name]; len(cands) == 1 {
-				addEdge("target", r.TargetKey, cands[0], "md_link")
-			}
-		}
-
-		// Unique filename mentions in prose.
-		lowerContent := strings.ToLower(content)
-		for bn, cands := range byBasename {
-			if len(cands) != 1 || cands[0] == r.TargetKey {
-				continue
-			}
-			if strings.Contains(lowerContent, bn) {
-				addEdge("target", r.TargetKey, cands[0], "path_mention")
-			}
+		for _, edge := range extractTargetLinks(r.RootID, r.RelPath, r.TargetKey, content, byKey, byRootRel, byBasename) {
+			addEdge(edge)
 		}
 	}
 
@@ -626,13 +831,13 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 		for mRows.Next() {
 			var mid, ref string
 			if err := mRows.Scan(&mid, &ref); err == nil {
-				if _, ok := byKey[ref]; ok {
-					addEdge("memory", mid, ref, "source_ref")
+				if byKey[ref] {
+					addEdge(linkEdge{srcType: "memory", srcKey: mid, dstKey: ref, kind: "source_ref"})
 					continue
 				}
 				bn := strings.ToLower(filepath.Base(ref))
 				if cands := byBasename[bn]; len(cands) == 1 {
-					addEdge("memory", mid, cands[0], "source_ref")
+					addEdge(linkEdge{srcType: "memory", srcKey: mid, dstKey: cands[0], kind: "source_ref"})
 				}
 			}
 		}
@@ -654,17 +859,13 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 		families[fk] = append(families[fk], famMember{idx: i, info: info})
 	}
 
-	// Compute desired heuristic canonical_status & superseded_by.
+	// Compute desired heuristic canonical_status & superseded_by (#115):
+	// Standalone files (len(members) < 2) default to "active" instead of
+	// auto-demoting standalone *-archive / *-old / *-draft or auto-promoting *-master.
 	heurStatus := make([]string, len(all))
 	heurSuperseded := make([]string, len(all))
 	for i := range all {
-		if infos[i].IsDraft {
-			heurStatus[i] = "draft"
-		} else if infos[i].IsMaster {
-			heurStatus[i] = "canonical"
-		} else {
-			heurStatus[i] = "active"
-		}
+		heurStatus[i] = "active"
 	}
 	for _, members := range families {
 		if len(members) < 2 {
@@ -756,4 +957,204 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 		return 0, err
 	}
 	return len(edges), nil
+}
+
+// recomputeSingleTargetAndFamily updates ONLY one target's outbound links,
+// affected destination inlink_counts, parent_skill_key, and its single version
+// family without re-reading the entire corpus from disk (#113).
+func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root memory.RootEntry, targetKey, relPath string) error {
+	ov, oerr := e.loadCurationOverlay()
+	if oerr != nil {
+		ov = CurationOverlay{Version: 1, Targets: map[string]CurationEntry{}}
+	}
+
+	relSlash := cleanRelPath(relPath)
+	famInfo := computeVersionFamily(relSlash)
+
+	// Load lightweight key & basename lookup maps from SQLite (no disk reads for other files).
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_id, target_key, root_id, rel_path, family_key, canonical_status, superseded_by FROM knowledge_targets WHERE status = 'active'`)
+	if err != nil {
+		return err
+	}
+	type liteRec struct {
+		targetID, targetKey, rootID, relPath, familyKey, canonicalStatus, supersededBy string
+	}
+	byKey := make(map[string]bool)
+	byRootRel := make(map[string]string)
+	byBasename := make(map[string][]string)
+	skillDirToKey := make(map[string]string)
+	var famMembers []liteRec
+	var thisRec *liteRec
+
+	for rows.Next() {
+		var r liteRec
+		if err := rows.Scan(&r.targetID, &r.targetKey, &r.rootID, &r.relPath, &r.familyKey, &r.canonicalStatus, &r.supersededBy); err != nil {
+			rows.Close()
+			return err
+		}
+		byKey[r.targetKey] = true
+		byRootRel[r.rootID+":"+strings.ToLower(r.relPath)] = r.targetKey
+		bn := strings.ToLower(filepath.Base(r.relPath))
+		if bn != "readme.md" && bn != "index.md" && bn != "skill.md" && bn != "00-index.md" && len(bn) >= 6 {
+			byBasename[bn] = append(byBasename[bn], r.targetKey)
+		}
+		if strings.EqualFold(filepath.Base(r.relPath), "SKILL.md") {
+			sd := filepath.ToSlash(filepath.Dir(r.relPath))
+			if sd != "." && sd != "" {
+				skillDirToKey[r.rootID+":"+sd] = r.targetKey
+			}
+		}
+		if r.rootID == root.RootID && computeVersionFamily(r.relPath).FamilyKey == famInfo.FamilyKey {
+			famMembers = append(famMembers, r)
+		}
+		if r.targetKey == targetKey {
+			cp := r
+			thisRec = &cp
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// Read ONLY this target file from disk for outbound links.
+	var newEdges []linkEdge
+	if thisRec != nil {
+		if full, rerr := os.ReadFile(filepath.Join(root.AbsPath, relSlash)); rerr == nil {
+			newEdges = extractTargetLinks(root.RootID, relSlash, targetKey, string(full), byKey, byRootRel, byBasename)
+		}
+	}
+
+	// Resolve parent_skill_key for this target.
+	parentSkill := ""
+	if !strings.EqualFold(filepath.Base(relSlash), "SKILL.md") {
+		dir := filepath.ToSlash(filepath.Dir(relSlash))
+		for dir != "." && dir != "" && dir != "/" {
+			if sk, ok := skillDirToKey[root.RootID+":"+dir]; ok {
+				parentSkill = sk
+				break
+			}
+			next := filepath.ToSlash(filepath.Dir(dir))
+			if next == dir {
+				break
+			}
+			dir = next
+		}
+	}
+
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Track previous outbound dst_keys so their inlink_count gets refreshed too.
+	affectedDst := make(map[string]bool)
+	if oldRows, qerr := tx.QueryContext(ctx, `SELECT dst_key FROM knowledge_links WHERE src_type = 'target' AND src_key = ?`, targetKey); qerr == nil {
+		for oldRows.Next() {
+			var dk string
+			if oldRows.Scan(&dk) == nil && dk != "" {
+				affectedDst[dk] = true
+			}
+		}
+		oldRows.Close()
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links WHERE src_type = 'target' AND src_key = ?`, targetKey); err != nil {
+		return err
+	}
+	for _, edge := range newEdges {
+		affectedDst[edge.dstKey] = true
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO knowledge_links (src_type, src_key, dst_key, link_kind) VALUES (?, ?, ?, ?)`,
+			edge.srcType, edge.srcKey, edge.dstKey, edge.kind,
+		); err != nil {
+			return err
+		}
+	}
+	for dk := range affectedDst {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE knowledge_targets
+			SET inlink_count = (SELECT COUNT(DISTINCT src_type || ':' || src_key) FROM knowledge_links WHERE dst_key = ?)
+			WHERE target_key = ?`, dk, dk); err != nil {
+			return err
+		}
+	}
+
+	if thisRec != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET parent_skill_key = ?, family_key = ? WHERE target_key = ?`, parentSkill, famInfo.FamilyKey, targetKey); err != nil {
+			return err
+		}
+	}
+
+	// Recompute version-family heuristic ONLY for members of this family.
+	if len(famMembers) > 0 {
+		type mf struct {
+			rec  liteRec
+			info versionFamilyInfo
+		}
+		mfs := make([]mf, len(famMembers))
+		for i, m := range famMembers {
+			mfs[i] = mf{rec: m, info: computeVersionFamily(m.relPath)}
+		}
+		heurStatus := make([]string, len(mfs))
+		heurSup := make([]string, len(mfs))
+		for i := range mfs {
+			heurStatus[i] = "active"
+		}
+		if len(mfs) >= 2 {
+			order := make([]int, len(mfs))
+			for i := range order {
+				order[i] = i
+			}
+			sort.Slice(order, func(a, b int) bool {
+				ia, ib := mfs[order[a]], mfs[order[b]]
+				if ia.info.Rank != ib.info.Rank {
+					return ia.info.Rank > ib.info.Rank
+				}
+				return ia.rec.relPath > ib.rec.relPath
+			})
+			head := order[0]
+			headKey := mfs[head].rec.targetKey
+			if mfs[head].info.IsMaster {
+				heurStatus[head] = "canonical"
+			} else {
+				heurStatus[head] = "active"
+			}
+			for _, idx := range order[1:] {
+				if mfs[idx].info.Rank < mfs[head].info.Rank {
+					if mfs[idx].info.IsDraft {
+						heurStatus[idx] = "draft"
+					} else {
+						heurStatus[idx] = "superseded_heuristic"
+					}
+					heurSup[idx] = headKey
+				}
+			}
+		}
+		for i, m := range mfs {
+			effStatus := m.rec.canonicalStatus
+			effSup := m.rec.supersededBy
+			if effStatus == "" || effStatus == "active" || effStatus == "superseded_heuristic" || (effStatus == "draft" && m.info.IsDraft) {
+				effStatus = heurStatus[i]
+				effSup = heurSup[i]
+			}
+			if entry, ok := ov.Targets[m.rec.targetKey]; ok {
+				if entry.CanonicalStatus != "" && validCanonicalStatuses[entry.CanonicalStatus] {
+					effStatus = entry.CanonicalStatus
+				}
+				if entry.SupersededBy != "" {
+					effSup = entry.SupersededBy
+				} else if entry.CanonicalStatus == "canonical" || entry.CanonicalStatus == "active" {
+					effSup = ""
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET family_key = ?, canonical_status = ?, superseded_by = ? WHERE target_id = ?`,
+				m.info.FamilyKey, effStatus, effSup, m.rec.targetID); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
 }

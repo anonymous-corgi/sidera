@@ -58,6 +58,10 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		return e.discoverPresaturate(ctx, req)
 	case "upsert_target":
 		return e.discoverUpsertTarget(ctx, req)
+	case "remove_curation":
+		return e.discoverRemoveCuration(ctx, req)
+	case "rename_curation":
+		return e.discoverRenameCuration(ctx, req)
 	case "recompute_ranks":
 		edges, err := e.recomputeLinksAndFamilies(ctx)
 		if err != nil {
@@ -447,16 +451,21 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 
 	var resp memory.DiscoverResponse
 	resp.Status = "ok"
+	missingMarked := 0
+	preserveCurated := e.CurationFilePath() == ""
 
 	for _, root := range roots {
 		info, err := os.Stat(root.AbsPath)
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "")
+		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "", true)
+		seenRelPaths := make(map[string]bool)
+		walkHadErr := false
 
 		err = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
+				walkHadErr = true
 				return nil
 			}
 			if path == root.AbsPath {
@@ -503,8 +512,10 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 				return nil
 			}
 
+			cleanRel := cleanRelPath(relSlash)
+			seenRelPaths[cleanRel] = true
 			rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, ov.Targets[makeTargetKey(root.RootID, relSlash)], nil)
-			target, err := e.upsertTargetRow(ctx, root, rowInput)
+			target, err := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated)
 			if err != nil {
 				return err
 			}
@@ -523,10 +534,45 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		if err != nil {
 			return resp, fmt.Errorf("presaturate %q: %w", root.AbsPath, err)
 		}
+
+		// #111: After a clean unfiltered walk of a root, mark previously active
+		// rows whose files are no longer present on disk as status='missing'.
+		if len(req.IgnoreGlobs) == 0 && !walkHadErr && maxDepth >= 5 {
+			nowStr := e.nowRFC3339()
+			if activeRows, qerr := e.handles.RO.QueryContext(ctx,
+				`SELECT target_id, rel_path FROM knowledge_targets WHERE root_id = ? AND status = 'active'`,
+				root.RootID); qerr == nil {
+				type staleRow struct{ id, rel string }
+				var toMark []staleRow
+				for activeRows.Next() {
+					var id, rp string
+					if activeRows.Scan(&id, &rp) == nil {
+						cRel := cleanRelPath(rp)
+						if !seenRelPaths[cRel] {
+							toMark = append(toMark, staleRow{id: id, rel: cRel})
+						}
+					}
+				}
+				activeRows.Close()
+				for _, sr := range toMark {
+					if _, uerr := e.handles.RW.ExecContext(ctx,
+						`UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`,
+						nowStr, sr.id); uerr == nil {
+						missingMarked++
+					}
+				}
+			}
+		}
 	}
 
 	if linksCount, rerr := e.recomputeLinksAndFamilies(ctx); rerr == nil {
 		resp.Meta = map[string]any{"links_indexed": linksCount}
+	}
+	if missingMarked > 0 {
+		if resp.Meta == nil {
+			resp.Meta = map[string]any{}
+		}
+		resp.Meta["missing_marked"] = missingMarked
 	}
 	if len(roots) > 0 {
 		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = 'needs_presaturate'`)
@@ -535,8 +581,14 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 }
 
 func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if req.RemoveCuration {
+		return e.discoverRemoveCuration(ctx, req)
+	}
+	if strings.TrimSpace(req.RenameTo) != "" {
+		return e.discoverRenameCuration(ctx, req)
+	}
 	if req.RootID == "" || req.RelPath == "" {
-		return memory.DiscoverResponse{}, fmt.Errorf("root_id and rel_path are required for upsert_target")
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: root_id and rel_path are required for upsert_target", memory.ErrInvalidInput)
 	}
 
 	hasCuration := HasCurationFields(req)
@@ -545,18 +597,24 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	}
 
 	if req.KnowledgeKind != "" && !validKnowledgeKinds[strings.ToLower(strings.TrimSpace(req.KnowledgeKind))] {
-		return memory.DiscoverResponse{}, fmt.Errorf("invalid knowledge_kind %q (expected fact_sheet, ledger, design, or note)", req.KnowledgeKind)
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid knowledge_kind %q (expected fact_sheet, ledger, design, or note)", memory.ErrInvalidInput, req.KnowledgeKind)
 	}
 	if req.Volatility != "" && !validVolatilities[strings.ToLower(strings.TrimSpace(req.Volatility))] {
-		return memory.DiscoverResponse{}, fmt.Errorf("invalid volatility %q (expected evergreen or stateful)", req.Volatility)
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid volatility %q (expected evergreen or stateful)", memory.ErrInvalidInput, req.Volatility)
 	}
 	if req.CanonicalStatus != "" && !validCanonicalStatuses[strings.ToLower(strings.TrimSpace(req.CanonicalStatus))] {
-		return memory.DiscoverResponse{}, fmt.Errorf("invalid canonical_status %q", req.CanonicalStatus)
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid canonical_status %q", memory.ErrInvalidInput, req.CanonicalStatus)
 	}
 	if req.VerifiedAt != "" {
 		if _, err := normalizeRFC3339UTC(req.VerifiedAt, ""); err != nil {
-			return memory.DiscoverResponse{}, fmt.Errorf("invalid verified_at timestamp: %w", err)
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid verified_at timestamp: %v", memory.ErrInvalidInput, err)
 		}
+	}
+	if req.Role != "" && !validRoles[strings.ToLower(strings.TrimSpace(req.Role))] {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid role %q", memory.ErrInvalidInput, req.Role)
+	}
+	if req.PromotionPolicy != "" && !validPolicies[strings.ToLower(strings.TrimSpace(req.PromotionPolicy))] {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, req.PromotionPolicy)
 	}
 
 	root, err := e.getRootByID(ctx, req.RootID)
@@ -575,15 +633,9 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		return memory.DiscoverResponse{}, fmt.Errorf("read target %q: %w", req.RelPath, err)
 	}
 
-	if req.Role != "" && !validRoles[req.Role] {
-		return memory.DiscoverResponse{}, fmt.Errorf("invalid role %q", req.Role)
-	}
-	if req.PromotionPolicy != "" && !validPolicies[req.PromotionPolicy] {
-		return memory.DiscoverResponse{}, fmt.Errorf("invalid promotion_policy %q", req.PromotionPolicy)
-	}
-
 	targetKey := makeTargetKey(root.RootID, relSlash)
 	nowStr := e.nowRFC3339()
+	curPath := e.CurationFilePath()
 
 	var overlayEntry CurationEntry
 	if hasCuration {
@@ -597,8 +649,25 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 			return memory.DiscoverResponse{}, oerr
 		}
 		cur := ov.Targets[targetKey]
-		if req.Role != "" {
-			cur.Role = req.Role
+		if req.ClearRole {
+			cur.Role = ""
+		} else if req.Role != "" {
+			cur.Role = strings.ToLower(strings.TrimSpace(req.Role))
+		}
+		if req.ClearScope {
+			cur.Scope = ""
+		} else if strings.TrimSpace(req.Scope) != "" {
+			cur.Scope = strings.TrimSpace(req.Scope)
+		}
+		if req.ClearTitle {
+			cur.Title = ""
+		} else if strings.TrimSpace(req.Title) != "" {
+			cur.Title = strings.TrimSpace(req.Title)
+		}
+		if req.ClearSummary {
+			cur.Summary = ""
+		} else if strings.TrimSpace(req.Summary) != "" {
+			cur.Summary = strings.TrimSpace(req.Summary)
 		}
 		if req.KnowledgeKind != "" {
 			cur.KnowledgeKind = strings.ToLower(strings.TrimSpace(req.KnowledgeKind))
@@ -606,36 +675,66 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		if req.Volatility != "" {
 			cur.Volatility = strings.ToLower(strings.TrimSpace(req.Volatility))
 		}
-		if req.CanonicalStatus != "" {
-			cur.CanonicalStatus = strings.ToLower(strings.TrimSpace(req.CanonicalStatus))
-			if cur.CanonicalStatus == "canonical" || cur.CanonicalStatus == "active" {
-				if strings.TrimSpace(req.SupersededBy) == "" {
-					cur.SupersededBy = ""
-				}
+		normCanon := strings.ToLower(strings.TrimSpace(req.CanonicalStatus))
+		normSup := strings.TrimSpace(req.SupersededBy)
+		// #115: Reject contradictory canonical/active + superseded_by in the same call.
+		if normSup != "" && (normCanon == "canonical" || normCanon == "active") {
+			_ = unlock()
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: cannot set both canonical_status=%q and superseded_by=%q", memory.ErrInvalidInput, normCanon, normSup)
+		}
+		if req.ClearCanonicalStatus {
+			cur.CanonicalStatus = ""
+		} else if normCanon != "" {
+			cur.CanonicalStatus = normCanon
+			if (cur.CanonicalStatus == "canonical" || cur.CanonicalStatus == "active") && normSup == "" {
+				cur.SupersededBy = ""
 			}
 		}
-		if strings.TrimSpace(req.SupersededBy) != "" {
-			cur.SupersededBy = strings.TrimSpace(req.SupersededBy)
+		if req.ClearSupersededBy {
+			cur.SupersededBy = ""
+		} else if normSup != "" {
+			if cerr := e.detectSupersededByCycle(ctx, ov, targetKey, normSup); cerr != nil {
+				_ = unlock()
+				return memory.DiscoverResponse{}, cerr
+			}
+			cur.SupersededBy = normSup
+			// #115: Setting superseded_by automatically transitions active/unset -> superseded.
+			if normCanon == "" && (cur.CanonicalStatus == "" || cur.CanonicalStatus == "active" || cur.CanonicalStatus == "superseded_heuristic") {
+				cur.CanonicalStatus = "superseded"
+			}
 		}
 		if req.AuthorityWeight != nil {
 			clamped := clampAuthorityWeight(*req.AuthorityWeight)
 			cur.AuthorityWeight = &clamped
 		}
-		if strings.TrimSpace(req.EnrichedSummary) != "" {
+		if req.ClearEnrichedSummary {
+			cur.EnrichedSummary = ""
+		} else if strings.TrimSpace(req.EnrichedSummary) != "" {
 			cur.EnrichedSummary = strings.TrimSpace(req.EnrichedSummary)
 		}
-		if len(req.Aliases) > 0 {
+		if req.ClearAliases {
+			cur.Aliases = nil
+		} else if len(req.Aliases) > 0 {
 			cur.Aliases = req.Aliases
 		}
-		if len(req.Tags) > 0 {
+		if req.ClearTags {
+			cur.Tags = nil
+		} else if len(req.Tags) > 0 {
 			cur.Tags = req.Tags
 		}
-		if req.VerifiedAt != "" {
+		if req.ClearVerifiedAt {
+			cur.VerifiedAt = ""
+		} else if req.VerifiedAt != "" {
 			normV, _ := normalizeRFC3339UTC(req.VerifiedAt, nowStr)
 			cur.VerifiedAt = normV
 		}
-		if req.MarkEnriched || cur.EnrichedSummary != "" || len(cur.Aliases) > 0 || cur.CanonicalStatus != "" {
+		// #114a: Stamp enriched_hash ONLY when THIS call explicitly enriches
+		// (mark_enriched, enriched_summary, or aliases) — never as a side effect
+		// of unrelated curation fields or previously stored summaries.
+		if req.MarkEnriched || strings.TrimSpace(req.EnrichedSummary) != "" || len(req.Aliases) > 0 {
 			cur.EnrichedHash = hashHex
+		} else if req.ClearEnrichedSummary && len(cur.Aliases) == 0 {
+			cur.EnrichedHash = ""
 		}
 		cur.UpdatedAt = nowStr
 		cur.UpdatedBy = defaultActor(req.Actor)
@@ -654,11 +753,14 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	}
 
 	rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, overlayEntry, &req)
-	target, err := e.upsertTargetRow(ctx, root, rowInput)
+	// When curation.yaml is active (or a curation write just occurred), write the
+	// exact resolved values without carrying forward stale cleared SQLite columns (#110).
+	preserveCurated := curPath == "" && !hasCuration
+	target, err := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated)
 	if err != nil {
 		return memory.DiscoverResponse{}, err
 	}
-	_, _ = e.recomputeLinksAndFamilies(ctx)
+	_ = e.recomputeSingleTargetAndFamily(ctx, root, targetKey, relSlash)
 
 	// Re-read the target row so returned TargetSummary includes updated family/inlink/stats fields.
 	if refreshed, rerr := e.getTargetByKey(ctx, targetKey); rerr == nil {
@@ -673,12 +775,205 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		"scope":            target.Scope,
 		"canonical_status": target.CanonicalStatus,
 		"curation_write":   hasCuration,
+		"curation_file":    curPath,
 	})
+	respMeta := map[string]any{}
+	if curPath != "" {
+		respMeta["curation_file"] = curPath
+	}
 	return memory.DiscoverResponse{
 		Status:       "ok",
 		IndexedCount: 1,
 		Targets:      []memory.TargetSummary{target},
+		Meta:         respMeta,
 	}, nil
+}
+
+// discoverRemoveCuration deletes a target's curation.yaml entry WITHOUT requiring
+// the target file to still exist on disk (#111). If the file still exists, it is
+// re-indexed cleanly without the overlay; otherwise any DB row is marked missing.
+func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if !e.isCurationAuthorized(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: remove_curation requires guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
+	}
+	if strings.TrimSpace(req.RootID) == "" || strings.TrimSpace(req.RelPath) == "" {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: root_id and rel_path are required for remove_curation", memory.ErrInvalidInput)
+	}
+	relSlash := cleanRelPath(req.RelPath)
+	targetKey := makeTargetKey(strings.TrimSpace(req.RootID), relSlash)
+	curPath := e.CurationFilePath()
+
+	unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if lerr != nil {
+		return memory.DiscoverResponse{}, fmt.Errorf("acquire curation lock: %w", lerr)
+	}
+	ov, oerr := e.loadCurationOverlay()
+	if oerr != nil {
+		_ = unlock()
+		return memory.DiscoverResponse{}, oerr
+	}
+	_, existedInOverlay := ov.Targets[targetKey]
+	if existedInOverlay {
+		delete(ov.Targets, targetKey)
+		if serr := e.saveCurationOverlay(ov); serr != nil {
+			_ = unlock()
+			return memory.DiscoverResponse{}, serr
+		}
+	}
+	_ = unlock()
+
+	// Refresh DB row if target exists on disk; otherwise mark missing cleanly.
+	var targets []memory.TargetSummary
+	if root, rerr := e.getRootByID(ctx, strings.TrimSpace(req.RootID)); rerr == nil {
+		if confined, cerr := confinedPath(root.AbsPath, relSlash, false); cerr == nil {
+			if meta, hashHex, merr := extractFileMetadata(confined, relSlash, root); merr == nil {
+				rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, CurationEntry{}, nil)
+				if t, uerr := e.upsertTargetRowWithOpts(ctx, root, rowInput, false); uerr == nil {
+					_ = e.recomputeSingleTargetAndFamily(ctx, root, targetKey, relSlash)
+					if refreshed, gerr := e.getTargetByKey(ctx, targetKey); gerr == nil {
+						t = refreshed
+					}
+					targets = append(targets, t)
+				}
+			} else {
+				_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_key = ?`, e.nowRFC3339(), targetKey)
+			}
+		} else {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_key = ?`, e.nowRFC3339(), targetKey)
+		}
+	}
+
+	_ = e.logAudit(ctx, e.handles.RW, "target.curation_remove", "target", targetKey, defaultActor(req.Actor),
+		map[string]any{"existed_in_overlay": existedInOverlay},
+		map[string]any{"removed": existedInOverlay, "curation_file": curPath},
+	)
+	return memory.DiscoverResponse{
+		Status:  "ok",
+		Targets: targets,
+		Meta: map[string]any{
+			"removed_key":        targetKey,
+			"existed_in_overlay": existedInOverlay,
+			"curation_file":      curPath,
+		},
+	}, nil
+}
+
+// discoverRenameCuration migrates a curation.yaml entry from an old (possibly
+// deleted) path to a new target_key (and rewrites superseded_by pointers, #111).
+func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if !e.isCurationAuthorized(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: rename_curation requires guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
+	}
+	if strings.TrimSpace(req.RootID) == "" || strings.TrimSpace(req.RelPath) == "" || strings.TrimSpace(req.RenameTo) == "" {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: root_id, rel_path, and rename_to are required for rename_curation", memory.ErrInvalidInput)
+	}
+	oldRootID := strings.TrimSpace(req.RootID)
+	oldRel := cleanRelPath(req.RelPath)
+	oldKey := makeTargetKey(oldRootID, oldRel)
+
+	newRootID := oldRootID
+	newRel := cleanRelPath(req.RenameTo)
+	if idx := strings.Index(strings.TrimSpace(req.RenameTo), ":"); idx > 0 {
+		newRootID = strings.TrimSpace(req.RenameTo[:idx])
+		newRel = cleanRelPath(req.RenameTo[idx+1:])
+	}
+	newKey := makeTargetKey(newRootID, newRel)
+	if newKey == oldKey {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: rename_to %q is identical to source %q", memory.ErrInvalidInput, newKey, oldKey)
+	}
+	curPath := e.CurationFilePath()
+
+	unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if lerr != nil {
+		return memory.DiscoverResponse{}, fmt.Errorf("acquire curation lock: %w", lerr)
+	}
+	ov, oerr := e.loadCurationOverlay()
+	if oerr != nil {
+		_ = unlock()
+		return memory.DiscoverResponse{}, oerr
+	}
+	entry, ok := ov.Targets[oldKey]
+	if !ok {
+		_ = unlock()
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation entry %q not found in curation.yaml", memory.ErrNotFound, oldKey)
+	}
+	entry.UpdatedAt = e.nowRFC3339()
+	entry.UpdatedBy = defaultActor(req.Actor)
+	delete(ov.Targets, oldKey)
+	ov.Targets[newKey] = entry
+	rewrittenRefs := 0
+	for k, v := range ov.Targets {
+		if v.SupersededBy == oldKey {
+			v.SupersededBy = newKey
+			ov.Targets[k] = v
+			rewrittenRefs++
+		}
+	}
+	if serr := e.saveCurationOverlay(ov); serr != nil {
+		_ = unlock()
+		return memory.DiscoverResponse{}, serr
+	}
+	_ = unlock()
+
+	// Mark old DB row missing if old file is gone, rewrite DB superseded_by, and re-index new file if present.
+	nowStr := e.nowRFC3339()
+	_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE superseded_by = ?`, newKey, nowStr, oldKey)
+	if oldRoot, rerr := e.getRootByID(ctx, oldRootID); rerr == nil {
+		if _, cerr := confinedPath(oldRoot.AbsPath, oldRel, false); cerr != nil {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_key = ?`, nowStr, oldKey)
+		}
+	}
+	var targets []memory.TargetSummary
+	if newRoot, rerr := e.getRootByID(ctx, newRootID); rerr == nil {
+		if confined, cerr := confinedPath(newRoot.AbsPath, newRel, false); cerr == nil {
+			if meta, hashHex, merr := extractFileMetadata(confined, newRel, newRoot); merr == nil {
+				rowInput := mergeTargetPrecedence(newRoot, newRel, meta, hashHex, entry, nil)
+				if t, uerr := e.upsertTargetRowWithOpts(ctx, newRoot, rowInput, false); uerr == nil {
+					_ = e.recomputeSingleTargetAndFamily(ctx, newRoot, newKey, newRel)
+					if refreshed, gerr := e.getTargetByKey(ctx, newKey); gerr == nil {
+						t = refreshed
+					}
+					targets = append(targets, t)
+				}
+			}
+		}
+	}
+
+	_ = e.logAudit(ctx, e.handles.RW, "target.curation_rename", "target", newKey, defaultActor(req.Actor),
+		map[string]any{"old_key": oldKey},
+		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "curation_file": curPath},
+	)
+	return memory.DiscoverResponse{
+		Status:       "ok",
+		IndexedCount: len(targets),
+		Targets:      targets,
+		Meta: map[string]any{
+			"old_key":                 oldKey,
+			"new_key":                 newKey,
+			"rewritten_superseded_by": rewrittenRefs,
+			"curation_file":           curPath,
+		},
+	}, nil
+}
+
+// reindexSingleTargetBestEffort refreshes one target after apply/revert while
+// preserving existing curated SQLite columns if curation.yaml is temporarily
+// unparseable (#112) and running incremental single-target family/link update (#113).
+func (e *CoreEngine) reindexSingleTargetBestEffort(ctx context.Context, root memory.RootEntry, relPath, confined string) {
+	meta, hashHex, merr := extractFileMetadata(confined, relPath, root)
+	if merr != nil {
+		return
+	}
+	ov, oerr := e.loadCurationOverlay()
+	var ovEntry CurationEntry
+	preserveCurated := e.CurationFilePath() == "" || oerr != nil
+	if oerr == nil {
+		ovEntry = ov.Targets[makeTargetKey(root.RootID, relPath)]
+	}
+	rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
+	if _, uerr := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated); uerr == nil {
+		_ = e.recomputeSingleTargetAndFamily(ctx, root, makeTargetKey(root.RootID, relPath), relPath)
+	}
 }
 
 type targetUpsertInput struct {
@@ -765,6 +1060,15 @@ func mergeTargetPrecedence(
 	if overlay.Role != "" && validRoles[overlay.Role] {
 		role = overlay.Role
 	}
+	if overlay.Scope != "" {
+		scope = overlay.Scope
+	}
+	if overlay.Title != "" {
+		title = overlay.Title
+	}
+	if overlay.Summary != "" {
+		summary = overlay.Summary
+	}
 	if overlay.KnowledgeKind != "" && validKnowledgeKinds[overlay.KnowledgeKind] {
 		knowledgeKind = overlay.KnowledgeKind
 	}
@@ -798,15 +1102,10 @@ func mergeTargetPrecedence(
 		enrichedHash = overlay.EnrichedHash
 	}
 
-	// Final safety defaults.
+	// Final safety defaults (#115): standalone files default to "active" until a
+	// multi-member version family is computed in recomputeLinksAndFamilies.
 	if canonicalStatus == "" {
-		if fam.IsDraft {
-			canonicalStatus = "draft"
-		} else if fam.IsMaster {
-			canonicalStatus = "canonical"
-		} else {
-			canonicalStatus = "active"
-		}
+		canonicalStatus = "active"
 	}
 	if !validVolatilities[volatility] {
 		volatility = "evergreen"
@@ -854,14 +1153,24 @@ func (e *CoreEngine) upsertTargetRow(
 	root memory.RootEntry,
 	in targetUpsertInput,
 ) (memory.TargetSummary, error) {
+	return e.upsertTargetRowWithOpts(ctx, root, in, e.CurationFilePath() == "")
+}
+
+func (e *CoreEngine) upsertTargetRowWithOpts(
+	ctx context.Context,
+	root memory.RootEntry,
+	in targetUpsertInput,
+	preserveCurated bool,
+) (memory.TargetSummary, error) {
 	nowStr := e.nowRFC3339()
 	relSlash := cleanRelPath(in.RelPath)
 	targetKey := makeTargetKey(root.RootID, relSlash)
 	targetID := deterministicTargetID(targetKey)
 
 	// Track content_changed_at accurately (Opus P1 #10): preserve prior timestamp
-	// when content_hash is unchanged, and preserve curation fields if no overlay file
-	// is configured (in-memory/test DBs without curation.yaml).
+	// when content_hash is unchanged. ONLY carry forward prior SQLite curation
+	// columns when preserveCurated is true (in-memory DB without curation.yaml,
+	// or temporarily unparseable curation.yaml during apply/revert — #110, #112).
 	var prevHash, prevChangedAt, prevEnrichedSummary, prevAliases, prevVerifiedAt, prevEnrichedHash string
 	hasExisting := e.handles.RO.QueryRowContext(ctx, `
 		SELECT content_hash, content_changed_at, enriched_summary, aliases_json, verified_at, enriched_hash
@@ -873,17 +1182,19 @@ func (e *CoreEngine) upsertTargetRow(
 	if hasExisting && prevHash == in.ContentHash && prevChangedAt != "" {
 		contentChangedAt = prevChangedAt
 	}
-	if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
-		in.EnrichedSummary = prevEnrichedSummary
-	}
-	if len(in.Aliases) == 0 && prevAliases != "" && prevAliases != "[]" {
-		in.Aliases = unmarshalStringSlice(prevAliases)
-	}
-	if in.VerifiedAt == "" && prevVerifiedAt != "" {
-		in.VerifiedAt = prevVerifiedAt
-	}
-	if in.EnrichedHash == "" && prevEnrichedHash != "" {
-		in.EnrichedHash = prevEnrichedHash
+	if preserveCurated {
+		if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
+			in.EnrichedSummary = prevEnrichedSummary
+		}
+		if len(in.Aliases) == 0 && prevAliases != "" && prevAliases != "[]" {
+			in.Aliases = unmarshalStringSlice(prevAliases)
+		}
+		if in.VerifiedAt == "" && prevVerifiedAt != "" {
+			in.VerifiedAt = prevVerifiedAt
+		}
+		if in.EnrichedHash == "" && prevEnrichedHash != "" {
+			in.EnrichedHash = prevEnrichedHash
+		}
 	}
 
 	_, err := e.handles.RW.ExecContext(ctx, `
@@ -1077,25 +1388,47 @@ func resolveAbsForExclusion(raw string) string {
 
 // effectiveExclusionsForRoot returns (glob/prefix patterns, internal abs paths)
 // to exclude during presaturate and check_drift. Sidera automatically skips its
-// own proposal_store directory, manifest_path, and .sidera-tmp-* files when
-// they reside inside a root, in addition to any user-configured exclude_paths.
-func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlobs []string, extraManifest string) (patterns []string, skipAbs []string) {
+// own control-plane files (proposal_store, manifest_path, curation.yaml,
+// memory.yaml, memory.db*, policy_file, and .sidera-tmp-*) when they reside
+// inside a root, in addition to any user-configured exclude_paths (#115).
+func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlobs []string, extraManifest string, skipPolicyFile bool) (patterns []string, skipAbs []string) {
 	patterns = append(patterns, cleanExcludeList(root.ExcludePaths)...)
 	patterns = append(patterns, cleanExcludeList(extraGlobs)...)
 
-	if base, _, _, _, enabled, err := e.resolveProposalStoreDirs(""); err == nil && enabled && base != "" {
-		if p := resolveAbsForExclusion(base); p != "" {
+	addSkip := func(raw string) {
+		if p := resolveAbsForExclusion(raw); p != "" {
 			skipAbs = append(skipAbs, p)
 		}
+	}
+
+	if base, _, _, _, enabled, err := e.resolveProposalStoreDirs(""); err == nil && enabled && base != "" {
+		addSkip(base)
 	}
 	if mp := strings.TrimSpace(e.cfg.ProposalStore.ManifestPath); mp != "" {
-		if p := resolveAbsForExclusion(mp); p != "" {
-			skipAbs = append(skipAbs, p)
-		}
+		addSkip(mp)
 	}
 	if mp := strings.TrimSpace(extraManifest); mp != "" {
-		if p := resolveAbsForExclusion(mp); p != "" {
-			skipAbs = append(skipAbs, p)
+		addSkip(mp)
+	}
+	if curPath, err := e.curationFilePath(); err == nil && curPath != "" {
+		addSkip(curPath)
+	}
+	if lf := strings.TrimSpace(e.cfg.LoadedFrom); lf != "" {
+		addSkip(lf)
+	}
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		addSkip(e.handles.Path)
+		addSkip(e.handles.Path + "-wal")
+		addSkip(e.handles.Path + "-shm")
+		addSkip(e.handles.Path + ".lock")
+		addSkip(e.handles.Path + ".migrate.lock")
+	}
+	if skipPolicyFile && strings.TrimSpace(root.PolicyFile) != "" {
+		pf := strings.TrimSpace(root.PolicyFile)
+		if filepath.IsAbs(pf) || strings.HasPrefix(pf, "~/") {
+			addSkip(pf)
+		} else if root.AbsPath != "" {
+			addSkip(filepath.Join(root.AbsPath, pf))
 		}
 	}
 	return patterns, skipAbs
@@ -1117,7 +1450,7 @@ func (e *CoreEngine) checkRootWriteExclusion(root memory.RootEntry, lexicalRel, 
 		return fmt.Errorf("refusing write through symlink path %q (resolves to %q) under root %q", lexSlash, resSlash, root.RootID)
 	}
 
-	patterns, skipAbs := e.effectiveExclusionsForRoot(root, nil, "")
+	patterns, skipAbs := e.effectiveExclusionsForRoot(root, nil, "", blockPolicyFile)
 
 	addSkip := func(p string) {
 		if abs := resolveAbsForExclusion(p); abs != "" {
@@ -1262,7 +1595,7 @@ func (e *CoreEngine) computeDriftDetailed(
 			RootID:       rid,
 			AbsPath:      rAbs,
 			ExcludePaths: unmarshalStringSlice(exclJSON),
-		}, ignoreGlobs, manifestOut)
+		}, ignoreGlobs, manifestOut, true)
 		exclCache[rid] = struct {
 			patterns []string
 			skipAbs  []string
@@ -1413,7 +1746,7 @@ func (e *CoreEngine) computeDriftDetailed(
 			if err != nil || !info.IsDir() {
 				continue
 			}
-			exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, ignoreGlobs, manifestOut)
+			exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, ignoreGlobs, manifestOut, true)
 			_ = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil || path == root.AbsPath {
 					return nil

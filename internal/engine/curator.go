@@ -755,16 +755,7 @@ func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory
 		if mirror.PostSHA == "" {
 			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, relPath)
 		} else if confined, _, _, cerr := confinedPathWithRel(root.AbsPath, relPath, true); cerr == nil {
-			if meta, hashHex, merr := extractFileMetadata(confined, relPath, root); merr == nil {
-				ov, oerr := e.loadCurationOverlay()
-				var ovEntry CurationEntry
-				if oerr == nil {
-					ovEntry = ov.Targets[makeTargetKey(root.RootID, relPath)]
-				}
-				rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
-				_, _ = e.upsertTargetRow(ctx, root, rowInput)
-				_, _ = e.recomputeLinksAndFamilies(ctx)
-			}
+			e.reindexSingleTargetBestEffort(ctx, root, relPath, confined)
 		}
 	}
 

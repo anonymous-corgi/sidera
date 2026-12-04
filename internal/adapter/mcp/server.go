@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/anonymous-corgi/sidera/internal/engine"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -31,27 +32,13 @@ type Options struct {
 
 func isRestrictedTargetMutation(in memory.DiscoverRequest) bool {
 	mode := strings.ToLower(strings.TrimSpace(in.Mode))
-	if mode == "mark_missing" || mode == "remove_curation" {
+	if mode == "mark_missing" || mode == "remove_curation" || mode == "rename_curation" {
 		return true
 	}
 	if mode != "upsert_target" {
 		return false
 	}
-	return strings.TrimSpace(in.Role) != "" ||
-		strings.TrimSpace(in.Scope) != "" ||
-		strings.TrimSpace(in.Title) != "" ||
-		strings.TrimSpace(in.Summary) != "" ||
-		len(in.Tags) > 0 ||
-		strings.TrimSpace(in.PromotionPolicy) != "" ||
-		strings.TrimSpace(in.KnowledgeKind) != "" ||
-		strings.TrimSpace(in.Volatility) != "" ||
-		strings.TrimSpace(in.CanonicalStatus) != "" ||
-		strings.TrimSpace(in.SupersededBy) != "" ||
-		in.AuthorityWeight != nil ||
-		strings.TrimSpace(in.EnrichedSummary) != "" ||
-		len(in.Aliases) > 0 ||
-		strings.TrimSpace(in.VerifiedAt) != "" ||
-		in.MarkEnriched
+	return engine.HasCurationFields(in) || strings.TrimSpace(in.PromotionPolicy) != ""
 }
 
 // NewServer constructs an MCP server exposing Sidera's 6 orthogonal Engine verbs

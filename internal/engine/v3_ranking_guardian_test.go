@@ -244,7 +244,7 @@ func TestV3RankingCJKRoleRulesSkillGroupingAndOverlayDurability(t *testing.T) {
 
 	fbResp, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode:  "feedback",
-		Actor: "worker-1",
+		Actor: "guardian-agent",
 		Feedback: &memory.TargetFeedbackInput{
 			TargetKey: "ai-space:documents/hobbies/coffee-bean-preferences.md",
 			Signal:    "verified",

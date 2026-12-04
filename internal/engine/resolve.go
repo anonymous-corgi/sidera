@@ -861,15 +861,8 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 	//    scope & curation overlay — #108, #112, #113) before writing Markdown back.
 	if isDelete {
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, relPath)
-	} else if meta, hashHex, merr := extractFileMetadata(confined, relPath, root); merr == nil {
-		ov, oerr := e.loadCurationOverlay()
-		var ovEntry CurationEntry
-		if oerr == nil {
-			ovEntry = ov.Targets[makeTargetKey(root.RootID, relPath)]
-		}
-		rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
-		_, _ = e.upsertTargetRow(ctx, root, rowInput)
-		_, _ = e.recomputeLinksAndFamilies(ctx)
+	} else {
+		e.reindexSingleTargetBestEffort(ctx, root, relPath, confined)
 	}
 
 	updated, err := e.getProposalByID(ctx, prop.ProposalID)
@@ -1188,15 +1181,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	}
 
 	if existed {
-		if meta, hashHex, merr := extractFileMetadata(confined, relPath, root); merr == nil {
-			ov, oerr := e.loadCurationOverlay()
-			var ovEntry CurationEntry
-			if oerr == nil {
-				ovEntry = ov.Targets[makeTargetKey(root.RootID, relPath)]
-			}
-			rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
-			_, _ = e.upsertTargetRow(ctx, root, rowInput)
-		}
+		e.reindexSingleTargetBestEffort(ctx, root, relPath, confined)
 	} else {
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, cleanRelPath(relPath))
 	}

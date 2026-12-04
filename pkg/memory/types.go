@@ -386,28 +386,40 @@ type DriftItem struct {
 }
 
 type DiscoverRequest struct {
-	Mode             string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, recompute_ranks, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
-	Root             *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
-	RootPaths        []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
-	AccessMode       string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
-	RootID           string         `json:"root_id,omitempty" jsonschema:"Target root_id for upsert_target, check_drift, or mark_missing"`
-	RelPath          string         `json:"rel_path,omitempty" jsonschema:"Relative file path inside root_id"`
-	Role             string         `json:"role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference, or custom"`
-	Scope            string         `json:"scope,omitempty" jsonschema:"Logical scope for indexed target"`
-	Title            string         `json:"title,omitempty" jsonschema:"Human-readable title"`
-	Summary          string         `json:"summary,omitempty" jsonschema:"Concise summary of the target file"`
-	Tags             []string       `json:"tags,omitempty" jsonschema:"Tags for target search"`
-	PromotionPolicy  string         `json:"promotion_policy,omitempty" jsonschema:"Override promotion_policy for this target"`
-	// Privileged curation overlay fields (Tier 0 — require guardian/admin actor and rejected on --disable-resolve MCP):
-	KnowledgeKind    string         `json:"knowledge_kind,omitempty" jsonschema:"Curation: fact_sheet, ledger, design, or note"`
-	Volatility       string         `json:"volatility,omitempty" jsonschema:"Curation: evergreen or stateful"`
-	CanonicalStatus  string         `json:"canonical_status,omitempty" jsonschema:"Curation: canonical, active, draft, superseded, or archived"`
-	SupersededBy     string         `json:"superseded_by,omitempty" jsonschema:"Curation: natural key root_id:rel_path of superseding target"`
-	AuthorityWeight  *float64       `json:"authority_weight,omitempty" jsonschema:"Curation: authority multiplier clamped to [0.5, 2.0]"`
-	EnrichedSummary  string         `json:"enriched_summary,omitempty" jsonschema:"Curation: LLM-curated high-signal summary"`
-	Aliases          []string       `json:"aliases,omitempty" jsonschema:"Curation: bilingual search aliases/synonyms"`
-	VerifiedAt       string         `json:"verified_at,omitempty" jsonschema:"Curation: RFC3339 timestamp of last accuracy verification"`
-	MarkEnriched     bool           `json:"mark_enriched,omitempty" jsonschema:"Curation: stamp enriched_hash = current content_hash"`
+	Mode                 string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, remove_curation, rename_curation, recompute_ranks, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
+	Root                 *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
+	RootPaths            []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
+	AccessMode           string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
+	RootID               string         `json:"root_id,omitempty" jsonschema:"Target root_id for upsert_target, remove_curation, rename_curation, check_drift, or mark_missing"`
+	RelPath              string         `json:"rel_path,omitempty" jsonschema:"Relative file path inside root_id"`
+	Role                 string         `json:"role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference, or custom"`
+	Scope                string         `json:"scope,omitempty" jsonschema:"Logical scope for indexed target"`
+	Title                string         `json:"title,omitempty" jsonschema:"Human-readable title"`
+	Summary              string         `json:"summary,omitempty" jsonschema:"Concise summary of the target file"`
+	Tags                 []string       `json:"tags,omitempty" jsonschema:"Tags for target search"`
+	PromotionPolicy      string         `json:"promotion_policy,omitempty" jsonschema:"Override promotion_policy for this target"`
+	// Privileged curation overlay fields (Tier 0 — require guardian/admin/human actor and rejected on default MCP):
+	KnowledgeKind        string         `json:"knowledge_kind,omitempty" jsonschema:"Curation: fact_sheet, ledger, design, or note"`
+	Volatility           string         `json:"volatility,omitempty" jsonschema:"Curation: evergreen or stateful"`
+	CanonicalStatus      string         `json:"canonical_status,omitempty" jsonschema:"Curation: canonical, active, draft, superseded, or archived"`
+	SupersededBy         string         `json:"superseded_by,omitempty" jsonschema:"Curation: natural key root_id:rel_path of superseding target"`
+	AuthorityWeight      *float64       `json:"authority_weight,omitempty" jsonschema:"Curation: authority multiplier clamped to [0.5, 2.0]"`
+	EnrichedSummary      string         `json:"enriched_summary,omitempty" jsonschema:"Curation: LLM-curated high-signal summary"`
+	Aliases              []string       `json:"aliases,omitempty" jsonschema:"Curation: bilingual search aliases/synonyms"`
+	VerifiedAt           string         `json:"verified_at,omitempty" jsonschema:"Curation: RFC3339 timestamp of last accuracy verification"`
+	MarkEnriched         bool           `json:"mark_enriched,omitempty" jsonschema:"Curation: stamp enriched_hash = current content_hash"`
+	ClearAliases         bool           `json:"clear_aliases,omitempty" jsonschema:"Curation: explicitly clear curated aliases"`
+	ClearTags            bool           `json:"clear_tags,omitempty" jsonschema:"Curation: explicitly clear curated tags"`
+	ClearEnrichedSummary bool           `json:"clear_enriched_summary,omitempty" jsonschema:"Curation: explicitly clear enriched_summary"`
+	ClearSupersededBy    bool           `json:"clear_superseded_by,omitempty" jsonschema:"Curation: explicitly clear superseded_by"`
+	ClearVerifiedAt      bool           `json:"clear_verified_at,omitempty" jsonschema:"Curation: explicitly clear verified_at"`
+	ClearCanonicalStatus bool           `json:"clear_canonical_status,omitempty" jsonschema:"Curation: explicitly clear canonical_status override"`
+	ClearRole            bool           `json:"clear_role,omitempty" jsonschema:"Curation: explicitly clear role override"`
+	ClearTitle           bool           `json:"clear_title,omitempty" jsonschema:"Curation: explicitly clear title override"`
+	ClearSummary         bool           `json:"clear_summary,omitempty" jsonschema:"Curation: explicitly clear summary override"`
+	ClearScope           bool           `json:"clear_scope,omitempty" jsonschema:"Curation: explicitly clear scope override"`
+	RemoveCuration       bool           `json:"remove_curation,omitempty" jsonschema:"Curation: remove target's entry from curation.yaml (works even if file is deleted)"`
+	RenameTo             string         `json:"rename_to,omitempty" jsonschema:"Curation: move target's curation.yaml entry to new rel_path or root_id:rel_path"`
 	Source           *SourceSpec    `json:"source,omitempty" jsonschema:"External/self-managed table definition for register_source/update_source"`
 	SourceID         string         `json:"source_id,omitempty" jsonschema:"Source ID for mark_source_dormant or retire_source"`
 	Force            bool           `json:"force,omitempty" jsonschema:"Bypass reuse-first duplicate guard on register_source"`

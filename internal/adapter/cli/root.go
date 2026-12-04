@@ -461,13 +461,15 @@ func NewRootCmd() *cobra.Command {
 
 	// discover curate — Tier-0 curation overlay mutation for Guardian/admin/human sessions
 	var curateRootID, curateRelPath, curateRole, curateScope, curateTitle, curateSummary, curateEnrichedSummary string
-	var curateKind, curateVol, curateCanonical, curateSupersededBy, curateVerifiedAt, curateActor string
+	var curateKind, curateVol, curateCanonical, curateSupersededBy, curateVerifiedAt, curateActor, curateRenameTo string
 	var curateTags, curateAliases []string
 	var curateAuthWeight float64
-	var curateMarkEnriched bool
+	var curateMarkEnriched, curateRemove bool
+	var curateClearAliases, curateClearTags, curateClearEnriched, curateClearSuperseded bool
+	var curateClearVerified, curateClearCanonical, curateClearRole, curateClearTitle, curateClearSummary, curateClearScope bool
 	discoverCurateCmd := &cobra.Command{
 		Use:   "curate",
-		Short: "Enrich or curate a target's Tier-0 metadata in curation.yaml and SQLite (requires --actor or SIDERA_ACTOR)",
+		Short: "Enrich, clear, remove, or rename a target's Tier-0 metadata in curation.yaml and SQLite (requires --actor or SIDERA_ACTOR)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// #97c: Never default curate actor to guardian-agent.
 			actor := resolveCLIActor(curateActor, "")
@@ -480,29 +482,47 @@ func NewRootCmd() *cobra.Command {
 			}
 			defer eng.Close()
 
+			mode := "upsert_target"
+			if curateRemove {
+				mode = "remove_curation"
+			} else if strings.TrimSpace(curateRenameTo) != "" {
+				mode = "rename_curation"
+			}
 			var authPtr *float64
 			if cmd.Flags().Changed("authority-weight") {
 				authPtr = &curateAuthWeight
 			}
 			resp, err := eng.Discover(cmd.Context(), memory.DiscoverRequest{
-				Mode:            "upsert_target",
-				RootID:          curateRootID,
-				RelPath:         curateRelPath,
-				Role:            curateRole,
-				Scope:           curateScope,
-				Title:           curateTitle,
-				Summary:         curateSummary,
-				Tags:            curateTags,
-				KnowledgeKind:   curateKind,
-				Volatility:      curateVol,
-				CanonicalStatus: curateCanonical,
-				SupersededBy:    curateSupersededBy,
-				AuthorityWeight: authPtr,
-				EnrichedSummary: curateEnrichedSummary,
-				Aliases:         curateAliases,
-				VerifiedAt:      curateVerifiedAt,
-				MarkEnriched:    curateMarkEnriched,
-				Actor:           actor,
+				Mode:                 mode,
+				RootID:               curateRootID,
+				RelPath:              curateRelPath,
+				Role:                 curateRole,
+				Scope:                curateScope,
+				Title:                curateTitle,
+				Summary:              curateSummary,
+				Tags:                 curateTags,
+				KnowledgeKind:        curateKind,
+				Volatility:           curateVol,
+				CanonicalStatus:      curateCanonical,
+				SupersededBy:         curateSupersededBy,
+				AuthorityWeight:      authPtr,
+				EnrichedSummary:      curateEnrichedSummary,
+				Aliases:              curateAliases,
+				VerifiedAt:           curateVerifiedAt,
+				MarkEnriched:         curateMarkEnriched,
+				ClearAliases:         curateClearAliases,
+				ClearTags:            curateClearTags,
+				ClearEnrichedSummary: curateClearEnriched,
+				ClearSupersededBy:    curateClearSuperseded,
+				ClearVerifiedAt:      curateClearVerified,
+				ClearCanonicalStatus: curateClearCanonical,
+				ClearRole:            curateClearRole,
+				ClearTitle:           curateClearTitle,
+				ClearSummary:         curateClearSummary,
+				ClearScope:           curateClearScope,
+				RemoveCuration:       curateRemove,
+				RenameTo:             curateRenameTo,
+				Actor:                actor,
 			})
 			if err != nil {
 				return err
@@ -526,6 +546,18 @@ func NewRootCmd() *cobra.Command {
 	discoverCurateCmd.Flags().Float64Var(&curateAuthWeight, "authority-weight", 1.0, "Authority multiplier clamped to [0.5, 2.0]")
 	discoverCurateCmd.Flags().StringVar(&curateVerifiedAt, "verified-at", "", "RFC3339 accuracy verification timestamp")
 	discoverCurateCmd.Flags().BoolVar(&curateMarkEnriched, "mark-enriched", false, "Stamp enriched_hash = current content_hash")
+	discoverCurateCmd.Flags().BoolVar(&curateClearAliases, "clear-aliases", false, "Clear curated aliases")
+	discoverCurateCmd.Flags().BoolVar(&curateClearTags, "clear-tags", false, "Clear curated tags")
+	discoverCurateCmd.Flags().BoolVar(&curateClearEnriched, "clear-enriched-summary", false, "Clear enriched_summary")
+	discoverCurateCmd.Flags().BoolVar(&curateClearSuperseded, "clear-superseded-by", false, "Clear superseded_by")
+	discoverCurateCmd.Flags().BoolVar(&curateClearVerified, "clear-verified-at", false, "Clear verified_at")
+	discoverCurateCmd.Flags().BoolVar(&curateClearCanonical, "clear-canonical-status", false, "Clear canonical_status override")
+	discoverCurateCmd.Flags().BoolVar(&curateClearRole, "clear-role", false, "Clear role override")
+	discoverCurateCmd.Flags().BoolVar(&curateClearTitle, "clear-title", false, "Clear title override")
+	discoverCurateCmd.Flags().BoolVar(&curateClearSummary, "clear-summary", false, "Clear summary override")
+	discoverCurateCmd.Flags().BoolVar(&curateClearScope, "clear-scope", false, "Clear scope override")
+	discoverCurateCmd.Flags().BoolVar(&curateRemove, "remove", false, "Remove target entry from curation.yaml (works even if file is deleted)")
+	discoverCurateCmd.Flags().StringVar(&curateRenameTo, "rename-to", "", "Rename curation.yaml entry to new rel_path or root_id:rel_path")
 	discoverCurateCmd.Flags().StringVar(&curateActor, "actor", "", "Curation actor (required unless $SIDERA_ACTOR is set; e.g. guardian-agent or a configured human_actors identity)")
 	discoverCmd.AddCommand(discoverCurateCmd)
 	rootCmd.AddCommand(discoverCmd)
@@ -934,8 +966,9 @@ func NewRootCmd() *cobra.Command {
 			}
 			dbAbs, _ := config.ExpandPath(cfg.Database.Path)
 			if err := printJSON(cmd, map[string]any{
-				"database": dbAbs,
-				"health":   doc,
+				"database":      dbAbs,
+				"curation_file": eng.CurationFilePath(),
+				"health":        doc,
 			}); err != nil {
 				return err
 			}

@@ -56,109 +56,135 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 	}
 
 	resp := memory.ReflectResponse{Mode: "diagnose", Status: "ok"}
+	sectionErrors := map[string]string{}
+	recordSectionErr := func(name string, err error) {
+		if err != nil {
+			sectionErrors[name] = err.Error()
+		}
+	}
 
 	if want("stale") {
 		stale, err := e.findStaleMemories(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("stale", err)
+		} else {
+			resp.StaleMemories = stale
 		}
-		resp.StaleMemories = stale
 	}
 
 	if want("duplicates") {
 		dups, err := e.findDuplicatePairs(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("duplicates", err)
+		} else {
+			resp.DuplicatePairs = dups
 		}
-		resp.DuplicatePairs = dups
 	}
 
 	if want("suspects") {
 		suspects, err := e.findOverrideSuspects(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("suspects", err)
+		} else {
+			resp.OverrideSuspects = suspects
 		}
-		resp.OverrideSuspects = suspects
 	}
 
 	if want("promotions") {
 		clusters, err := e.findPromotionClusters(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("promotions", err)
+		} else {
+			resp.PromotionCandidates = clusters
 		}
-		resp.PromotionCandidates = clusters
 	}
 
 	if want("dormant_sources") {
 		dormant, err := e.findDormantSources(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("dormant_sources", err)
+		} else {
+			resp.DormantSources = dormant
 		}
-		resp.DormantSources = dormant
 	}
 
 	if want("drift") {
 		drift, err := e.computeDrift(ctx, "", req.Scope, false)
 		if err != nil {
-			return resp, err
+			recordSectionErr("drift", err)
+		} else {
+			resp.FileDrift = drift
 		}
-		resp.FileDrift = drift
 	}
 
 	if want("pending_proposals") {
 		pending, total, truncated, err := e.findPendingProposalsDetailed(ctx, req.Scope)
 		if err != nil {
-			return resp, err
-		}
-		resp.PendingProposals = pending
-		if resp.Meta == nil {
-			resp.Meta = make(map[string]any)
-		}
-		resp.Meta["pending_proposals_total"] = total
-		resp.Meta["pending_proposals_truncated"] = truncated
-		if unsynced := e.findUnsyncedProposalWriteBacks(ctx); len(unsynced) > 0 {
-			resp.Meta["unsynced_writebacks"] = unsynced
+			recordSectionErr("pending_proposals", err)
+		} else {
+			resp.PendingProposals = pending
+			if resp.Meta == nil {
+				resp.Meta = make(map[string]any)
+			}
+			resp.Meta["pending_proposals_total"] = total
+			resp.Meta["pending_proposals_truncated"] = truncated
+			if unsynced := e.findUnsyncedProposalWriteBacks(ctx); len(unsynced) > 0 {
+				resp.Meta["unsynced_writebacks"] = unsynced
+			}
 		}
 	}
 
 	if want("unenriched_targets") {
 		unenriched, err := e.findUnenrichedTargets(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("unenriched_targets", err)
+		} else {
+			resp.UnenrichedTargets = unenriched
 		}
-		resp.UnenrichedTargets = unenriched
 	}
 
 	if want("version_conflicts") {
 		conflicts, err := e.findVersionConflicts(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("version_conflicts", err)
+		} else {
+			resp.VersionConflicts = conflicts
 		}
-		resp.VersionConflicts = conflicts
 	}
 
 	if want("stale_stateful") {
 		staleStateful, err := e.findStaleStatefulTargets(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("stale_stateful", err)
+		} else {
+			resp.StaleStatefulTargets = staleStateful
 		}
-		resp.StaleStatefulTargets = staleStateful
 	}
 
 	if want("search_telemetry") {
 		telemetry, err := e.buildSearchTelemetrySummary(ctx, req.Scope)
 		if err != nil {
-			return resp, err
+			recordSectionErr("search_telemetry", err)
+		} else {
+			resp.SearchTelemetry = telemetry
 		}
-		resp.SearchTelemetry = telemetry
 	}
 
 	if want("curation_anomalies") {
 		anomalies, err := e.findCurationAnomalies(ctx)
 		if err != nil {
-			return resp, err
+			recordSectionErr("curation_anomalies", err)
 		}
-		resp.CurationAnomalies = anomalies
+		if len(anomalies) > 0 {
+			resp.CurationAnomalies = anomalies
+		}
+	}
+
+	if len(sectionErrors) > 0 {
+		if resp.Meta == nil {
+			resp.Meta = make(map[string]any)
+		}
+		resp.Meta["section_errors"] = sectionErrors
 	}
 
 	return resp, nil
@@ -604,6 +630,16 @@ func (e *CoreEngine) findVersionConflicts(ctx context.Context, scopePrefix strin
 	var groups []memory.VersionConflictGroup
 	seenGroup := make(map[string]bool)
 
+	isConfirmedInOverlay := func(tk string) bool {
+		entry, ok := ov.Targets[tk]
+		if !ok {
+			return false
+		}
+		// #114c: Only a valid explicit canonical_status counts as confirming a
+		// version family — verified_at or aliases alone must not silence conflicts!
+		return entry.CanonicalStatus != "" && validCanonicalStatuses[entry.CanonicalStatus]
+	}
+
 	// 1. Multi-member families not yet confirmed in curation.yaml overlay.
 	for fk, members := range byFamily {
 		if len(members) < 2 {
@@ -615,7 +651,7 @@ func (e *CoreEngine) findVersionConflicts(ctx context.Context, scopePrefix strin
 			if m.SupersededBy != "" && suggestedHead == "" {
 				suggestedHead = m.SupersededBy
 			}
-			if _, ok := ov.Targets[m.TargetKey]; !ok {
+			if !isConfirmedInOverlay(m.TargetKey) {
 				hasUnconfirmed = true
 			}
 		}
@@ -636,7 +672,7 @@ func (e *CoreEngine) findVersionConflicts(ctx context.Context, scopePrefix strin
 		bdKey := t.RootID + ":" + info.BaseDir
 		fk := t.RootID + ":" + info.FamilyKey
 		if info.DirVersion > 0 && info.DirVersion < maxDirVerByBase[bdKey] && !seenGroup[fk] {
-			if _, ok := ov.Targets[t.TargetKey]; !ok {
+			if !isConfirmedInOverlay(t.TargetKey) {
 				groups = append(groups, memory.VersionConflictGroup{
 					FamilyKey: fk,
 					Reason:    "orphan_versioned_dir",
@@ -813,9 +849,15 @@ func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefi
 }
 
 func (e *CoreEngine) findCurationAnomalies(ctx context.Context) ([]memory.CurationAnomaly, error) {
-	ov, err := e.loadCurationOverlay()
+	ov, valueAnomalies, err := e.loadCurationOverlayWithAnomalies()
 	if err != nil {
-		return nil, err
+		// #111 / #112: Surface YAML parse errors as an anomaly + section_error
+		// instead of crashing the entire diagnose report.
+		return []memory.CurationAnomaly{{
+			Kind:      "invalid_overlay_yaml",
+			TargetKey: e.CurationFilePath(),
+			Detail:    err.Error(),
+		}}, err
 	}
 	activeKeys := make(map[string]bool)
 	supByMap := make(map[string]string)
@@ -835,7 +877,7 @@ func (e *CoreEngine) findCurationAnomalies(ctx context.Context) ([]memory.Curati
 	}
 	rows.Close()
 
-	var out []memory.CurationAnomaly
+	out := append([]memory.CurationAnomaly{}, valueAnomalies...)
 	for k := range ov.Targets {
 		if !activeKeys[k] {
 			out = append(out, memory.CurationAnomaly{
@@ -872,7 +914,12 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 	switch sig {
 	case "adopted", "verified", "misleading":
 	default:
-		return memory.ReflectResponse{}, fmt.Errorf("invalid feedback signal %q (expected adopted, verified, or misleading)", fb.Signal)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid feedback signal %q (expected adopted, verified, or misleading)", memory.ErrInvalidInput, fb.Signal)
+	}
+	// #114b: verified mutates verified_at and durable curation.yaml, so require
+	// curation-authorized actor (guardian/admin/human); regular sessions use adopted.
+	if sig == "verified" && !e.isCurationAuthorized(req.Actor) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: feedback signal \"verified\" requires a guardian/admin/human actor (got %q); use signal=\"adopted\" from worker sessions", memory.ErrForbidden, req.Actor)
 	}
 
 	targetKey := strings.TrimSpace(fb.TargetKey)
