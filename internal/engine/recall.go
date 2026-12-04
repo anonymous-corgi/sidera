@@ -750,17 +750,45 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		for id := range likeMatchedTerms {
 			allCandIDs[id] = struct{}{}
 		}
-		// #147b + #156: Direct lookup when query names a full relative path
-		// (e.g. "roles/oncall/ROLE.md") OR a basename that uniquely identifies
-		// exactly one active indexed file (e.g. "deploy.md"). Colliding basenames
-		// like "SKILL.md" or "ROLE.md" are NOT blindly injected or boosted.
+		// #147b + #156 + #164: Direct lookup when query names a full path (exact
+		// abs_path, relative path, "./" path, or root-prefixed path like
+		// "space/docs/deploy.md") OR a basename that uniquely identifies exactly
+		// one active indexed file. Colliding bare basenames ("SKILL.md", "ROLE.md")
+		// are NOT blindly injected or boosted.
 		for _, fn := range extractFilenameQueries(req.Query) {
-			likeSuffix := "%/" + escapeSQLLike(fn)
-			if strings.Contains(fn, "/") {
-				qArgs := append([]any{fn, likeSuffix}, scArgs...)
+			cleanFN := strings.TrimPrefix(fn, "./")
+			if strings.Contains(cleanFN, "/") {
+				trimmed := strings.TrimPrefix(cleanFN, "/")
+				var suffixes []string
+				for rem := trimmed; strings.Contains(rem, "/"); {
+					suffixes = append(suffixes, rem)
+					idx := strings.IndexByte(rem, '/')
+					rem = rem[idx+1:]
+				}
+				var clauses []string
+				var qArgs []any
+				if len(suffixes) > 0 {
+					ph := strings.TrimRight(strings.Repeat("?,", len(suffixes)), ",")
+					clauses = append(clauses, "LOWER(t.rel_path) IN ("+ph+")")
+					for _, suf := range suffixes {
+						qArgs = append(qArgs, suf)
+					}
+				}
+				if strings.HasPrefix(cleanFN, "/") {
+					clauses = append(clauses, "LOWER(r.abs_path || '/' || t.rel_path) = ?")
+					qArgs = append(qArgs, cleanFN)
+				} else {
+					likeSuffix := "%/" + escapeSQLLike(cleanFN)
+					clauses = append(clauses, "LOWER(t.rel_path) LIKE ? ESCAPE '\\'")
+					qArgs = append(qArgs, likeSuffix)
+					clauses = append(clauses, "LOWER(r.abs_path || '/' || t.rel_path) LIKE ? ESCAPE '\\'")
+					qArgs = append(qArgs, likeSuffix)
+				}
+				qArgs = append(qArgs, scArgs...)
 				rows, err := e.handles.RO.QueryContext(ctx, `
 					SELECT t.target_id FROM knowledge_targets t
-					WHERE t.status = 'active' AND (LOWER(t.rel_path) = ? OR LOWER(t.rel_path) LIKE ? ESCAPE '\')`+extraFilter+`
+					JOIN knowledge_roots r ON r.root_id = t.root_id
+					WHERE t.status = 'active' AND (`+strings.Join(clauses, " OR ")+`)`+extraFilter+`
 					LIMIT 50`, qArgs...)
 				if err == nil {
 					for rows.Next() {
@@ -773,13 +801,15 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 				}
 				continue
 			}
+			baseFN := cleanFN
+			likeSuffix := "%/" + escapeSQLLike(baseFN)
 			var cnt int
 			if e.handles.RO.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM knowledge_targets
 				WHERE status = 'active' AND (LOWER(rel_path) = ? OR LOWER(rel_path) LIKE ? ESCAPE '\')`,
-				fn, likeSuffix).Scan(&cnt) == nil && cnt == 1 {
-				uniqueBasenames[fn] = true
-				qArgs := append([]any{fn, likeSuffix}, scArgs...)
+				baseFN, likeSuffix).Scan(&cnt) == nil && cnt == 1 {
+				uniqueBasenames[baseFN] = true
+				qArgs := append([]any{baseFN, likeSuffix}, scArgs...)
 				rows, err := e.handles.RO.QueryContext(ctx, `
 					SELECT t.target_id FROM knowledge_targets t
 					WHERE t.status = 'active' AND (LOWER(t.rel_path) = ? OR LOWER(t.rel_path) LIKE ? ESCAPE '\')`+extraFilter+`
@@ -882,7 +912,7 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 			indexedLatin = extractLatinTokenSet(indexedLower)
 			titleLatin = extractLatinTokenSet(titleLower)
 			base := strings.ToLower(filepath.Base(cleanRelPath(t.RelPath)))
-			exactFile = queryExplicitlyNamesFullPath(req.Query, t.RelPath) ||
+			exactFile = queryExplicitlyNamesFullPath(req.Query, t.RelPath, t.AbsPath) ||
 				(uniqueBasenames[base] && queryExplicitlyNamesBasename(req.Query, t.RelPath))
 			explicit = exactFile || queryExplicitlyTargetsVersion(req.Query, t.RelPath)
 		}

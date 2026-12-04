@@ -167,3 +167,83 @@ func TestRound6_165a_DualOverlayWarningNamesBothPaths(t *testing.T) {
 		t.Fatalf("#165a: expected discover warnings to name both %q and %q, got %v", cfgCur, dbCur, warns)
 	}
 }
+
+func TestRound6_164_AbsoluteRootPrefixedAndDotSlashPathRecall(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	spaceDir := filepath.Join(tmp, "space")
+	_ = os.MkdirAll(filepath.Join(spaceDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(spaceDir, "roles", "oncall"), 0o755)
+	_ = os.MkdirAll(filepath.Join(spaceDir, "roles", "release"), 0o755)
+
+	deployAbs := filepath.Join(spaceDir, "docs", "deploy.md")
+	deployV2Abs := filepath.Join(spaceDir, "docs", "deploy-v2.md")
+	rootUniqueAbs := filepath.Join(spaceDir, "handbook.md")
+	oncallAbs := filepath.Join(spaceDir, "roles", "oncall", "ROLE.md")
+	_ = os.WriteFile(deployAbs, []byte("# Deploy V1\nLegacy deployment checklist.\n"), 0o644)
+	_ = os.WriteFile(deployV2Abs, []byte("# Deploy V2\nCurrent deployment checklist.\n"), 0o644)
+	_ = os.WriteFile(rootUniqueAbs, []byte("# Operator Handbook\nRunbook notes for operations.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(spaceDir, "memory.yaml"), []byte("version: 1\n# references "+rootUniqueAbs+"\n"), 0o644)
+	_ = os.WriteFile(oncallAbs, []byte("# Oncall Role\nOncall triage duties.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(spaceDir, "roles", "release", "ROLE.md"), []byte("# Release Role\nRelease duties.\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ScanRoots = []config.RootConfig{{ID: "space", Path: spaceDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	// Curate docs/deploy.md as superseded by docs/deploy-v2.md (#164 repro).
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "space", RelPath: "docs/deploy.md",
+		Actor: "guardian-agent", CanonicalStatus: "superseded", SupersededBy: "space:docs/deploy-v2.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// All 4 path forms must recognize superseded docs/deploy.md and return it Top-1!
+	for _, q := range []string{
+		"docs/deploy.md",
+		deployAbs,
+		"space/docs/deploy.md",
+		"./docs/deploy.md",
+	} {
+		r, err := eng.Recall(ctx, memory.RecallRequest{Query: q, Limit: 5, SkipTelemetry: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Targets) == 0 || r.Targets[0].RelPath != "docs/deploy.md" {
+			t.Fatalf("#164: query %q expected docs/deploy.md Top-1, got %+v", q, r.Targets)
+		}
+	}
+
+	// Root-level active doc queried by absolute path, root-prefixed path, and ./ path must be Top-1!
+	for _, q := range []string{
+		rootUniqueAbs,
+		"space/handbook.md",
+		"./handbook.md",
+	} {
+		r, err := eng.Recall(ctx, memory.RecallRequest{Query: q, Limit: 5, SkipTelemetry: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Targets) == 0 || r.Targets[0].RelPath != "handbook.md" {
+			t.Fatalf("#164: query %q expected handbook.md Top-1, got %+v", q, r.Targets)
+		}
+	}
+
+	// Colliding ROLE.md queried by absolute path must still return ONLY roles/oncall/ROLE.md Top-1!
+	rRole, err := eng.Recall(ctx, memory.RecallRequest{Query: oncallAbs, Limit: 5, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rRole.Targets) == 0 || rRole.Targets[0].RelPath != "roles/oncall/ROLE.md" {
+		t.Fatalf("#164/#156: absolute path %q expected roles/oncall/ROLE.md Top-1, got %+v", oncallAbs, rRole.Targets)
+	}
+}

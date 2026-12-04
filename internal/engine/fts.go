@@ -23,7 +23,7 @@ var cjkStopRunes = map[rune]bool{
 
 var (
 	explicitVerTokenRe = regexp.MustCompile(`(?i)\b(v\d+|master|draft|old|archive)\b`)
-	pathQueryRe        = regexp.MustCompile(`(?i)(?:[a-z0-9._-]+/)*[a-z0-9][a-z0-9._-]*\.(?:md|mdx|txt|rst|yaml|yml|toml|json)`)
+	pathQueryRe        = regexp.MustCompile(`(?i)(?:\./|/)?(?:[a-z0-9._-]+/)*[a-z0-9][a-z0-9._-]*\.(?:md|mdx|txt|rst|yaml|yml|toml|json)`)
 )
 
 // containsCJK reports whether s contains Han, Hiragana, Katakana, or Hangul runes.
@@ -480,22 +480,66 @@ func containsBoundedPath(haystack, needle string) bool {
 	}
 }
 
-// queryExplicitlyNamesFullPath reports whether query names this document's exact
-// relative path containing a directory separator (e.g. "roles/oncall/ROLE.md", #156).
-func queryExplicitlyNamesFullPath(query, relPath string) bool {
+// containsPathWithSlashPrefix reports whether needle appears in haystack bounded
+// on the right by a non-path char and on the left by either a non-path char or '/'
+// (so "docs/deploy.md" matches "./docs/deploy.md", "space/docs/deploy.md", and
+// "/abs/path/docs/deploy.md", while never matching "other-docs/deploy.md", #164).
+func containsPathWithSlashPrefix(haystack, needle string) bool {
+	if needle == "" || len(needle) > len(haystack) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		leftOK := start == 0 || !isPathBoundaryChar(haystack[start-1]) || haystack[start-1] == '/'
+		rightOK := end == len(haystack) || !isPathBoundaryChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+// queryExplicitlyNamesFullPath reports whether query names this document's
+// absolute path or a directory-qualified relative path (including "./" or
+// root-prefixed paths such as "space/docs/deploy.md", #156, #164).
+func queryExplicitlyNamesFullPath(query, relPath, absPath string) bool {
 	ql := strings.ToLower(strings.TrimSpace(query))
 	if ql == "" {
 		return false
 	}
+	normAbs := ""
+	if strings.TrimSpace(absPath) != "" {
+		normAbs = strings.ToLower(filepath.ToSlash(filepath.Clean(absPath)))
+		if strings.Contains(normAbs, "/") && containsBoundedPath(ql, normAbs) {
+			return true
+		}
+	}
 	normRel := strings.ToLower(cleanRelPath(relPath))
-	if normRel == "" || !strings.Contains(normRel, "/") {
+	if normRel == "" {
 		return false
 	}
-	return containsBoundedPath(ql, normRel)
+	if strings.Contains(normRel, "/") {
+		return containsPathWithSlashPrefix(ql, normRel)
+	}
+	// For root-level files (no '/' in relPath), also recognize "<rootDirBase>/<file>"
+	// when a query passes a root-prefixed path like "space/deploy.md".
+	if normAbs != "" {
+		dirBase := filepath.Base(filepath.Dir(normAbs))
+		if dirBase != "" && dirBase != "." && dirBase != "/" {
+			return containsPathWithSlashPrefix(ql, dirBase+"/"+normRel)
+		}
+	}
+	return false
 }
 
 // queryExplicitlyNamesBasename reports whether query names this document's exact
-// standalone basename with extension (not preceded by '/' or filename chars, #156).
+// standalone basename (or "./<basename>") with extension (#156, #164).
 func queryExplicitlyNamesBasename(query, relPath string) bool {
 	ql := strings.ToLower(strings.TrimSpace(query))
 	if ql == "" {
@@ -503,7 +547,10 @@ func queryExplicitlyNamesBasename(query, relPath string) bool {
 	}
 	normRel := strings.ToLower(cleanRelPath(relPath))
 	base := strings.ToLower(filepath.Base(normRel))
-	return strings.Contains(base, ".") && containsBoundedPath(ql, base)
+	if !strings.Contains(base, ".") {
+		return false
+	}
+	return containsBoundedPath(ql, base) || containsBoundedPath(ql, "./"+base)
 }
 
 // queryExplicitlyTargetsVersion reports whether query explicitly mentions this
