@@ -127,6 +127,7 @@ func NewRootCmd() *cobra.Command {
 	// mcp
 	// -----------------------------------------------------------------------
 	var enableResolve, disableResolve bool
+	var mcpActor string
 	mcpCmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "Run Sidera MCP server over stdio (sidera_resolve is opt-in via --enable-resolve)",
@@ -134,21 +135,36 @@ func NewRootCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			eng, _, err := openEngine(ctx)
+			eng, cfg, err := openEngine(ctx)
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			// #134 + #136: Support session-wide worker identity via --actor or $SIDERA_ACTOR,
+			// while still refusing any human_actors identity (even via flag on MCP).
+			defaultActor, err := resolveCLIActorChecked(cfg, mcpActor, "mcp", false)
+			if err != nil {
+				return err
+			}
+			if cfg.IsHumanActor(defaultActor) || strings.EqualFold(defaultActor, "human") {
+				return fmt.Errorf("%w: refusing to start MCP server with human identity %q (pass an agent/worker identity such as --actor worker-1)", memory.ErrForbidden, defaultActor)
+			}
+			for _, w := range eng.ConfigWarnings(ctx) {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", w)
+			}
+
 			return mcpadapter.RunStdio(ctx, eng, mcpadapter.Options{
 				Version:        Version,
 				EnableResolve:  enableResolve && !disableResolve,
 				DisableResolve: !enableResolve || disableResolve,
+				DefaultActor:   defaultActor,
 			})
 		},
 	}
 	mcpCmd.Flags().BoolVar(&enableResolve, "enable-resolve", false, "Opt into exposing sidera_resolve and privileged curation over MCP (off by default for worker safety)")
 	mcpCmd.Flags().BoolVar(&disableResolve, "disable-resolve", false, "Explicitly disable sidera_resolve over MCP (default behavior; kept for backwards compatibility)")
+	mcpCmd.Flags().StringVar(&mcpActor, "actor", "", "Default session caller identity for MCP requests omitting actor (e.g. worker-1; defaults to $SIDERA_ACTOR or mcp)")
 	rootCmd.AddCommand(mcpCmd)
 
 	// -----------------------------------------------------------------------
@@ -366,12 +382,12 @@ func NewRootCmd() *cobra.Command {
 	// discover
 	// -----------------------------------------------------------------------
 	var discPresat, discExcludes []string
-	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discPromoPolicy, discPolicyFile, discActor string
+	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discRetireRootID, discPromoPolicy, discPolicyFile, discActor string
 	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks bool
 	var discMaxDepth int
 	discoverCmd := &cobra.Command{
 		Use:   "discover",
-		Short: "Presaturate roots, recompute links/families, check filesystem drift, sync Markdown proposals, or curate targets",
+		Short: "Presaturate roots, recompute links/families, check filesystem drift, sync Markdown proposals, retire runtime roots, or curate targets",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// #67: Reject mutually exclusive modes and no-op flag combinations.
 			modeCount := 0
@@ -379,6 +395,9 @@ func NewRootCmd() *cobra.Command {
 				modeCount++
 			}
 			if discRegRootPath != "" {
+				modeCount++
+			}
+			if discRetireRootID != "" {
 				modeCount++
 			}
 			if discCheckDrift {
@@ -391,13 +410,13 @@ func NewRootCmd() *cobra.Command {
 				modeCount++
 			}
 			if modeCount > 1 {
-				return fmt.Errorf("specify at most one of --sync-proposals, --register-root, --check-drift, --recompute-ranks, or --presaturate")
+				return fmt.Errorf("%w: specify at most one of --sync-proposals, --register-root, --retire-root, --check-drift, --recompute-ranks, or --presaturate", memory.ErrInvalidInput)
 			}
 			if !discCheckDrift && (discUntracked || discManifest != "") {
-				return fmt.Errorf("--untracked and --manifest are only valid with --check-drift")
+				return fmt.Errorf("%w: --untracked and --manifest are only valid with --check-drift", memory.ErrInvalidInput)
 			}
 			if !discSyncProposals && discPropDir != "" {
-				return fmt.Errorf("--proposal-store-dir is only valid with --sync-proposals")
+				return fmt.Errorf("%w: --proposal-store-dir is only valid with --sync-proposals", memory.ErrInvalidInput)
 			}
 
 			eng, cfg, err := openEngine(cmd.Context())
@@ -418,6 +437,9 @@ func NewRootCmd() *cobra.Command {
 			case discSyncProposals:
 				req.Mode = "sync_proposals"
 				req.ProposalStoreDir = discPropDir
+			case discRetireRootID != "":
+				req.Mode = "retire_root"
+				req.RootID = discRetireRootID
 			case discRegRootPath != "":
 				req.Mode = "register_root"
 				req.Root = &memory.RootSpec{
@@ -455,6 +477,7 @@ func NewRootCmd() *cobra.Command {
 	}
 	discoverCmd.Flags().StringSliceVar(&discPresat, "presaturate", nil, "Directory path(s) to presaturate (empty scans all registered roots)")
 	discoverCmd.Flags().StringVar(&discRegRootPath, "register-root", "", "Register a directory root without scanning")
+	discoverCmd.Flags().StringVar(&discRetireRootID, "retire-root", "", "Disable a non-config root_id (and mark its targets missing; requires authorized --actor)")
 	discoverCmd.Flags().StringVar(&discAccessMode, "access-mode", "scan_only", "Access mode: scan_only, write_target, read_write")
 	discoverCmd.Flags().StringVar(&discRole, "role", "reference", "Default role for newly registered roots")
 	discoverCmd.Flags().StringVar(&discPromoPolicy, "promotion-policy", "", "Promotion policy: human_review, pr_only, auto, read_only, quorum, guardian")
@@ -1051,11 +1074,15 @@ func NewRootCmd() *cobra.Command {
 				return err
 			}
 			dbAbs, _ := config.ExpandPath(cfg.Database.Path)
-			if err := printJSON(cmd, map[string]any{
+			docOut := map[string]any{
 				"database":      dbAbs,
 				"curation_file": eng.CurationFilePath(),
 				"health":        doc,
-			}); err != nil {
+			}
+			if warnings := eng.ConfigWarnings(cmd.Context()); len(warnings) > 0 {
+				docOut["warnings"] = warnings
+			}
+			if err := printJSON(cmd, docOut); err != nil {
 				return err
 			}
 			var failures []string

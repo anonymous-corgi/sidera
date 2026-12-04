@@ -28,11 +28,15 @@ type Options struct {
 	// DisableResolve explicitly disables sidera_resolve (backwards compatible;
 	// takes precedence over EnableResolve).
 	DisableResolve bool
+	// DefaultActor sets the session's default caller identity when tool requests
+	// omit actor (#136; e.g. "worker-1" via `sidera mcp --actor worker-1`).
+	// Defaults to "mcp" if omitted.
+	DefaultActor string
 }
 
 func isRestrictedTargetMutation(in memory.DiscoverRequest) bool {
 	mode := strings.ToLower(strings.TrimSpace(in.Mode))
-	if mode == "mark_missing" || mode == "remove_curation" || mode == "rename_curation" {
+	if mode == "mark_missing" || mode == "remove_curation" || mode == "rename_curation" || mode == "retire_root" {
 		return true
 	}
 	if mode != "upsert_target" {
@@ -47,6 +51,10 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	ver := opts.Version
 	if ver == "" {
 		ver = "0.3.0"
+	}
+	sessionActor := strings.TrimSpace(opts.DefaultActor)
+	if sessionActor == "" {
+		sessionActor = "mcp"
 	}
 	resolveEnabled := opts.EnableResolve && !opts.DisableResolve
 
@@ -73,7 +81,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Description: "Search and retrieve ranked memories (with weighted FTS5/CJK trigram, decay, bi-temporal as_of, L2 payload fetch), matching indexed host skills/rules/domains/knowledge targets (with version-family & skill grouping, explain), and registered external/task sources.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.RecallRequest) (*mcp.CallToolResult, memory.RecallResponse, error) {
 		if strings.TrimSpace(in.Actor) == "" {
-			in.Actor = "mcp"
+			in.Actor = sessionActor
 		}
 		out, err := eng.Recall(ctx, in)
 		return nil, out, err
@@ -84,7 +92,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Description: "Store or evolve memories via 4-way admission (auto_check -> ADD/REINFORCE/SUPERSEDE/NOOP), record override feedback, pin/unpin, archive/restore, or batch writes.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.RecordRequest) (*mcp.CallToolResult, memory.RecordResponse, error) {
 		if strings.TrimSpace(in.Actor) == "" {
-			in.Actor = "mcp"
+			in.Actor = sessionActor
 		}
 		out, err := eng.Record(ctx, in)
 		return nil, out, err
@@ -95,12 +103,12 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Description: "Map the host environment: register scan/write roots, presaturate directories, upsert targets, recompute links/families, check drift (with untracked files & manifest.json), sync Markdown proposals/evidence, or register external/self-managed tables.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.DiscoverRequest) (*mcp.CallToolResult, memory.DiscoverResponse, error) {
 		// Opus B1 + #132: restricted worker MCP sessions block privileged target
-		// metadata mutations (including role/title/summary/scope/tags/mark_missing).
+		// metadata mutations (including role/title/summary/scope/tags/mark_missing/retire_root).
 		if !resolveEnabled && isRestrictedTargetMutation(in) {
 			return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and metadata mutations require guardian/admin privilege; submit a proposal or feedback instead", memory.ErrForbidden)
 		}
 		if strings.TrimSpace(in.Actor) == "" {
-			in.Actor = "mcp"
+			in.Actor = sessionActor
 		}
 		out, err := eng.Discover(ctx, in)
 		return nil, out, err
@@ -111,7 +119,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), independent typed session evidence (mode=evidence), or target usage/accuracy feedback (mode=feedback: adopted|verified|misleading).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ReflectRequest) (*mcp.CallToolResult, memory.ReflectResponse, error) {
 		if strings.TrimSpace(in.Actor) == "" {
-			in.Actor = "mcp"
+			in.Actor = sessionActor
 		}
 		out, err := eng.Reflect(ctx, in)
 		return nil, out, err
@@ -124,7 +132,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ResolveRequest) (*mcp.CallToolResult, memory.ResolveResponse, error) {
 			// #97b: Never default resolve actor to a privileged name.
 			if strings.TrimSpace(in.Actor) == "" {
-				in.Actor = "mcp"
+				in.Actor = sessionActor
 			}
 			out, err := eng.Resolve(ctx, in)
 			return nil, out, err

@@ -394,7 +394,7 @@ type DriftItem struct {
 }
 
 type DiscoverRequest struct {
-	Mode                 string         `json:"mode" jsonschema:"register_root, presaturate, upsert_target, remove_curation, rename_curation, recompute_ranks, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
+	Mode                 string         `json:"mode" jsonschema:"register_root, retire_root, presaturate, upsert_target, remove_curation, rename_curation, recompute_ranks, prune_telemetry, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
 	Root                 *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
 	RootPaths            []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
 	AccessMode           string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
@@ -582,7 +582,7 @@ type ReflectRequest struct {
 	Evidence *EvidenceInput       `json:"evidence,omitempty" jsonschema:"Typed session evidence when mode=evidence"`
 	Feedback *TargetFeedbackInput `json:"feedback,omitempty" jsonschema:"Target usage/accuracy feedback when mode=feedback"`
 	Dismiss  *DismissInput        `json:"dismiss,omitempty" jsonschema:"Finding to dismiss when mode=dismiss"`
-	Actor    string               `json:"actor,omitempty" jsonschema:"Caller identity for audit trail"`
+	Actor    string               `json:"actor,omitempty" jsonschema:"Caller identity for audit trail and proposal attribution (required non-default worker name like worker-1 on guardian roots so Guardian can review/apply Tier-1 proposals)"`
 	Options  map[string]any       `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 

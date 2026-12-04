@@ -340,7 +340,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 				map[string]any{"target_ref": prop.TargetRef},
 				map[string]any{"reason": "empty author on guardian root"},
 			)
-			return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has no attributed author (hand-written or legacy); human approval required on guardian root %q",
+			return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has no attributed author (hand-written or legacy); explicit approval by a configured governance.human_actors identity is required on guardian root %q",
 				memory.ErrForbidden, prop.ProposalID, root.RootID)
 		}
 		for _, auth := range authors {
@@ -349,7 +349,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 					map[string]any{"author": auth, "target_ref": prop.TargetRef},
 					map[string]any{"reason": "adapter default author on guardian root"},
 				)
-				return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has unattributed adapter-default author %q; human approval required on guardian root %q",
+				return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has unattributed adapter-default author %q; explicit approval by a configured governance.human_actors identity is required on guardian root %q (workers should pass an explicit --actor or run sidera mcp --actor <worker-name>)",
 					memory.ErrForbidden, prop.ProposalID, auth, root.RootID)
 			}
 			if strings.EqualFold(auth, actor) || isGuardianActor(auth) {
@@ -439,10 +439,12 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}
 	}
 
-	// #97a + #105: Gate live writes on guardian roots for ALL non-human actors
-	// (inverted default), and give an actionable hint instead of a dead-end.
-	if shouldWrite && root.PromotionPolicy == "guardian" && !isHuman && !e.cfg.Lifecycle.GuardianLiveApply {
-		return memory.ResolveResponse{}, fmt.Errorf("%w: guardian_live_apply is disabled in config; ask the operator to enable lifecycle.guardian_live_apply: true or apply as a configured human_actors identity", memory.ErrForbidden)
+	// #97a + #105 + #137: Gate live writes on guardian roots for non-human actors
+	// ONLY when NOT running --dry-run, so shadow dry-runs work cleanly while
+	// lifecycle.guardian_live_apply is false!
+	liveApplyBlocked := shouldWrite && root.PromotionPolicy == "guardian" && !isHuman && !e.cfg.Lifecycle.GuardianLiveApply
+	if liveApplyBlocked && !req.DryRun {
+		return memory.ResolveResponse{}, fmt.Errorf("%w: guardian_live_apply is disabled in config; ask the operator to enable lifecycle.guardian_live_apply: true or apply as a configured governance.human_actors identity", memory.ErrForbidden)
 	}
 
 	if !shouldWrite {
@@ -585,21 +587,27 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, fmt.Errorf("%w: proposal payload contains no patch, content, or append_text", memory.ErrInvalidInput)
 	}
 
-	// #101: Honor dry_run: true in single-proposal mode — stop cleanly after
+	// #101 + #137: Honor dry_run: true in single-proposal mode — stop cleanly after
 	// every check & in-memory diff apply without touching disk, DB, or Markdown.
 	if req.DryRun {
+		dryMeta := map[string]any{
+			"would_status":        "applied",
+			"fuzzy_applied":       fuzzyApplied,
+			"base_sha":            prop.BaseSHA,
+			"current_sha":         curSHA,
+			"deleted":             isDelete,
+			"guardian_live_apply": e.cfg.Lifecycle.GuardianLiveApply,
+		}
+		if liveApplyBlocked {
+			dryMeta["live_apply_blocked"] = true
+			dryMeta["note"] = "all policy, pin, lint, and diff checks passed, but lifecycle.guardian_live_apply is false; enable it in memory.yaml or apply as a configured governance.human_actors identity to write"
+		}
 		return memory.ResolveResponse{
 			Status:      "dry_run",
 			DryRun:      true,
 			Proposal:    &prop,
 			WrittenPath: confined,
-			Meta: e.attachConfigMeta(map[string]any{
-				"would_status":  "applied",
-				"fuzzy_applied": fuzzyApplied,
-				"base_sha":      prop.BaseSHA,
-				"current_sha":   curSHA,
-				"deleted":       isDelete,
-			}),
+			Meta:        e.attachConfigMeta(dryMeta),
 		}, nil
 	}
 
@@ -997,8 +1005,8 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		}
 		isHuman = e.isHumanActor(actor)
 		if !isHuman {
-			if !e.cfg.Lifecycle.GuardianLiveApply {
-				return memory.ResolveResponse{}, fmt.Errorf("%w: guardian_live_apply is disabled in config; ask the operator to enable lifecycle.guardian_live_apply: true or revert as a configured human_actors identity", memory.ErrForbidden)
+			if !e.cfg.Lifecycle.GuardianLiveApply && !req.DryRun {
+				return memory.ResolveResponse{}, fmt.Errorf("%w: guardian_live_apply is disabled in config; ask the operator to enable lifecycle.guardian_live_apply: true or revert as a configured governance.human_actors identity", memory.ErrForbidden)
 			}
 			if req.Force {
 				return memory.ResolveResponse{}, fmt.Errorf("%w: --force on revert on guardian root %q requires a configured human_actors identity", memory.ErrForbidden, root.RootID)

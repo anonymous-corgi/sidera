@@ -163,11 +163,12 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("expected 5 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
 
-	// Opus B1 + #132: restricted MCP MUST block both curation metadata and role/title/mark_missing mutations.
+	// Opus B1 + #132 + #135: restricted MCP MUST block curation, role/title, mark_missing, and retire_root mutations.
 	for _, args := range []map[string]any{
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "canonical_status": "canonical", "authority_weight": 2.0},
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "role": "rule"},
 		{"mode": "mark_missing", "root_id": "docs", "rel_path": "foo.md"},
+		{"mode": "retire_root", "root_id": "docs"},
 	} {
 		curateAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "sidera_discover",
@@ -176,5 +177,45 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		if err == nil && (curateAttempt == nil || !curateAttempt.IsError) {
 			t.Fatalf("expected restricted MCP to reject %v on sidera_discover, got %+v", args, curateAttempt)
 		}
+	}
+
+	// #136: DefaultActor session identity applies to requests omitting actor.
+	wsSrv := mcpadapter.NewServer(eng, mcpadapter.Options{DefaultActor: "worker-mcp-1"})
+	wt1, wt2 := mcp.NewInMemoryTransports()
+	if _, err := wsSrv.Connect(ctx, wt1, nil); err != nil {
+		t.Fatal(err)
+	}
+	wc, err := client.Connect(ctx, wt2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wc.Close()
+	propRes, err := wc.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_reflect",
+		Arguments: map[string]any{
+			"mode": "propose",
+			"proposal": map[string]any{
+				"kind":       "custom",
+				"scope":      "docs",
+				"target_ref": "docs:a.md",
+				"summary":    "mcp session default actor test",
+			},
+		},
+	})
+	if err != nil || propRes == nil || propRes.IsError {
+		t.Fatalf("#136: sidera_reflect propose with DefaultActor failed: err=%v res=%+v", err, propRes)
+	}
+	catProps, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundWorker := false
+	for _, p := range catProps.Proposals {
+		if p.Summary == "mcp session default actor test" && p.CreatedBy == "worker-mcp-1" {
+			foundWorker = true
+		}
+	}
+	if !foundWorker {
+		t.Fatalf("#136: expected proposal created_by='worker-mcp-1', got %+v", catProps.Proposals)
 	}
 }

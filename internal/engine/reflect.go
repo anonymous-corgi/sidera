@@ -205,10 +205,12 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 	}
 
 	if len(sectionErrors) > 0 {
-		if resp.Meta == nil {
-			resp.Meta = make(map[string]any)
-		}
+		ensureMeta()
 		resp.Meta["section_errors"] = sectionErrors
+	}
+	if cw := e.ConfigWarnings(ctx); len(cw) > 0 {
+		ensureMeta()
+		resp.Meta["config_warnings"] = cw
 	}
 
 	return resp, nil
@@ -561,54 +563,66 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 	if root.PromotionPolicy != "guardian" {
 		return
 	}
+	noHumanNote := ""
+	if len(e.cfg.Governance.HumanActors) == 0 {
+		noHumanNote = " (note: governance.human_actors is empty in memory.yaml)"
+	}
+
+	// #138: Check guardian policy FIRST so if a path matches no path_rule or uses
+	// an unknown/migrated risk_class (blocking human approval too), we surface the
+	// real policy blocker instead of masking it behind author attribution!
+	pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
+	if perr != nil {
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = "blocked by invalid guardian policy_file (human also blocked until fixed): " + perr.Error()
+		return
+	}
+	effKind := strings.ToLower(strings.TrimSpace(p.ChangeKind))
+	if rawPatch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(rawPatch) != "" {
+		if pd, derr := ParseUnifiedDiff(rawPatch); derr == nil {
+			if ek, kerr := EffectiveChangeKind(pd, p.ChangeKind); kerr == nil {
+				effKind = ek
+			}
+		}
+	}
+	rule, rerr := pol.ResolveRuleForChangeStrict(relPath, p.RiskClass, effKind, true)
+	if rerr != nil {
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = "blocked by guardian policy (human also blocked until policy/proposal updated): " + rerr.Error()
+		return
+	}
+	if rule.Protected || rule.HumanOnly {
+		p.AwaitingHuman = true
+		if rule.Protected {
+			p.AwaitingHumanReason = fmt.Sprintf("Tier 2 protected path %q%s", relPath, noHumanNote)
+		} else {
+			p.AwaitingHumanReason = fmt.Sprintf("Tier 2 human_only (%s)%s", rule.RiskClass, noHumanNote)
+		}
+		return
+	}
+
 	// Check guardian self-authorship / unattributed author (#98e).
 	authors := collectProposalAuthors(*p)
 	if len(authors) == 0 {
 		p.AwaitingHuman = true
-		p.AwaitingHumanReason = "unattributed proposal author; human approval required"
+		p.AwaitingHumanReason = "unattributed proposal author; human approval required" + noHumanNote
 		return
 	}
 	for _, auth := range authors {
 		if isAdapterDefaultActor(auth) {
 			p.AwaitingHuman = true
-			p.AwaitingHumanReason = fmt.Sprintf("adapter-default author %q; human approval required", auth)
+			p.AwaitingHumanReason = fmt.Sprintf("adapter-default author %q; human approval required%s", auth, noHumanNote)
 			return
 		}
 		if isGuardianActor(auth) {
 			p.AwaitingHuman = true
-			p.AwaitingHumanReason = fmt.Sprintf("authored/revised by guardian actor %q (anti-self-approval)", auth)
-			return
-		}
-	}
-	// Check Tier-2 protected/human_only/delete policy rule.
-	if pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile); perr == nil {
-		effKind := strings.ToLower(strings.TrimSpace(p.ChangeKind))
-		if rawPatch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(rawPatch) != "" {
-			if pd, derr := ParseUnifiedDiff(rawPatch); derr == nil {
-				if ek, kerr := EffectiveChangeKind(pd, p.ChangeKind); kerr == nil {
-					effKind = ek
-				}
-			}
-		}
-		rule, rerr := pol.ResolveRuleForChangeStrict(relPath, p.RiskClass, effKind, true)
-		if rerr != nil {
-			p.AwaitingHuman = true
-			p.AwaitingHumanReason = "blocked by guardian policy: " + rerr.Error()
-			return
-		}
-		if rule.Protected || rule.HumanOnly {
-			p.AwaitingHuman = true
-			if rule.Protected {
-				p.AwaitingHumanReason = fmt.Sprintf("Tier 2 protected path %q", relPath)
-			} else {
-				p.AwaitingHumanReason = fmt.Sprintf("Tier 2 human_only (%s)", rule.RiskClass)
-			}
+			p.AwaitingHumanReason = fmt.Sprintf("authored/revised by guardian actor %q (anti-self-approval)%s", auth, noHumanNote)
 			return
 		}
 	}
 	if p.Status == "approved" && !e.cfg.Lifecycle.GuardianLiveApply {
 		p.AwaitingHuman = true
-		p.AwaitingHumanReason = "approved-but-unapplied while lifecycle.guardian_live_apply is false"
+		p.AwaitingHumanReason = "approved-but-unapplied while lifecycle.guardian_live_apply is false" + noHumanNote
 	}
 }
 
@@ -1558,6 +1572,11 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		Proposal: &prop,
 		Meta:     e.attachConfigMeta(nil),
 	}
+	// #136: Warn immediately when a proposal on a guardian root is authored by an
+	// empty or adapter-default actor (cli/mcp/http) so workers know it will be awaiting_human.
+	if targetRoot != nil && targetRoot.PromotionPolicy == "guardian" && isAdapterDefaultActor(actor) {
+		resp.Meta["warning"] = fmt.Sprintf("proposal authored by adapter-default actor %q on guardian root %q will require human approval (governance.human_actors); pass an explicit worker identity (e.g. --actor worker-1 or sidera mcp --actor worker-1) so Guardian sessions can review and apply Tier-1 changes", defaultActor(actor), targetRoot.RootID)
+	}
 
 	// Optionally attach initial typed evidence if supplied in the draft.
 	if validatedEv != nil {
@@ -1843,6 +1862,11 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		Action:   "SUPERSEDE",
 		Proposal: &updated,
 		Meta:     e.attachConfigMeta(nil),
+	}
+	if rootID, _, ok := splitTargetRef(oldProp); ok {
+		if r, rerr := e.getRootByID(ctx, rootID); rerr == nil && r.PromotionPolicy == "guardian" && isAdapterDefaultActor(actor) {
+			resp.Meta["warning"] = fmt.Sprintf("proposal revised by adapter-default actor %q on guardian root %q will require human approval (governance.human_actors); pass an explicit worker identity (e.g. --actor worker-1 or sidera mcp --actor worker-1)", defaultActor(actor), r.RootID)
+		}
 	}
 	if validatedEv != nil {
 		evIn := *validatedEv

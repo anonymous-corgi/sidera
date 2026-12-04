@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +101,29 @@ func (e *CoreEngine) attachConfigMeta(meta map[string]any) map[string]any {
 		meta["proposal_store"] = e.cfg.ProposalStore.Dir
 	}
 	return meta
+}
+
+// ConfigWarnings returns actionable startup/diagnostic warnings about the
+// active configuration (e.g. a guardian root configured without governance.human_actors, #136).
+func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
+	var warnings []string
+	hasGuardian := false
+	for _, r := range e.cfg.WriteRoots {
+		if strings.EqualFold(strings.TrimSpace(r.PromotionPolicy), "guardian") {
+			hasGuardian = true
+			break
+		}
+	}
+	if !hasGuardian && e.handles != nil {
+		var cnt int
+		if e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'guardian'`).Scan(&cnt) == nil && cnt > 0 {
+			hasGuardian = true
+		}
+	}
+	if hasGuardian && len(e.cfg.Governance.HumanActors) == 0 {
+		warnings = append(warnings, "guardian root configured without governance.human_actors; Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
+	}
+	return warnings
 }
 
 func (e *CoreEngine) newID(prefix string) string {

@@ -48,13 +48,15 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 	switch mode {
 	case "register_root":
 		if req.Root == nil {
-			return memory.DiscoverResponse{}, fmt.Errorf("root spec is required for mode=register_root")
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: root spec is required for mode=register_root", memory.ErrInvalidInput)
 		}
 		root, err := e.registerRoot(ctx, *req.Root, "runtime", req.Actor)
 		if err != nil {
 			return memory.DiscoverResponse{}, err
 		}
 		return memory.DiscoverResponse{Status: "ok", Root: &root}, nil
+	case "retire_root":
+		return e.discoverRetireRoot(ctx, req)
 	case "presaturate":
 		return e.discoverPresaturate(ctx, req)
 	case "upsert_target":
@@ -385,12 +387,15 @@ func (e *CoreEngine) getRootByAbsPath(ctx context.Context, absPath string) (memo
 }
 
 // checkMostSpecificRoot enforces #104a defense-in-depth: if a strictly more
-// specific active root owns confinedAbs, refuse addressing the file through an
-// enclosing outer root.
+// specific active writable or config-origin root owns confinedAbs, refuse
+// addressing the file through an enclosing outer root. (#135: runtime scan_only
+// roots are ignored so an ad-hoc scan never locks out a configured guardian root.)
 func (e *CoreEngine) checkMostSpecificRoot(ctx context.Context, root memory.RootEntry, confinedAbs string) error {
 	cleanConfined := filepath.Clean(confinedAbs)
 	cleanRoot := filepath.Clean(root.AbsPath)
-	rows, err := e.handles.RO.QueryContext(ctx, `SELECT root_id, abs_path FROM knowledge_roots WHERE status = 'active'`)
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT root_id, abs_path FROM knowledge_roots
+		WHERE status = 'active' AND (origin = 'config' OR access_mode IN ('write_target', 'read_write'))`)
 	if err != nil {
 		return err
 	}
@@ -412,22 +417,88 @@ func (e *CoreEngine) checkMostSpecificRoot(ctx context.Context, root memory.Root
 	return rows.Err()
 }
 
+// discoverRetireRoot disables a non-config root (e.g. an ad-hoc presaturate or
+// runtime root) and marks its targets missing (#135).
+func (e *CoreEngine) discoverRetireRoot(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if !e.isCurationAuthorized(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: retire_root requires a guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
+	}
+	rid := strings.TrimSpace(req.RootID)
+	if rid == "" {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: root_id is required for mode=retire_root", memory.ErrInvalidInput)
+	}
+	root, err := e.getRootByID(ctx, rid)
+	if err != nil {
+		return memory.DiscoverResponse{}, err
+	}
+	if root.Origin == "config" {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: root %q is declared in memory.yaml (origin=config); remove it from memory.yaml instead of retiring at runtime", memory.ErrForbidden, rid)
+	}
+	nowStr := e.nowRFC3339()
+	if _, err := e.handles.RW.ExecContext(ctx, `UPDATE knowledge_roots SET status = 'disabled', updated_at = ? WHERE root_id = ?`, nowStr, rid); err != nil {
+		return memory.DiscoverResponse{}, fmt.Errorf("disable root %q: %w", rid, err)
+	}
+	res, _ := e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND status = 'active'`, nowStr, rid)
+	affected, _ := res.RowsAffected()
+	_ = e.logAudit(ctx, e.handles.RW, "root.retire", "root", rid, defaultActor(req.Actor),
+		map[string]any{"status": root.Status, "origin": root.Origin},
+		map[string]any{"status": "disabled", "targets_marked_missing": affected},
+	)
+	updated, _ := e.getRootByID(ctx, rid)
+	return memory.DiscoverResponse{
+		Status: "ok",
+		Root:   &updated,
+		Meta: map[string]any{
+			"retired_root_id":        rid,
+			"targets_marked_missing": affected,
+		},
+	}, nil
+}
+
 func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
-	var roots []memory.RootEntry
+	type presatTarget struct {
+		root      memory.RootEntry
+		walkRoot  string // equals root.AbsPath for full crawl, or a nested subfolder for prefix crawl (#135)
+		subPrefix string // relative prefix inside root when crawling a subfolder
+	}
+	var targets []presatTarget
+
 	if len(req.RootPaths) > 0 {
 		mode := req.AccessMode
 		if mode == "" {
 			mode = "scan_only"
 		}
+		scanRoots, writeRoots, _ := e.listRoots(ctx, false)
+		existingActive := append(scanRoots, writeRoots...)
+
 		for _, p := range req.RootPaths {
-			// #104c / #82: Never let presaturate overwrite an existing root's
-			// access_mode, promotion_policy, policy_file, or exclusions!
+			// #104c / #82 / #135: Reuse exact match OR enclosing registered root
+			// (prefix-crawling the subfolder instead of registering a nested duplicate root!).
 			if absP, aerr := resolveRootPath(p); aerr == nil {
-				if existing, ok := e.getRootByAbsPath(ctx, absP); ok {
-					if existing.Status == "active" {
-						roots = append(roots, existing)
-						continue
+				cleanP := filepath.Clean(absP)
+				var bestRoot *memory.RootEntry
+				for i := range existingActive {
+					er := &existingActive[i]
+					erClean := filepath.Clean(er.AbsPath)
+					if erClean == cleanP || isUnderDir(erClean, cleanP) {
+						if bestRoot == nil || len(erClean) > len(filepath.Clean(bestRoot.AbsPath)) {
+							bestRoot = er
+						}
 					}
+				}
+				if bestRoot != nil {
+					subRel := ""
+					if filepath.Clean(bestRoot.AbsPath) != cleanP {
+						if rel, rerr := filepath.Rel(bestRoot.AbsPath, cleanP); rerr == nil {
+							subRel = cleanRelPath(rel)
+						}
+					}
+					targets = append(targets, presatTarget{
+						root:      *bestRoot,
+						walkRoot:  cleanP,
+						subPrefix: subRel,
+					})
+					continue
 				}
 			}
 			r, err := e.registerRoot(ctx, memory.RootSpec{
@@ -438,15 +509,17 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			if err != nil {
 				return memory.DiscoverResponse{}, err
 			}
-			roots = append(roots, r)
+			existingActive = append(existingActive, r)
+			targets = append(targets, presatTarget{root: r, walkRoot: r.AbsPath})
 		}
 	} else {
 		scanRoots, writeRoots, err := e.listRoots(ctx, false)
 		if err != nil {
 			return memory.DiscoverResponse{}, err
 		}
-		roots = append(roots, scanRoots...)
-		roots = append(roots, writeRoots...)
+		for _, r := range append(scanRoots, writeRoots...) {
+			targets = append(targets, presatTarget{root: r, walkRoot: r.AbsPath})
+		}
 	}
 
 	maxDepth := req.MaxDepth
@@ -464,8 +537,10 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	missingMarked := 0
 	preserveCurated := e.CurationFilePath() == ""
 
-	for _, root := range roots {
-		info, err := os.Stat(root.AbsPath)
+	for _, pt := range targets {
+		root := pt.root
+		walkRoot := pt.walkRoot
+		info, err := os.Stat(walkRoot)
 		if err != nil || !info.IsDir() {
 			continue
 		}
@@ -473,7 +548,7 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		seenRelPaths := make(map[string]bool)
 		walkHadErr := false
 
-		err = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
+		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				walkHadErr = true
 				return nil
@@ -542,12 +617,11 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			return nil
 		})
 		if err != nil {
-			return resp, fmt.Errorf("presaturate %q: %w", root.AbsPath, err)
+			return resp, fmt.Errorf("presaturate %q: %w", walkRoot, err)
 		}
 
-		// #111: After a clean unfiltered walk of a root, mark previously active
-		// rows whose files are no longer present on disk as status='missing'.
-		if len(req.IgnoreGlobs) == 0 && !walkHadErr && maxDepth >= 5 {
+		// #111 + #135: Only mark missing on a full-root unfiltered walk (never on subfolder prefix crawls).
+		if pt.subPrefix == "" && len(req.IgnoreGlobs) == 0 && !walkHadErr && maxDepth >= 5 {
 			nowStr := e.nowRFC3339()
 			if activeRows, qerr := e.handles.RO.QueryContext(ctx,
 				`SELECT target_id, rel_path FROM knowledge_targets WHERE root_id = ? AND status = 'active'`,
@@ -584,7 +658,7 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		}
 		resp.Meta["missing_marked"] = missingMarked
 	}
-	if len(roots) > 0 {
+	if len(targets) > 0 && len(req.RootPaths) == 0 {
 		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = 'needs_presaturate'`)
 	}
 	// #126: Run telemetry retention pruning during presaturate (instead of inside read-only diagnose).
