@@ -644,7 +644,7 @@ path_rules:
 	// Simulate a killed apply leaving a snapshot mirror whose pre_sha/post_sha
 	// match neither the current file on disk nor the current patch body.
 	mirrorPath := filepath.Join(storeDir, "snapshots", "P-MIRROR-160--rev1.json")
-	_ = os.WriteFile(mirrorPath, []byte(fmt.Sprintf(`{
+	_ = os.WriteFile(mirrorPath, []byte(`{
   "snapshot_id": "snap_leftover_160",
   "proposal_id": "P-MIRROR-160",
   "patch_rev": 1,
@@ -656,7 +656,7 @@ path_rules:
   "post_sha": "2222222222222222",
   "pre_content_b64": "IyBEb2MKbGluZTEK",
   "created_at": "2026-12-01T00:00:00Z"
-}`)), 0o644)
+}`), 0o644)
 
 	// 1. Pinned dry-run MUST report would_status="blocked" with mirror_path (NOT "applied"!).
 	dry, err := eng.Resolve(ctx, memory.ResolveRequest{

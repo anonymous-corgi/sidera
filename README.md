@@ -121,16 +121,30 @@ Sidera returns semantic exit codes for scripting and agent automation: `0` succe
 ### 8. Schema Upgrades, Automatic Backup & Rollback
 Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v6`) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive schema upgrade (e.g. upgrading a pre-v4 DB where `knowledge_targets` is rebuilt), Sidera automatically creates a consistent SQLite backup next to the database via `VACUUM INTO '<db>.pre-v4.bak'` and sets `needs_presaturate` until an unfiltered clean `sidera discover` completes.
 
-To roll back after an upgrade if needed:
+Choose the rollback recipe that matches the binary you are returning to (do **not** mix the two):
+
+**A. Roll back to a pre-v4 binary (restores the automatic `.pre-v4.bak` backup):**
 ```bash
 # 1. Stop any running sidera serve / mcp processes using memory.db
-# 2. Restore your pre-migration memory.yaml (removing newer config keys such as `governance:` that older strict binaries reject)
-# 3. Replace memory.db with the pre-upgrade backup and remove stale WAL/SHM sidecars
+# 2. Copy the current memory.db aside before replacing it
+cp ~/.local/share/sidera/memory.db ~/.local/share/sidera/memory.db.rollback-aside
+# 3. Restore your pre-migration memory.yaml (removing newer config keys such as `governance:` that older strict binaries reject)
+# 4. Replace memory.db with the pre-v4 backup and remove stale WAL/SHM sidecars
 rm -f ~/.local/share/sidera/memory.db-wal ~/.local/share/sidera/memory.db-shm
 cp ~/.local/share/sidera/memory.db.pre-v4.bak ~/.local/share/sidera/memory.db
-#    (If stepping back from schema v6 to a v5 binary only, v6 only adds a defaulted column, so run:
-#     sqlite3 ~/.local/share/sidera/memory.db "PRAGMA user_version = 5;")
-# 4. Verify with the previous sidera binary
+# 5. Verify with the pre-v4 sidera binary
+./sidera doctor
+```
+
+**B. Step back from schema `v6` to a `v5` binary (e.g. `24a6aef`; restores no backup — keeps all live data):**
+```bash
+# 1. Stop any running sidera serve / mcp processes using memory.db
+# 2. Copy the current memory.db aside first (this path restores no backup)
+cp ~/.local/share/sidera/memory.db ~/.local/share/sidera/memory.db.v6-aside
+# 3. Restore your v5-compatible memory.yaml (removing newer config keys such as `governance:` if the v5 binary rejects them)
+# 4. Step user_version back to 5 in place (v6 only adds a defaulted column)
+sqlite3 ~/.local/share/sidera/memory.db "PRAGMA user_version = 5;"
+# 5. Verify with the v5 sidera binary
 ./sidera doctor
 ```
 
