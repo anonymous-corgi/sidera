@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -34,15 +35,21 @@ func (e *CoreEngine) Reflect(ctx context.Context, req memory.ReflectRequest) (me
 		return e.reflectPropose(ctx, req)
 	case "evidence":
 		return e.reflectEvidence(ctx, req)
+	case "feedback":
+		return e.reflectFeedback(ctx, req)
 	default:
-		return memory.ReflectResponse{}, fmt.Errorf("unsupported reflect mode %q (expected diagnose, propose, or evidence)", req.Mode)
+		return memory.ReflectResponse{}, fmt.Errorf("unsupported reflect mode %q (expected diagnose, propose, evidence, or feedback)", req.Mode)
 	}
 }
 
 func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
 	tasks := req.Tasks
 	if len(tasks) == 0 {
-		tasks = []string{"stale", "duplicates", "suspects", "promotions", "dormant_sources", "drift"}
+		tasks = []string{
+			"stale", "duplicates", "suspects", "promotions", "dormant_sources", "drift",
+			"pending_proposals", "unenriched_targets", "version_conflicts",
+			"stale_stateful", "search_telemetry", "curation_anomalies",
+		}
 	}
 	want := func(name string) bool {
 		return slices.Contains(tasks, name)
@@ -96,6 +103,54 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 			return resp, err
 		}
 		resp.FileDrift = drift
+	}
+
+	if want("pending_proposals") {
+		pending, err := e.findPendingProposals(ctx, req.Scope)
+		if err != nil {
+			return resp, err
+		}
+		resp.PendingProposals = pending
+	}
+
+	if want("unenriched_targets") {
+		unenriched, err := e.findUnenrichedTargets(ctx, req.Scope)
+		if err != nil {
+			return resp, err
+		}
+		resp.UnenrichedTargets = unenriched
+	}
+
+	if want("version_conflicts") {
+		conflicts, err := e.findVersionConflicts(ctx, req.Scope)
+		if err != nil {
+			return resp, err
+		}
+		resp.VersionConflicts = conflicts
+	}
+
+	if want("stale_stateful") {
+		staleStateful, err := e.findStaleStatefulTargets(ctx, req.Scope)
+		if err != nil {
+			return resp, err
+		}
+		resp.StaleStatefulTargets = staleStateful
+	}
+
+	if want("search_telemetry") {
+		telemetry, err := e.buildSearchTelemetrySummary(ctx, req.Scope)
+		if err != nil {
+			return resp, err
+		}
+		resp.SearchTelemetry = telemetry
+	}
+
+	if want("curation_anomalies") {
+		anomalies, err := e.findCurationAnomalies(ctx)
+		if err != nil {
+			return resp, err
+		}
+		resp.CurationAnomalies = anomalies
 	}
 
 	return resp, nil
@@ -266,10 +321,10 @@ func (e *CoreEngine) findPromotionClusters(ctx context.Context, scopePrefix stri
 
 func (e *CoreEngine) listWritableTargets(ctx context.Context) ([]memory.TargetSummary, error) {
 	rows, err := e.handles.RO.QueryContext(ctx, `
-		SELECT t.target_id, t.root_id, t.rel_path, r.abs_path, t.role, t.scope, t.title, t.summary,
-		       t.tags_json, t.content_hash, t.promotion_policy, t.status, t.last_indexed_at, t.updated_at
+		SELECT `+targetSelectCols+`
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
+		LEFT JOIN target_stats ts ON ts.target_key = t.target_key
 		WHERE t.status = 'active' AND r.status = 'active' AND r.access_mode IN ('write_target', 'read_write')
 		ORDER BY t.updated_at DESC LIMIT 50`)
 	if err != nil {
@@ -279,18 +334,453 @@ func (e *CoreEngine) listWritableTargets(ctx context.Context) ([]memory.TargetSu
 
 	var out []memory.TargetSummary
 	for rows.Next() {
-		var t memory.TargetSummary
-		var rootAbs, tagsJSON string
-		if err := rows.Scan(
-			&t.TargetID, &t.RootID, &t.RelPath, &rootAbs, &t.Role, &t.Scope, &t.Title, &t.Summary,
-			&tagsJSON, &t.ContentHash, &t.PromotionPolicy, &t.Status, &t.LastIndexedAt, &t.UpdatedAt,
-		); err != nil {
+		t, err := scanTargetSummary(rows)
+		if err != nil {
 			return nil, err
 		}
-		t.Tags = unmarshalStringSlice(tagsJSON)
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func (e *CoreEngine) findPendingProposals(ctx context.Context, scopePrefix string) ([]memory.Proposal, error) {
+	rows, err := e.handles.RO.QueryContext(ctx,
+		`SELECT `+proposalSelectCols+` FROM proposals WHERE status IN ('pending', 'contested') ORDER BY created_at ASC LIMIT 100`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []memory.Proposal
+	for rows.Next() {
+		p, err := scanProposal(rows)
+		if err != nil {
+			return nil, err
+		}
+		if scopePrefixMatch(p.Scope, scopePrefix) {
+			out = append(out, p)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (e *CoreEngine) findUnenrichedTargets(ctx context.Context, scopePrefix string) ([]memory.TargetSummary, error) {
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT `+targetSelectCols+`
+		FROM knowledge_targets t
+		JOIN knowledge_roots r ON r.root_id = t.root_id
+		LEFT JOIN target_stats ts ON ts.target_key = t.target_key
+		WHERE t.status = 'active'
+		  AND t.canonical_status != 'archived'
+		  AND t.enriched_hash != t.content_hash
+		ORDER BY COALESCE(ts.impression_count, 0) DESC, t.inlink_count DESC, t.updated_at DESC
+		LIMIT 100`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []memory.TargetSummary
+	for rows.Next() {
+		t, err := scanTargetSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		if scopePrefixMatch(t.Scope, scopePrefix) {
+			out = append(out, t)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (e *CoreEngine) findVersionConflicts(ctx context.Context, scopePrefix string) ([]memory.VersionConflictGroup, error) {
+	ov, _ := e.loadCurationOverlay()
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT `+targetSelectCols+`
+		FROM knowledge_targets t
+		JOIN knowledge_roots r ON r.root_id = t.root_id
+		LEFT JOIN target_stats ts ON ts.target_key = t.target_key
+		WHERE t.status = 'active' AND t.canonical_status != 'archived'
+		ORDER BY t.root_id, t.rel_path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var all []memory.TargetSummary
+	for rows.Next() {
+		t, err := scanTargetSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		if scopePrefixMatch(t.Scope, scopePrefix) {
+			all = append(all, t)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Group by root_id + family_key AND track max /vN/ dir version per baseDir.
+	byFamily := make(map[string][]memory.TargetSummary)
+	maxDirVerByBase := make(map[string]int)
+	byDir := make(map[string][]memory.TargetSummary)
+
+	for _, t := range all {
+		info := computeVersionFamily(t.RelPath)
+		fk := t.RootID + ":" + info.FamilyKey
+		byFamily[fk] = append(byFamily[fk], t)
+		bdKey := t.RootID + ":" + info.BaseDir
+		if info.DirVersion > maxDirVerByBase[bdKey] {
+			maxDirVerByBase[bdKey] = info.DirVersion
+		}
+		byDir[bdKey] = append(byDir[bdKey], t)
+	}
+
+	var groups []memory.VersionConflictGroup
+	seenGroup := make(map[string]bool)
+
+	// 1. Multi-member families not yet confirmed in curation.yaml overlay.
+	for fk, members := range byFamily {
+		if len(members) < 2 {
+			continue
+		}
+		hasUnconfirmed := false
+		suggestedHead := ""
+		for _, m := range members {
+			if m.SupersededBy != "" && suggestedHead == "" {
+				suggestedHead = m.SupersededBy
+			}
+			if _, ok := ov.Targets[m.TargetKey]; !ok {
+				hasUnconfirmed = true
+			}
+		}
+		if hasUnconfirmed {
+			groups = append(groups, memory.VersionConflictGroup{
+				FamilyKey:     fk,
+				Reason:        "unconfirmed_family",
+				SuggestedHead: suggestedHead,
+				Members:       members,
+			})
+			seenGroup[fk] = true
+		}
+	}
+
+	// 2. Orphan files inside an older /vN/ directory when a higher /vM/ dir exists in same baseDir (Opus B2).
+	for _, t := range all {
+		info := computeVersionFamily(t.RelPath)
+		bdKey := t.RootID + ":" + info.BaseDir
+		fk := t.RootID + ":" + info.FamilyKey
+		if info.DirVersion > 0 && info.DirVersion < maxDirVerByBase[bdKey] && !seenGroup[fk] {
+			if _, ok := ov.Targets[t.TargetKey]; !ok {
+				groups = append(groups, memory.VersionConflictGroup{
+					FamilyKey: fk,
+					Reason:    "orphan_versioned_dir",
+					Members:   []memory.TargetSummary{t},
+				})
+				seenGroup[fk] = true
+			}
+		}
+	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		return groups[i].FamilyKey < groups[j].FamilyKey
+	})
+	return groups, nil
+}
+
+func (e *CoreEngine) findStaleStatefulTargets(ctx context.Context, scopePrefix string) ([]memory.TargetSummary, error) {
+	staleDays := e.cfg.Search.StatefulStaleDays
+	if staleDays <= 0 {
+		staleDays = 90
+	}
+	cutoff := e.now().AddDate(0, 0, -staleDays)
+
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT `+targetSelectCols+`
+		FROM knowledge_targets t
+		JOIN knowledge_roots r ON r.root_id = t.root_id
+		LEFT JOIN target_stats ts ON ts.target_key = t.target_key
+		WHERE t.status = 'active'
+		  AND t.volatility = 'stateful'
+		  AND t.canonical_status IN ('canonical', 'active')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []memory.TargetSummary
+	for rows.Next() {
+		t, err := scanTargetSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		if !scopePrefixMatch(t.Scope, scopePrefix) {
+			continue
+		}
+		anchor := t.ContentChangedAt
+		if t.VerifiedAt > anchor {
+			anchor = t.VerifiedAt
+		}
+		if ts, err := time.Parse(time.RFC3339, anchor); err == nil && ts.Before(cutoff) {
+			out = append(out, t)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (e *CoreEngine) buildSearchTelemetrySummary(ctx context.Context, scopePrefix string) (*memory.SearchTelemetrySummary, error) {
+	// Best-effort retention pruning of old recall_logs and recall_impressions (Opus #14).
+	retDays := e.cfg.Search.RecallLogRetentionDays
+	if retDays <= 0 {
+		retDays = 90
+	}
+	retCutoff := e.now().AddDate(0, 0, -retDays)
+	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM recall_logs WHERE created_at < ?`, retCutoff.Format(time.RFC3339))
+	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM recall_impressions WHERE day_utc < ?`, retCutoff.Format("2006-01-02"))
+
+	const windowDays = 30
+	winCutoff := e.now().AddDate(0, 0, -windowDays).Format(time.RFC3339)
+
+	summary := &memory.SearchTelemetrySummary{WindowDays: windowDays}
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT query, scope, (memory_hits + target_hits + source_hits) AS total_hits, top_score, created_at
+		FROM recall_logs
+		WHERE created_at >= ?
+		ORDER BY created_at DESC
+		LIMIT 2000`, winCutoff)
+	if err != nil {
+		return summary, nil
+	}
+
+	type agg struct {
+		query    string
+		count    int
+		zeroHits int
+		scoreSum float64
+		lastSeen string
+	}
+	byQ := make(map[string]*agg)
+	for rows.Next() {
+		var q, sc, created string
+		var hits int
+		var topScore float64
+		if err := rows.Scan(&q, &sc, &hits, &topScore, &created); err != nil {
+			continue
+		}
+		if scopePrefix != "" && sc != "" && !scopePrefixMatch(sc, scopePrefix) {
+			continue
+		}
+		summary.TotalQueries++
+		if hits == 0 {
+			summary.ZeroHitCount++
+		}
+		key := strings.ToLower(strings.TrimSpace(q))
+		a, ok := byQ[key]
+		if !ok {
+			a = &agg{query: q, lastSeen: created}
+			byQ[key] = a
+		}
+		a.count++
+		if hits == 0 {
+			a.zeroHits++
+		}
+		a.scoreSum += topScore
+		if created > a.lastSeen {
+			a.lastSeen = created
+		}
+	}
+	rows.Close()
+
+	var allStats, zeroStats []memory.QueryStat
+	for _, a := range byQ {
+		qs := memory.QueryStat{
+			Query:       a.query,
+			Count:       a.count,
+			AvgTopScore: a.scoreSum / float64(a.count),
+			ZeroHits:    a.zeroHits,
+			LastSeenAt:  a.lastSeen,
+		}
+		allStats = append(allStats, qs)
+		if a.zeroHits > 0 {
+			zeroStats = append(zeroStats, qs)
+		}
+	}
+	sort.Slice(allStats, func(i, j int) bool {
+		if allStats[i].Count != allStats[j].Count {
+			return allStats[i].Count > allStats[j].Count
+		}
+		return allStats[i].LastSeenAt > allStats[j].LastSeenAt
+	})
+	if len(allStats) > 15 {
+		allStats = allStats[:15]
+	}
+	sort.Slice(zeroStats, func(i, j int) bool {
+		if zeroStats[i].ZeroHits != zeroStats[j].ZeroHits {
+			return zeroStats[i].ZeroHits > zeroStats[j].ZeroHits
+		}
+		return zeroStats[i].LastSeenAt > zeroStats[j].LastSeenAt
+	})
+	if len(zeroStats) > 15 {
+		zeroStats = zeroStats[:15]
+	}
+	summary.TopQueries = allStats
+	summary.ZeroHitQueries = zeroStats
+
+	// High-impression / low-adoption or negative-feedback targets.
+	stRows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT t.target_key, t.title, ts.impression_count, ts.adoption_count, ts.negative_count
+		FROM target_stats ts
+		JOIN knowledge_targets t ON t.target_key = ts.target_key
+		WHERE t.status = 'active' AND (ts.negative_count > 0 OR (ts.impression_count >= 5 AND ts.adoption_count = 0))
+		ORDER BY ts.negative_count DESC, ts.impression_count DESC
+		LIMIT 15`)
+	if err == nil {
+		for stRows.Next() {
+			var st memory.TargetAdoptionStat
+			if err := stRows.Scan(&st.TargetKey, &st.Title, &st.ImpressionCount, &st.AdoptionCount, &st.NegativeCount); err == nil {
+				summary.LowAdoptionTargets = append(summary.LowAdoptionTargets, st)
+			}
+		}
+		stRows.Close()
+	}
+
+	return summary, nil
+}
+
+func (e *CoreEngine) findCurationAnomalies(ctx context.Context) ([]memory.CurationAnomaly, error) {
+	ov, err := e.loadCurationOverlay()
+	if err != nil {
+		return nil, err
+	}
+	activeKeys := make(map[string]bool)
+	supByMap := make(map[string]string)
+
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_key, superseded_by FROM knowledge_targets WHERE status = 'active'`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var tk, sb string
+		if err := rows.Scan(&tk, &sb); err == nil {
+			activeKeys[tk] = true
+			if sb != "" {
+				supByMap[tk] = sb
+			}
+		}
+	}
+	rows.Close()
+
+	var out []memory.CurationAnomaly
+	for k := range ov.Targets {
+		if !activeKeys[k] {
+			out = append(out, memory.CurationAnomaly{
+				Kind:      "orphan_overlay_key",
+				TargetKey: k,
+				Detail:    "curation.yaml entry does not match any active crawled target (file renamed or removed)",
+			})
+		}
+	}
+	for tk, sb := range supByMap {
+		if !activeKeys[sb] {
+			out = append(out, memory.CurationAnomaly{
+				Kind:      "dangling_superseded_by",
+				TargetKey: tk,
+				Detail:    fmt.Sprintf("superseded_by points to %q which is not an active target", sb),
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].TargetKey < out[j].TargetKey
+	})
+	return out, nil
+}
+
+func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
+	if req.Feedback == nil {
+		return memory.ReflectResponse{}, fmt.Errorf("feedback payload is required for mode=feedback")
+	}
+	fb := req.Feedback
+	sig := strings.ToLower(strings.TrimSpace(fb.Signal))
+	switch sig {
+	case "adopted", "verified", "misleading":
+	default:
+		return memory.ReflectResponse{}, fmt.Errorf("invalid feedback signal %q (expected adopted, verified, or misleading)", fb.Signal)
+	}
+
+	targetKey := strings.TrimSpace(fb.TargetKey)
+	if targetKey == "" && strings.TrimSpace(fb.TargetID) != "" {
+		_ = e.handles.RO.QueryRowContext(ctx, `SELECT target_key FROM knowledge_targets WHERE target_id = ?`, strings.TrimSpace(fb.TargetID)).Scan(&targetKey)
+	}
+	if targetKey == "" {
+		return memory.ReflectResponse{}, fmt.Errorf("target_key (root_id:rel_path) or valid target_id is required for mode=feedback")
+	}
+
+	target, err := e.getTargetByKey(ctx, targetKey)
+	if err != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("target %q not found: %w", targetKey, err)
+	}
+
+	nowStr := e.nowRFC3339()
+	actor := defaultActor(req.Actor)
+
+	switch sig {
+	case "adopted", "verified":
+		_, err = e.handles.RW.ExecContext(ctx, `
+			INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
+			VALUES (?, 0, 1, 0, ?)
+			ON CONFLICT(target_key) DO UPDATE SET
+				adoption_count = target_stats.adoption_count + 1,
+				last_recalled_at = excluded.last_recalled_at`,
+			targetKey, nowStr,
+		)
+	case "misleading":
+		_, err = e.handles.RW.ExecContext(ctx, `
+			INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
+			VALUES (?, 0, 0, 1, ?)
+			ON CONFLICT(target_key) DO UPDATE SET
+				negative_count = target_stats.negative_count + 1`,
+			targetKey, nowStr,
+		)
+	}
+	if err != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("record target feedback: %w", err)
+	}
+
+	if sig == "verified" {
+		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET verified_at = ?, updated_at = ? WHERE target_key = ?`, nowStr, nowStr, targetKey)
+		// Persist verified_at into curation.yaml overlay if configured.
+		if path, perr := e.curationFilePath(); perr == nil && path != "" {
+			if unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock"); lerr == nil {
+				if ov, oerr := e.loadCurationOverlay(); oerr == nil {
+					cur := ov.Targets[targetKey]
+					cur.VerifiedAt = nowStr
+					cur.UpdatedAt = nowStr
+					cur.UpdatedBy = actor
+					ov.Targets[targetKey] = cur
+					_ = e.saveCurationOverlay(ov)
+				}
+				_ = unlock()
+			}
+		}
+	}
+
+	_ = e.logAudit(ctx, e.handles.RW, "target.feedback", "target", targetKey, actor, nil, map[string]any{
+		"signal": sig,
+		"note":   fb.Note,
+	})
+
+	refreshed, _ := e.getTargetByKey(ctx, targetKey)
+	if refreshed.TargetKey != "" {
+		target = refreshed
+	}
+	return memory.ReflectResponse{
+		Mode:           "feedback",
+		Status:         "applied",
+		Action:         sig,
+		FeedbackTarget: &target,
+	}, nil
 }
 
 func (e *CoreEngine) findDormantSources(ctx context.Context, scopePrefix string) ([]memory.SourceEntry, error) {
@@ -540,15 +1030,24 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		patchSHA = canonicalPatchSHA(formatted)
 	}
 
-	// #58: Validate risk_class against the quorum root's policy at propose time
-	// so typos or unknown classes fail loudly instead of getting skipped forever.
-	if targetRoot != nil && targetRoot.PromotionPolicy == "quorum" {
-		pol, perr := LoadQuorumPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
-		if perr != nil {
-			return memory.ReflectResponse{}, fmt.Errorf("load quorum policy for root %q: %w", targetRoot.RootID, perr)
+	// #58 & P0-a/b: Validate exclusions and policy rules at propose time so
+	// excluded/internal paths, unmatched default-deny guardian paths, or unknown
+	// risk classes fail loudly instead of silently entering pending state.
+	if targetRoot != nil {
+		if confined, cerr := confinedPath(targetRoot.AbsPath, targetRelPath, true); cerr == nil {
+			if xerr := e.checkRootWriteExclusion(*targetRoot, targetRelPath, confined, targetRoot.PromotionPolicy == "guardian"); xerr != nil {
+				return memory.ReflectResponse{}, xerr
+			}
 		}
-		if _, rerr := pol.ResolveRuleForChange(targetRelPath, d.RiskClass, d.ChangeKind); rerr != nil {
-			return memory.ReflectResponse{}, rerr
+		if targetRoot.PromotionPolicy == "quorum" || targetRoot.PromotionPolicy == "guardian" || targetRoot.PolicyFile != "" {
+			pol, perr := LoadQuorumPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
+			if perr != nil {
+				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", targetRoot.RootID, perr)
+			}
+			defaultDeny := targetRoot.PromotionPolicy == "guardian"
+			if _, rerr := pol.ResolveRuleForChangeStrict(targetRelPath, d.RiskClass, d.ChangeKind, defaultDeny); rerr != nil {
+				return memory.ReflectResponse{}, rerr
+			}
 		}
 	}
 
@@ -572,16 +1071,17 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		}
 	}
 	nowStr := e.nowRFC3339()
+	createdBy := defaultActor(actor)
 
 	_, err = e.handles.RW.ExecContext(ctx, `
 		INSERT INTO proposals (
 			proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 			base_sha, patch_rev, patch_sha, signature, summary, rationale,
-			payload_json, evidence_ids_json, discussion_json, status, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?)`,
+			payload_json, evidence_ids_json, discussion_json, status, created_by, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?, ?)`,
 		id, d.Kind, d.ChangeKind, d.RiskClass, d.Scope, d.TargetRef, d.TargetPath,
 		d.BaseSHA, patchSHA, d.Signature, d.Summary, d.Rationale,
-		marshalJSONString(payload, "{}"), marshalJSONString(d.EvidenceIDs, "[]"), nowStr,
+		marshalJSONString(payload, "{}"), marshalJSONString(d.EvidenceIDs, "[]"), createdBy, nowStr,
 	)
 	if err != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("insert proposal: %w", err)

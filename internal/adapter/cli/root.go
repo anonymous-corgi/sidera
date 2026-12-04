@@ -17,7 +17,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 // NewRootCmd constructs the Sidera Cobra CLI tree (thin wrappers over pkg/memory.Engine).
 func NewRootCmd() *cobra.Command {
@@ -226,9 +226,9 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// recall
 	// -----------------------------------------------------------------------
-	var recScope, recSourceID, recAsOf string
+	var recScope, recSourceID, recAsOf, recActor string
 	var recIDs, recInclude, recTypes, recTags []string
-	var recPayload, recArchived bool
+	var recPayload, recArchived, recSuperseded, recExplain, recSkipTelemetry bool
 	var recLimit int
 	recallCmd := &cobra.Command{
 		Use:   "recall [query]",
@@ -240,18 +240,26 @@ func NewRootCmd() *cobra.Command {
 			}
 			defer eng.Close()
 
+			actor := recActor
+			if actor == "" {
+				actor = "cli"
+			}
 			resp, err := eng.Recall(cmd.Context(), memory.RecallRequest{
-				Scope:           recScope,
-				SourceID:        recSourceID,
-				Query:           strings.Join(args, " "),
-				IDs:             recIDs,
-				Include:         recInclude,
-				MemoryTypes:     recTypes,
-				Tags:            recTags,
-				IncludePayload:  recPayload,
-				IncludeArchived: recArchived,
-				AsOf:            recAsOf,
-				Limit:           recLimit,
+				Scope:             recScope,
+				SourceID:          recSourceID,
+				Query:             strings.Join(args, " "),
+				IDs:               recIDs,
+				Include:           recInclude,
+				MemoryTypes:       recTypes,
+				Tags:              recTags,
+				IncludePayload:    recPayload,
+				IncludeArchived:   recArchived,
+				IncludeSuperseded: recSuperseded,
+				Explain:           recExplain,
+				SkipTelemetry:     recSkipTelemetry,
+				Actor:             actor,
+				AsOf:              recAsOf,
+				Limit:             recLimit,
 			})
 			if err != nil {
 				return err
@@ -266,7 +274,11 @@ func NewRootCmd() *cobra.Command {
 	recallCmd.Flags().StringSliceVar(&recTypes, "type", nil, "Memory types: episodic, semantic, procedural_candidate")
 	recallCmd.Flags().StringSliceVar(&recTags, "tag", nil, "Filter by tag")
 	recallCmd.Flags().BoolVar(&recPayload, "payload", false, "Include full payload_jsonb")
-	recallCmd.Flags().BoolVar(&recArchived, "archived", false, "Include archived memories")
+	recallCmd.Flags().BoolVar(&recArchived, "archived", false, "Include archived memories and targets")
+	recallCmd.Flags().BoolVar(&recSuperseded, "include-superseded", false, "Include superseded targets without hiding them")
+	recallCmd.Flags().BoolVar(&recExplain, "explain", false, "Attach deterministic score_breakdown to returned results")
+	recallCmd.Flags().BoolVar(&recSkipTelemetry, "skip-telemetry", false, "Skip recording recall_logs and impression stats")
+	recallCmd.Flags().StringVar(&recActor, "actor", "cli", "Caller identity for recall telemetry")
 	recallCmd.Flags().StringVar(&recAsOf, "as-of", "", "RFC3339 bi-temporal timestamp")
 	recallCmd.Flags().IntVar(&recLimit, "limit", 0, "Result limit per layer")
 	rootCmd.AddCommand(recallCmd)
@@ -346,11 +358,11 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	var discPresat, discExcludes []string
 	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discPromoPolicy, discPolicyFile string
-	var discCheckDrift, discUntracked, discSyncProposals bool
+	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks bool
 	var discMaxDepth int
 	discoverCmd := &cobra.Command{
 		Use:   "discover",
-		Short: "Presaturate roots, check filesystem drift, sync Markdown proposals, or register roots",
+		Short: "Presaturate roots, recompute links/families, check filesystem drift, sync Markdown proposals, or curate targets",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// #67: Reject mutually exclusive modes and no-op flag combinations.
 			modeCount := 0
@@ -363,11 +375,14 @@ func NewRootCmd() *cobra.Command {
 			if discCheckDrift {
 				modeCount++
 			}
+			if discRecomputeRanks {
+				modeCount++
+			}
 			if len(discPresat) > 0 {
 				modeCount++
 			}
 			if modeCount > 1 {
-				return fmt.Errorf("specify at most one of --sync-proposals, --register-root, --check-drift, or --presaturate")
+				return fmt.Errorf("specify at most one of --sync-proposals, --register-root, --check-drift, --recompute-ranks, or --presaturate")
 			}
 			if !discCheckDrift && (discUntracked || discManifest != "") {
 				return fmt.Errorf("--untracked and --manifest are only valid with --check-drift")
@@ -385,6 +400,8 @@ func NewRootCmd() *cobra.Command {
 			var req memory.DiscoverRequest
 			req.Actor = "cli"
 			switch {
+			case discRecomputeRanks:
+				req.Mode = "recompute_ranks"
 			case discSyncProposals:
 				req.Mode = "sync_proposals"
 				req.ProposalStoreDir = discPropDir
@@ -427,8 +444,9 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().StringVar(&discRegRootPath, "register-root", "", "Register a directory root without scanning")
 	discoverCmd.Flags().StringVar(&discAccessMode, "access-mode", "scan_only", "Access mode: scan_only, write_target, read_write")
 	discoverCmd.Flags().StringVar(&discRole, "role", "reference", "Default role for newly registered roots")
-	discoverCmd.Flags().StringVar(&discPromoPolicy, "promotion-policy", "", "Promotion policy: human_review, pr_only, auto, read_only, quorum")
-	discoverCmd.Flags().StringVar(&discPolicyFile, "policy-file", "", "Declarative policy file path (YAML or Markdown frontmatter) for quorum roots")
+	discoverCmd.Flags().StringVar(&discPromoPolicy, "promotion-policy", "", "Promotion policy: human_review, pr_only, auto, read_only, quorum, guardian")
+	discoverCmd.Flags().StringVar(&discPolicyFile, "policy-file", "", "Declarative policy file path (YAML or Markdown frontmatter) for quorum/guardian roots")
+	discoverCmd.Flags().BoolVar(&discRecomputeRanks, "recompute-ranks", false, "Rebuild internal link graph, version families, and replay curation overlay")
 	discoverCmd.Flags().BoolVar(&discCheckDrift, "check-drift", false, "Check SHA-256 drift on indexed targets")
 	discoverCmd.Flags().BoolVar(&discUntracked, "untracked", false, "Include untracked files during --check-drift")
 	discoverCmd.Flags().StringVar(&discManifest, "manifest", "", "Optional manifest.json output path during --check-drift")
@@ -439,6 +457,71 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "exclude", nil, "Relative path prefixes or /** globs to exclude (for presaturate, check-drift, or register-root)")
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "ignore", nil, "Alias for --exclude")
 	discoverCmd.Flags().IntVar(&discMaxDepth, "max-depth", 5, "Max recursion depth")
+
+	// discover curate — Tier-0 curation overlay mutation for Guardian/admin sessions
+	var curateRootID, curateRelPath, curateRole, curateScope, curateTitle, curateSummary, curateEnrichedSummary string
+	var curateKind, curateVol, curateCanonical, curateSupersededBy, curateVerifiedAt, curateActor string
+	var curateTags, curateAliases []string
+	var curateAuthWeight float64
+	var curateMarkEnriched bool
+	discoverCurateCmd := &cobra.Command{
+		Use:   "curate",
+		Short: "Enrich or curate a target's Tier-0 metadata in curation.yaml and SQLite (guardian/admin)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			var authPtr *float64
+			if cmd.Flags().Changed("authority-weight") {
+				authPtr = &curateAuthWeight
+			}
+			resp, err := eng.Discover(cmd.Context(), memory.DiscoverRequest{
+				Mode:            "upsert_target",
+				RootID:          curateRootID,
+				RelPath:         curateRelPath,
+				Role:            curateRole,
+				Scope:           curateScope,
+				Title:           curateTitle,
+				Summary:         curateSummary,
+				Tags:            curateTags,
+				KnowledgeKind:   curateKind,
+				Volatility:      curateVol,
+				CanonicalStatus: curateCanonical,
+				SupersededBy:    curateSupersededBy,
+				AuthorityWeight: authPtr,
+				EnrichedSummary: curateEnrichedSummary,
+				Aliases:         curateAliases,
+				VerifiedAt:      curateVerifiedAt,
+				MarkEnriched:    curateMarkEnriched,
+				Actor:           curateActor,
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	discoverCurateCmd.Flags().StringVar(&curateRootID, "root-id", "", "Root ID (required)")
+	discoverCurateCmd.Flags().StringVar(&curateRelPath, "rel-path", "", "Relative file path inside root (required)")
+	discoverCurateCmd.Flags().StringVar(&curateRole, "role", "", "Override role: rule, domain, skill, knowledge, memory, reference, custom")
+	discoverCurateCmd.Flags().StringVar(&curateScope, "scope", "", "Override scope")
+	discoverCurateCmd.Flags().StringVar(&curateTitle, "title", "", "Override title")
+	discoverCurateCmd.Flags().StringVar(&curateSummary, "summary", "", "Override crawled summary")
+	discoverCurateCmd.Flags().StringVar(&curateEnrichedSummary, "enriched-summary", "", "Guardian-curated crisp summary")
+	discoverCurateCmd.Flags().StringSliceVar(&curateTags, "tag", nil, "Tags")
+	discoverCurateCmd.Flags().StringSliceVar(&curateAliases, "alias", nil, "Bilingual search aliases / synonyms")
+	discoverCurateCmd.Flags().StringVar(&curateKind, "knowledge-kind", "", "L2 knowledge_kind: fact_sheet, ledger, design, note")
+	discoverCurateCmd.Flags().StringVar(&curateVol, "volatility", "", "Volatility: evergreen, stateful")
+	discoverCurateCmd.Flags().StringVar(&curateCanonical, "canonical-status", "", "Canonical status: canonical, active, draft, superseded, archived")
+	discoverCurateCmd.Flags().StringVar(&curateSupersededBy, "superseded-by", "", "Natural key 'root_id:rel_path' of superseding doc")
+	discoverCurateCmd.Flags().Float64Var(&curateAuthWeight, "authority-weight", 1.0, "Authority multiplier clamped to [0.5, 2.0]")
+	discoverCurateCmd.Flags().StringVar(&curateVerifiedAt, "verified-at", "", "RFC3339 accuracy verification timestamp")
+	discoverCurateCmd.Flags().BoolVar(&curateMarkEnriched, "mark-enriched", false, "Stamp enriched_hash = current content_hash")
+	discoverCurateCmd.Flags().StringVar(&curateActor, "actor", "guardian-agent", "Curation actor (guardian-agent, admin, human)")
+	discoverCmd.AddCommand(discoverCurateCmd)
 	rootCmd.AddCommand(discoverCmd)
 
 	// -----------------------------------------------------------------------
@@ -469,7 +552,7 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	reflectCmd.Flags().StringVar(&refScope, "scope", "", "Scope prefix filter")
-	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift")
+	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies")
 
 	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode string
 	var propEvKind, propEvRootConv, propEvTaskID, propEvTaskType, propEvIdentity, propEvNote string
@@ -616,6 +699,40 @@ func NewRootCmd() *cobra.Command {
 	reflectEvidenceCmd.Flags().StringVar(&evNote, "note", "", "Free-text reasoning or links")
 	reflectEvidenceCmd.Flags().StringVar(&evCounterPatchFile, "counter-patch-file", "", "Optional path to counter unified diff")
 	reflectCmd.AddCommand(reflectEvidenceCmd)
+
+	var fbTargetKey, fbTargetID, fbSignal, fbNote, fbActor string
+	reflectFeedbackCmd := &cobra.Command{
+		Use:   "feedback",
+		Short: "Record target usage/accuracy feedback (adopted, verified, misleading)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
+				Mode:  "feedback",
+				Actor: fbActor,
+				Feedback: &memory.TargetFeedbackInput{
+					TargetKey: fbTargetKey,
+					TargetID:  fbTargetID,
+					Signal:    fbSignal,
+					Note:      fbNote,
+				},
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	reflectFeedbackCmd.Flags().StringVar(&fbTargetKey, "target-key", "", "Natural target key 'root_id:rel_path'")
+	reflectFeedbackCmd.Flags().StringVar(&fbTargetID, "target-id", "", "Target ID fallback")
+	reflectFeedbackCmd.Flags().StringVar(&fbSignal, "signal", "", "Signal: adopted, verified, or misleading")
+	reflectFeedbackCmd.Flags().StringVar(&fbNote, "note", "", "Optional feedback note")
+	reflectFeedbackCmd.Flags().StringVar(&fbActor, "actor", "cli", "Actor identity")
+	reflectCmd.AddCommand(reflectFeedbackCmd)
 
 	rootCmd.AddCommand(reflectCmd)
 

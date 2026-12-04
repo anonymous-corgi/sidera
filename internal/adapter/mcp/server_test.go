@@ -139,4 +139,19 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	if len(rListed.Tools) != 5 {
 		t.Fatalf("expected 5 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
+
+	// Opus B1: DisableResolve=true MUST block privileged curation field writes on sidera_discover.
+	curateAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_discover",
+		Arguments: map[string]any{
+			"mode":             "upsert_target",
+			"root_id":          "docs",
+			"rel_path":         "foo.md",
+			"canonical_status": "canonical",
+			"authority_weight": 2.0,
+		},
+	})
+	if err == nil && (curateAttempt == nil || !curateAttempt.IsError) {
+		t.Fatalf("expected DisableResolve MCP to reject curation metadata writes on sidera_discover, got %+v", curateAttempt)
+	}
 }

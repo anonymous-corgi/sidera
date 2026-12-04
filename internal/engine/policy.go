@@ -226,6 +226,15 @@ func (p QuorumPolicy) ResolveRule(relPath, declaredClass string) (EffectiveRule,
 // across declaredClass, all matching path_rules, and any change_kind floor
 // (including an implicit "delete" floor when a "delete" risk_class is defined).
 func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind string) (EffectiveRule, error) {
+	return p.ResolveRuleForChangeStrict(relPath, declaredClass, changeKind, false)
+}
+
+// ResolveRuleForChangeStrict evaluates policy rules with optional default-deny
+// enforcement (used on promotion_policy: guardian roots). When defaultDeny is
+// true, relPath MUST match at least one path_rule; a proposer-declared
+// risk_class can only tighten matched limits and can never grant access to an
+// unmatched path.
+func (p QuorumPolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeKind string, defaultDeny bool) (EffectiveRule, error) {
 	normPath := cleanRelPath(relPath)
 	declared := strings.TrimSpace(declaredClass)
 	ck := strings.ToLower(strings.TrimSpace(changeKind))
@@ -242,10 +251,12 @@ func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind st
 	}
 
 	protected := false
+	matchedAnyPathRule := false
 	for _, pr := range p.PathRules {
 		if !matchGlob(pr.Glob, normPath) {
 			continue
 		}
+		matchedAnyPathRule = true
 		if pr.Protected {
 			protected = true
 		}
@@ -260,6 +271,10 @@ func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind st
 			HumanOnly: true,
 			Protected: true,
 		}, nil
+	}
+
+	if defaultDeny && !matchedAnyPathRule {
+		return EffectiveRule{}, fmt.Errorf("default-deny policy: path %q matches no path_rule (proposer risk_class %q cannot grant access)", normPath, declared)
 	}
 
 	if declared != "" {
