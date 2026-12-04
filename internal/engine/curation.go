@@ -90,10 +90,12 @@ func deterministicTargetID(targetKey string) string {
 	return "tgt_" + hex.EncodeToString(sum[:])[:12]
 }
 
-// isGuardianActor reports whether actor identifies a Guardian/Maintenance agent.
+// isGuardianActor reports whether actor identifies a Guardian/Maintenance agent
+// (#97d, #151: matches substring tokens so "Guardian Agent" or "sidera-guardian"
+// never slip past guardian checks).
 func isGuardianActor(actor string) bool {
 	a := strings.ToLower(strings.TrimSpace(actor))
-	return a == "guardian" || strings.HasPrefix(a, "guardian-") || strings.HasPrefix(a, "guardian_") || strings.HasPrefix(a, "maintenance")
+	return strings.Contains(a, "guardian") || strings.Contains(a, "maintenance")
 }
 
 // isAdapterDefaultActor reports whether actor is missing or a generic adapter

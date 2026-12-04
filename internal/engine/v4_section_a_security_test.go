@@ -509,3 +509,119 @@ path_rules:
 		t.Fatalf("#104b: expected removed config root to be disabled and reject proposals, got %v", err)
 	}
 }
+
+
+func TestRound4_133_PinRefusalNeverLeaksCurrentRevOrSHA(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(rootDir, "docs"), 0o755)
+	docPath := filepath.Join(rootDir, "docs", "note.md")
+	orig := "# Note\nline1\n"
+	_ = os.WriteFile(docPath, []byte(orig), 0o644)
+
+	polPath := filepath.Join(tmp, "policy.yaml")
+	_ = os.WriteFile(polPath, []byte("risk_classes:\n  t1:\n    quorum: 1\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: t1\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{{ID: "ws", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: polPath}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	p1, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-133", Kind: "file_patch", ChangeKind: "modify", RiskClass: "t1",
+			Scope: "docs", TargetRef: "ws:docs/note.md", BaseSHA: shaHex(orig), Summary: "rev1",
+			Patch: "--- a/docs/note.md\n+++ b/docs/note.md\n@@ -1,2 +1,3 @@\n # Note\n line1\n+rev1\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Decision: "SUPERSEDE", TargetProposalID: "P-133", Kind: "file_patch", ChangeKind: "modify", RiskClass: "t1",
+			Summary: "rev2", BaseSHA: shaHex(orig),
+			Patch: "--- a/docs/note.md\n+++ b/docs/note.md\n@@ -1,2 +1,3 @@\n # Note\n line1\n+UNREVIEWED rev2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev2SHA := p2.Proposal.PatchSHA
+	if rev2SHA == "" || rev2SHA == p1.Proposal.PatchSHA {
+		t.Fatalf("expected distinct rev2 patch_sha")
+	}
+
+	// 1. Missing --rev must NOT print rev 2 or rev2SHA.
+	_, err = eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-133", Decision: "approve", ApplyWrite: true, Actor: "guardian-agent"})
+	if err == nil || strings.Contains(err.Error(), rev2SHA) || strings.Contains(err.Error(), "rev=2") {
+		t.Fatalf("#133: missing --rev leaked current rev/sha: %v", err)
+	}
+	// 2. Missing --patch-sha must NOT print rev2SHA.
+	_, err = eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-133", Decision: "approve", ApplyWrite: true, Actor: "guardian-agent", ExpectedPatchRev: 2})
+	if err == nil || strings.Contains(err.Error(), rev2SHA) {
+		t.Fatalf("#133: missing --patch-sha leaked current sha: %v", err)
+	}
+	// 3. Stale rev 1 pin must NOT print rev 2 or rev2SHA.
+	_, err = eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-133", Decision: "approve", ApplyWrite: true, Actor: "guardian-agent", ExpectedPatchRev: 1, ExpectedPatchSHA: p1.Proposal.PatchSHA})
+	if err == nil || strings.Contains(err.Error(), rev2SHA) || strings.Contains(err.Error(), "current rev 2") {
+		t.Fatalf("#133: rev mismatch leaked current rev/sha: %v", err)
+	}
+	// 4. Stale sha pin at rev 2 must NOT print rev2SHA.
+	_, err = eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-133", Decision: "approve", ApplyWrite: true, Actor: "guardian-agent", ExpectedPatchRev: 2, ExpectedPatchSHA: p1.Proposal.PatchSHA})
+	if err == nil || strings.Contains(err.Error(), rev2SHA) {
+		t.Fatalf("#133: sha mismatch leaked current body sha: %v", err)
+	}
+}
+
+func TestRound4_97d_HumanReviewWithoutGovernanceRefusesAgentNames(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	hrDir := filepath.Join(tmp, "hr")
+	_ = os.MkdirAll(hrDir, 0o755)
+	_ = os.WriteFile(filepath.Join(hrDir, "doc.md"), []byte("# Doc\nline1\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	// Intentionally NO cfg.Governance.HumanActors configured (#97d)!
+	cfg.WriteRoots = []config.RootConfig{{ID: "hr", Path: hrDir, AccessMode: "read_write", PromotionPolicy: "human_review"}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	p, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", Scope: "hr", TargetRef: "hr:doc.md",
+			Summary: "edit", BaseSHA: shaHex("# Doc\nline1\n"),
+			Patch: "--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line1\n+line2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"Guardian Agent", "sidera-guardian", "worker-1", "cli", "mcp", ""} {
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: p.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: bad,
+		}); err == nil {
+			t.Fatalf("#97d: human_review without governance block accepted non-human actor %q", bad)
+		}
+	}
+	// Explicit legacy "human" still succeeds.
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: p.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "human",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("#97d: explicit 'human' should succeed on unconfigured human_review root: err=%v res=%+v", err, res)
+	}
+}

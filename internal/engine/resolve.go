@@ -224,12 +224,18 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		if isGuardianActor(actor) || isAdapterDefaultActor(actor) {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires an explicit human actor (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
-		if len(e.cfg.Governance.HumanActors) > 0 && !e.isHumanActor(actor) {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: actor %q is not in governance.human_actors for human_review root %q", memory.ErrForbidden, actor, root.RootID)
+		if len(e.cfg.Governance.HumanActors) > 0 {
+			if !e.isHumanActor(actor) {
+				return memory.ResolveResponse{}, fmt.Errorf("%w: actor %q is not in governance.human_actors for human_review root %q", memory.ErrForbidden, actor, root.RootID)
+			}
+		} else if !strings.EqualFold(actor, "human") {
+			// #97d: Without governance.human_actors, invert default on human_review
+			// too (only explicit "human" is allowed until governance.human_actors is configured).
+			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
 		isHuman = true
 	default:
-		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && !isGuardianActor(actor) && !isAdapterDefaultActor(actor))
+		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && strings.EqualFold(actor, "human"))
 	}
 
 	confined, resolvedRel, hasSymlink, err := confinedPathWithRel(root.AbsPath, relPath, true)
@@ -293,33 +299,34 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		pd = &ParsedDiff{IsDelete: true}
 	}
 
-	// #99a: Pin approve/apply to the exact patch_rev and body patch_sha reviewed.
-	// Required on guardian roots; honored whenever passed on any root.
+	// #99a + #133: Pin approve/apply to the exact patch_rev and body patch_sha reviewed.
+	// NEVER leak the current rev or patch_sha in refusal messages so callers must
+	// re-read the proposal rather than copying values from stderr!
 	if root.PromotionPolicy == "guardian" {
 		if req.ExpectedPatchRev <= 0 {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: expected_patch_rev (--rev) is required to approve proposals on guardian root %q (current rev=%d, patch_sha=%s)",
-				memory.ErrInvalidInput, root.RootID, prop.PatchRev, actualPatchSHA)
+			return memory.ResolveResponse{}, fmt.Errorf("%w: expected_patch_rev (--rev) is required to approve proposals on guardian root %q; read the proposal with 'sidera reflect' or its Markdown file before approving",
+				memory.ErrInvalidInput, root.RootID)
 		}
 		if hasPatch && strings.TrimSpace(req.ExpectedPatchSHA) == "" {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: expected_patch_sha (--patch-sha) is required to approve patched proposals on guardian root %q (current rev=%d, patch_sha=%s)",
-				memory.ErrInvalidInput, root.RootID, prop.PatchRev, actualPatchSHA)
+			return memory.ResolveResponse{}, fmt.Errorf("%w: expected_patch_sha (--patch-sha) is required to approve patched proposals on guardian root %q; read the proposal with 'sidera reflect' or its Markdown file before approving",
+				memory.ErrInvalidInput, root.RootID)
 		}
 	}
 	if req.ExpectedPatchRev > 0 && req.ExpectedPatchRev != prop.PatchRev {
-		return memory.ResolveResponse{}, fmt.Errorf("%w: patch_rev mismatch for proposal %q: reviewed rev %d != current rev %d (re-read proposal before approving)",
-			memory.ErrConflict, prop.ProposalID, req.ExpectedPatchRev, prop.PatchRev)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: patch_rev mismatch for proposal %q: the proposal changed since your review (reviewed rev %d); read it again with 'sidera reflect' or the proposal Markdown file before approving",
+			memory.ErrConflict, prop.ProposalID, req.ExpectedPatchRev)
 	}
 	if strings.TrimSpace(req.ExpectedPatchSHA) != "" && !strings.EqualFold(strings.TrimSpace(req.ExpectedPatchSHA), actualPatchSHA) {
-		return memory.ResolveResponse{}, fmt.Errorf("%w: patch_sha mismatch for proposal %q: reviewed %q != current body %q (re-read proposal before approving)",
-			memory.ErrConflict, prop.ProposalID, strings.TrimSpace(req.ExpectedPatchSHA), actualPatchSHA)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: patch_sha mismatch for proposal %q: the proposal patch body changed since your review; read it again with 'sidera reflect' or the proposal Markdown file before approving",
+			memory.ErrConflict, prop.ProposalID)
 	}
 
-	// #99b: Honor prior status=="approved" ONLY while approved_patch_rev and
+	// #99b + #133: Honor prior status=="approved" ONLY while approved_patch_rev and
 	// approved_patch_sha still match the synced proposal body!
 	if prop.Status == "approved" {
 		if prop.ApprovedPatchRev != prop.PatchRev || (actualPatchSHA != "" && !strings.EqualFold(prop.ApprovedPatchSHA, actualPatchSHA)) {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: prior approval on proposal %q (rev %d, sha %q) no longer matches current rev %d / sha %q; re-review required",
-				memory.ErrConflict, prop.ProposalID, prop.ApprovedPatchRev, prop.ApprovedPatchSHA, prop.PatchRev, actualPatchSHA)
+			return memory.ResolveResponse{}, fmt.Errorf("%w: prior approval on proposal %q (rev %d) no longer matches the current proposal body; read it again with 'sidera reflect' or the proposal Markdown file and re-review before approving",
+				memory.ErrConflict, prop.ProposalID, prop.ApprovedPatchRev)
 		}
 	}
 
@@ -996,26 +1003,31 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			if req.Force {
 				return memory.ResolveResponse{}, fmt.Errorf("%w: --force on revert on guardian root %q requires a configured human_actors identity", memory.ErrForbidden, root.RootID)
 			}
-			// Guardian may only revert what a guardian applied (never human-applied changes).
+			// #100 + #151: Non-human guardian sessions may only revert proposals
+			// applied by a non-human actor (never human-applied changes or unattributed applies).
 			appliedBy := strings.TrimSpace(prop.AppliedBy)
-			if appliedBy == "" || e.isHumanActor(appliedBy) || !isGuardianActor(appliedBy) {
+			if appliedBy == "" || e.isHumanActor(appliedBy) || strings.EqualFold(appliedBy, "human") || isAdapterDefaultActor(appliedBy) {
 				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
 					map[string]any{"applied_by": appliedBy, "target_ref": prop.TargetRef},
-					map[string]any{"reason": "guardian cannot revert non-guardian-applied proposal"},
+					map[string]any{"reason": "guardian cannot revert human-applied or unattributed proposal"},
 				)
-				return memory.ResolveResponse{}, fmt.Errorf("%w: guardian actor %q may only revert proposals applied by a guardian actor (applied_by=%q)", memory.ErrForbidden, actor, appliedBy)
+				return memory.ResolveResponse{}, fmt.Errorf("%w: non-human actor %q may only revert proposals applied by a non-human guardian session (applied_by=%q)", memory.ErrForbidden, actor, appliedBy)
 			}
 		}
 	case "human_review":
 		if isGuardianActor(actor) || isAdapterDefaultActor(actor) {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires an explicit human actor to revert (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
-		if len(e.cfg.Governance.HumanActors) > 0 && !e.isHumanActor(actor) {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: actor %q is not in governance.human_actors for human_review root %q", memory.ErrForbidden, actor, root.RootID)
+		if len(e.cfg.Governance.HumanActors) > 0 {
+			if !e.isHumanActor(actor) {
+				return memory.ResolveResponse{}, fmt.Errorf("%w: actor %q is not in governance.human_actors for human_review root %q", memory.ErrForbidden, actor, root.RootID)
+			}
+		} else if !strings.EqualFold(actor, "human") {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity to revert (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
 		isHuman = true
 	default:
-		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && !isGuardianActor(actor) && !isAdapterDefaultActor(actor))
+		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && strings.EqualFold(actor, "human"))
 	}
 
 	// P0-a + symlink defense: Hard-refuse writes to any path excluded by

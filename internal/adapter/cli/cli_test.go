@@ -251,3 +251,71 @@ func TestMaintenanceSessionPromptCLISyntax(t *testing.T) {
 		}
 	}
 }
+
+
+func TestRound4_134_EnvActorNeverConfersHumanIdentity(t *testing.T) {
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "a.md"), []byte("# A\nline1\n"), 0o644)
+
+	cfgPath := filepath.Join(tmp, "memory.yaml")
+	dbPath := filepath.Join(tmp, "memory.db")
+	cfgYAML := fmt.Sprintf(`version: 1
+database:
+  path: %s
+governance:
+  human_actors:
+    - alice-op
+write_roots:
+  - id: ws
+    path: %s
+    access_mode: read_write
+    promotion_policy: human_review
+`, dbPath, wsDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// #134: SIDERA_ACTOR set to configured human identity MUST be refused on propose, resolve, and revert!
+	t.Setenv("SIDERA_ACTOR", "alice-op")
+	for _, args := range [][]string{
+		{"reflect", "propose", "--kind", "custom", "--scope", "docs", "--target-ref", "ws:docs/a.md", "--summary", "test"},
+		{"resolve", "P-1", "--approve", "--apply-write"},
+		{"revert", "P-1"},
+	} {
+		c := cli.NewRootCmd()
+		var buf bytes.Buffer
+		c.SetOut(&buf)
+		c.SetErr(&buf)
+		c.SetArgs(append([]string{"--config", cfgPath}, args...))
+		err := c.Execute()
+		if err == nil {
+			t.Fatalf("#134: expected SIDERA_ACTOR=alice-op to be refused on %v", args)
+		}
+		if code := cli.ExitCodeForError(err); code != cli.ExitForbidden {
+			t.Fatalf("#134: expected ExitForbidden (4) for SIDERA_ACTOR=alice-op on %v, got %d (%v)", args, code, err)
+		}
+	}
+
+	// Explicit --actor alice-op bypasses SIDERA_ACTOR check and succeeds!
+	c := cli.NewRootCmd()
+	var buf bytes.Buffer
+	c.SetOut(&buf)
+	c.SetErr(&buf)
+	c.SetArgs([]string{"--config", cfgPath, "reflect", "propose", "--actor", "alice-op", "--kind", "custom", "--scope", "docs", "--target-ref", "ws:docs/a.md", "--summary", "explicit ok"})
+	if err := c.Execute(); err != nil {
+		t.Fatalf("#134: explicit --actor alice-op failed: %v", err)
+	}
+
+	// Agent identity via SIDERA_ACTOR=guardian-agent works cleanly.
+	t.Setenv("SIDERA_ACTOR", "guardian-agent")
+	c2 := cli.NewRootCmd()
+	buf.Reset()
+	c2.SetOut(&buf)
+	c2.SetErr(&buf)
+	c2.SetArgs([]string{"--config", cfgPath, "reflect", "propose", "--kind", "custom", "--scope", "docs", "--target-ref", "ws:docs/a.md", "--summary", "agent env ok"})
+	if err := c2.Execute(); err != nil {
+		t.Fatalf("#134: SIDERA_ACTOR=guardian-agent failed: %v", err)
+	}
+}

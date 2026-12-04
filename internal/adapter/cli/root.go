@@ -236,13 +236,16 @@ func NewRootCmd() *cobra.Command {
 		Use:   "recall [query]",
 		Short: "Search memories, indexed skills/knowledge targets, and registered external sources",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
-			actor := resolveCLIActor(recActor, "cli")
+			actor, err := resolveCLIActorChecked(cfg, recActor, "cli", false)
+			if err != nil {
+				return err
+			}
 			resp, err := eng.Recall(cmd.Context(), memory.RecallRequest{
 				Scope:             recScope,
 				SourceID:          recSourceID,
@@ -292,12 +295,16 @@ func NewRootCmd() *cobra.Command {
 		Use:   "record",
 		Short: "Store or update a memory using 4-way admission or state ops",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			actor, err := resolveCLIActorChecked(cfg, wrActor, "cli", false)
+			if err != nil {
+				return err
+			}
 			var payload map[string]any
 			if wrPayloadJSON != "" {
 				if err := json.Unmarshal([]byte(wrPayloadJSON), &payload); err != nil {
@@ -327,7 +334,7 @@ func NewRootCmd() *cobra.Command {
 					Pinned:           pinPtr,
 					SourceRef:        wrSourceRef,
 					Reason:           wrReason,
-					Actor:            resolveCLIActor(wrActor, "cli"),
+					Actor:            actor,
 				},
 			})
 			if err != nil {
@@ -393,14 +400,18 @@ func NewRootCmd() *cobra.Command {
 				return fmt.Errorf("--proposal-store-dir is only valid with --sync-proposals")
 			}
 
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			actor, err := resolveCLIActorChecked(cfg, discActor, "cli", false)
+			if err != nil {
+				return err
+			}
 			var req memory.DiscoverRequest
-			req.Actor = resolveCLIActor(discActor, "cli")
+			req.Actor = actor
 			switch {
 			case discRecomputeRanks:
 				req.Mode = "recompute_ranks"
@@ -473,16 +484,20 @@ func NewRootCmd() *cobra.Command {
 		Use:   "curate",
 		Short: "Enrich, clear, remove, or rename a target's Tier-0 metadata in curation.yaml and SQLite (requires --actor or SIDERA_ACTOR)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			// #97c: Never default curate actor to guardian-agent.
-			actor := resolveCLIActor(curateActor, "")
-			if actor == "" {
+			// #97c + #134: Require explicit actor (or non-human $SIDERA_ACTOR) on discover curate.
+			if strings.TrimSpace(curateActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
 				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for discover curate", memory.ErrInvalidInput)
 			}
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
+
+			actor, err := resolveCLIActorChecked(cfg, curateActor, "", true)
+			if err != nil {
+				return err
+			}
 
 			mode := "upsert_target"
 			if curateRemove {
@@ -573,17 +588,21 @@ func NewRootCmd() *cobra.Command {
 		Use:   "reflect",
 		Short: "Run read-only diagnostic worklist, submit proposals, or record typed session evidence",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			actor, err := resolveCLIActorChecked(cfg, refActor, "cli", false)
+			if err != nil {
+				return err
+			}
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "diagnose",
 				Scope: refScope,
 				Tasks: refTasks,
-				Actor: resolveCLIActor(refActor, "cli"),
+				Actor: actor,
 			})
 			if err != nil {
 				return err
@@ -603,12 +622,17 @@ func NewRootCmd() *cobra.Command {
 		Use:   "propose",
 		Short: "Create, reinforce, or supersede a proposal via 4-way admission",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			// #134: Refuse SIDERA_ACTOR matching governance.human_actors on reflect propose too.
+			actor, err := resolveCLIActorChecked(cfg, propActor, "cli", false)
+			if err != nil {
+				return err
+			}
 			var patchText string
 			if propPatchFile != "" {
 				b, err := os.ReadFile(propPatchFile)
@@ -634,7 +658,7 @@ func NewRootCmd() *cobra.Command {
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "propose",
-				Actor: resolveCLIActor(propActor, "cli"),
+				Actor: actor,
 				Proposal: &memory.ProposalDraft{
 					ProposalID:       propID,
 					Mode:             propMode,
@@ -693,12 +717,16 @@ func NewRootCmd() *cobra.Command {
 		Use:   "evidence",
 		Short: "Record independent per-session typed evidence (hit, verified, failed, objection)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			actor, err := resolveCLIActorChecked(cfg, evActor, "cli", false)
+			if err != nil {
+				return err
+			}
 			var counterPatch string
 			if evCounterPatchFile != "" {
 				b, err := os.ReadFile(evCounterPatchFile)
@@ -710,7 +738,7 @@ func NewRootCmd() *cobra.Command {
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "evidence",
-				Actor: resolveCLIActor(evActor, "cli"),
+				Actor: actor,
 				Evidence: &memory.EvidenceInput{
 					ProposalID:    evPropID,
 					Kind:          evKind,
@@ -748,15 +776,19 @@ func NewRootCmd() *cobra.Command {
 		Use:   "feedback",
 		Short: "Record target usage/accuracy feedback (adopted, verified, misleading)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			actor, err := resolveCLIActorChecked(cfg, fbActor, "cli", false)
+			if err != nil {
+				return err
+			}
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "feedback",
-				Actor: resolveCLIActor(fbActor, "cli"),
+				Actor: actor,
 				Feedback: &memory.TargetFeedbackInput{
 					TargetKey: fbTargetKey,
 					TargetID:  fbTargetID,
@@ -782,15 +814,19 @@ func NewRootCmd() *cobra.Command {
 		Use:   "dismiss",
 		Short: "Dismiss a reviewed diagnose finding (duplicate_pair, override_suspect, or missing_target; requires --actor or SIDERA_ACTOR)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			actor := resolveCLIActor(disActor, "")
-			if actor == "" {
+			if strings.TrimSpace(disActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
 				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for reflect dismiss", memory.ErrInvalidInput)
 			}
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
+
+			actor, err := resolveCLIActorChecked(cfg, disActor, "", true)
+			if err != nil {
+				return err
+			}
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "dismiss",
@@ -857,16 +893,20 @@ func NewRootCmd() *cobra.Command {
 				return fmt.Errorf("%w: --allow-fuzzy is only valid with --approve", memory.ErrInvalidInput)
 			}
 			// #97: Never default resolve actor to "cli" or a privileged identity.
-			actor := resolveCLIActor(resActor, "")
-			if actor == "" {
+			if strings.TrimSpace(resActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
 				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for resolve", memory.ErrInvalidInput)
 			}
 
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
+
+			actor, err := resolveCLIActorChecked(cfg, resActor, "", true)
+			if err != nil {
+				return err
+			}
 
 			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
 				Mode:             "single",
@@ -915,19 +955,23 @@ func NewRootCmd() *cobra.Command {
 		Use:   "run",
 		Short: "Evaluate and settle open proposals for quorum roots (use --dry-run for shadow mode)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
 
+			actor, err := resolveCLIActorChecked(cfg, curActor, "curator-cli", false)
+			if err != nil {
+				return err
+			}
 			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
 				Mode:     "settle_quorum",
 				Scope:    curScope,
 				RootID:   curRootID,
 				DryRun:   curDryRun,
 				SkipSync: curSkipSync,
-				Actor:    resolveCLIActor(curActor, "curator-cli"),
+				Actor:    actor,
 			})
 			if err != nil {
 				return err
@@ -953,16 +997,20 @@ func NewRootCmd() *cobra.Command {
 		Short: "One-step rollback of an applied proposal using its pre-write snapshot (requires --actor or SIDERA_ACTOR)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// #97 & #100: Require explicit actor (or $SIDERA_ACTOR) on revert.
-			actor := resolveCLIActor(revActor, "")
-			if actor == "" {
+			// #97, #100 & #134: Require explicit actor (or non-human $SIDERA_ACTOR) on revert.
+			if strings.TrimSpace(revActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
 				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for revert", memory.ErrInvalidInput)
 			}
-			eng, _, err := openEngine(cmd.Context())
+			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer eng.Close()
+
+			actor, err := resolveCLIActorChecked(cfg, revActor, "", true)
+			if err != nil {
+				return err
+			}
 
 			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
 				Mode:       "single",
@@ -1037,14 +1085,24 @@ func NewRootCmd() *cobra.Command {
 	return rootCmd
 }
 
-func resolveCLIActor(flagVal, fallback string) string {
+// resolveCLIActorChecked resolves actor from explicit --actor flag, else $SIDERA_ACTOR,
+// else fallback. #134: NEVER allows $SIDERA_ACTOR to confer a governance.human_actors
+// identity (or legacy "human") so an operator shell env can never silently grant human
+// authority to sub-agent sessions.
+func resolveCLIActorChecked(cfg config.Config, flagVal, fallback string, required bool) (string, error) {
 	if s := strings.TrimSpace(flagVal); s != "" {
-		return s
+		return s, nil
 	}
 	if env := strings.TrimSpace(os.Getenv("SIDERA_ACTOR")); env != "" {
-		return env
+		if cfg.IsHumanActor(env) || strings.EqualFold(env, "human") {
+			return "", fmt.Errorf("%w: SIDERA_ACTOR=%q matches a human operator identity; set SIDERA_ACTOR only to agent identities and pass explicit --actor %s for human actions", memory.ErrForbidden, env, env)
+		}
+		return env, nil
 	}
-	return fallback
+	if required {
+		return "", fmt.Errorf("%w: --actor or SIDERA_ACTOR is required (set SIDERA_ACTOR only to agent identities; human actions require explicit --actor)", memory.ErrInvalidInput)
+	}
+	return fallback, nil
 }
 
 func printJSON(cmd *cobra.Command, v any) error {

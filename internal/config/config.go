@@ -37,6 +37,21 @@ type GovernanceConfig struct {
 	HumanActors []string `yaml:"human_actors,omitempty"`
 }
 
+// IsHumanActor reports whether actor matches a configured governance.human_actors
+// identity (case-insensitive).
+func (c Config) IsHumanActor(actor string) bool {
+	a := strings.TrimSpace(actor)
+	if a == "" {
+		return false
+	}
+	for _, h := range c.Governance.HumanActors {
+		if t := strings.TrimSpace(h); t != "" && strings.EqualFold(t, a) {
+			return true
+		}
+	}
+	return false
+}
+
 // CurationConfig configures the durable YAML overlay file that serves as the
 // Source of Truth for human/Guardian target curation metadata (keyed by
 // natural target_key "root_id:rel_path") so SQLite remains safely rebuildable.
