@@ -359,20 +359,9 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 
 	shouldWrite := req.ApplyWrite || root.PromotionPolicy == "auto"
 	var reconcileMirror *fileSnapshotDisk
+	var mirrorBlockedReason, mirrorBlockedPath string
 	if shouldWrite {
-		if m, merr := e.loadSnapshotMirrorExactRev(prop.ProposalID, prop.PatchRev); merr == nil && m != nil {
-			isDelMirror := (pd != nil && pd.IsDelete) || strings.EqualFold(effectiveKind, "delete")
-			if (!isDelMirror && existed && curSHA == m.PostSHA) || (isDelMirror && !existed && m.PostSHA == "") {
-				// #148: Reconcile ONLY when the mirror was produced by THIS exact patch body
-				// (patch_sha match, or for legacy mirrors without patch_sha, verifying that
-				// applying pd to pre_content produces mirror.PostSHA).
-				if !mirrorMatchesProposalPatch(*m, actualPatchSHA, pd, prop.BaseSHA) {
-					return memory.ResolveResponse{}, fmt.Errorf("%w: pre-apply snapshot mirror %q for (proposal=%q, rev=%d) does not match current patch body (patch_sha mismatch); refusing to reconcile a different patch body",
-						memory.ErrConflict, m.SnapshotID, prop.ProposalID, prop.PatchRev)
-				}
-				reconcileMirror = m
-			}
-		}
+		reconcileMirror, mirrorBlockedReason, mirrorBlockedPath = e.evaluateSnapshotMirror(prop, actualPatchSHA, pd, effectiveKind, existed, curSHA)
 	}
 
 	// On quorum and guardian roots (or any root declaring a policy_file), enforce
@@ -410,6 +399,26 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		if pd == nil && (root.PromotionPolicy == "quorum" || root.PromotionPolicy == "guardian") {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: %s proposal %q has no unified diff patch", memory.ErrInvalidInput, root.PromotionPolicy, prop.ProposalID)
 		}
+		// #160: Surface conflicting leftover snapshot mirrors in BOTH dry-run
+		// (would_status=blocked + mirror_path) and live apply before base_sha/diff checks.
+		if mirrorBlockedReason != "" {
+			if req.DryRun {
+				return memory.ResolveResponse{
+					Status:      "dry_run",
+					DryRun:      true,
+					Proposal:    &prop,
+					WrittenPath: confined,
+					Meta: e.attachConfigMeta(map[string]any{
+						"would_status": "blocked",
+						"reason":       mirrorBlockedReason,
+						"mirror_path":  mirrorBlockedPath,
+						"base_sha":     prop.BaseSHA,
+						"current_sha":  curSHA,
+					}),
+				}, nil
+			}
+			return memory.ResolveResponse{}, fmt.Errorf("%w: %s (mirror: %s)", memory.ErrConflict, mirrorBlockedReason, mirrorBlockedPath)
+		}
 		if pd != nil && pd.IsDelete && strings.TrimSpace(prop.BaseSHA) == "" {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: missing_base_sha: delete proposal requires base_sha", memory.ErrInvalidInput)
 		}
@@ -438,6 +447,26 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 				return memory.ResolveResponse{}, fmt.Errorf("%w: policy lint_failed: %s", memory.ErrForbidden, strings.Join(issues, "; "))
 			}
 		}
+	}
+
+	// #160: Also surface conflicting leftover snapshot mirrors for roots without policy_file.
+	if mirrorBlockedReason != "" {
+		if req.DryRun {
+			return memory.ResolveResponse{
+				Status:      "dry_run",
+				DryRun:      true,
+				Proposal:    &prop,
+				WrittenPath: confined,
+				Meta: e.attachConfigMeta(map[string]any{
+					"would_status": "blocked",
+					"reason":       mirrorBlockedReason,
+					"mirror_path":  mirrorBlockedPath,
+					"base_sha":     prop.BaseSHA,
+					"current_sha":  curSHA,
+				}),
+			}, nil
+		}
+		return memory.ResolveResponse{}, fmt.Errorf("%w: %s (mirror: %s)", memory.ErrConflict, mirrorBlockedReason, mirrorBlockedPath)
 	}
 
 	// #97a + #105 + #137: Gate live writes on guardian roots for non-human actors
@@ -625,6 +654,26 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			WrittenPath: confined,
 			Meta:        e.attachConfigMeta(dryMeta),
 		}, nil
+	}
+
+	// #161: Tie --allow-fuzzy live writes to the reviewed preview_post_sha from
+	// --allow-fuzzy --dry-run so an interleaved edit cannot be merged unseen.
+	actualPostSHA := ""
+	if !isDelete {
+		actualPostSHA = sha256Hex(newBytes)
+	}
+	if req.AllowFuzzy && !isDelete {
+		wantPost := strings.TrimSpace(req.ExpectedPostSHA)
+		if wantPost == "" {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: --expect-post-sha (<preview_post_sha> from --allow-fuzzy --dry-run) is required when applying with --allow-fuzzy", memory.ErrInvalidInput)
+		}
+		if !strings.EqualFold(wantPost, actualPostSHA) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: merged target content no longer matches expected_post_sha (file changed since preview); re-run with --allow-fuzzy --dry-run to inspect the updated merge", memory.ErrConflict)
+		}
+	} else if wantPost := strings.TrimSpace(req.ExpectedPostSHA); wantPost != "" && !isDelete {
+		if !strings.EqualFold(wantPost, actualPostSHA) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: merged target content does not match expected_post_sha; re-run --dry-run to inspect", memory.ErrConflict)
+		}
 	}
 
 	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, defaultActor(actor), isHuman, req.AllowProtected)
@@ -919,6 +968,42 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		return snapID, fmt.Errorf("%w: %v", ErrMarkdownWriteBack, merr)
 	}
 	return snapID, nil
+}
+
+// evaluateSnapshotMirror checks whether a leftover snapshot mirror exists for
+// (prop.ProposalID, prop.PatchRev) and classifies it into one of three outcomes (#160):
+//   - clean reconcile (reconcile != nil): target matches mirror.PostSHA AND patch body matches
+//   - blocked (blockedReason != ""): mirror exists and either patch body mismatches
+//     or target matches neither pre_sha nor post_sha (requires human inspection)
+//   - proceed normally (both empty): no mirror, or crash occurred before disk write (target == pre_sha)
+func (e *CoreEngine) evaluateSnapshotMirror(
+	prop memory.Proposal,
+	actualPatchSHA string,
+	pd *ParsedDiff,
+	effectiveKind string,
+	existed bool,
+	curSHA string,
+) (reconcile *fileSnapshotDisk, blockedReason string, mirrorPath string) {
+	m, mpath, merr := e.loadSnapshotMirrorExactRevWithPath(prop.ProposalID, prop.PatchRev)
+	if merr != nil {
+		return nil, fmt.Sprintf("unreadable leftover snapshot mirror (%v)", merr), mpath
+	}
+	if m == nil {
+		return nil, "", ""
+	}
+	if m.Existed == existed && m.PreSHA == curSHA {
+		return nil, "", mpath
+	}
+	isDelMirror := (pd != nil && pd.IsDelete) || strings.EqualFold(effectiveKind, "delete")
+	if (!isDelMirror && existed && curSHA == m.PostSHA) || (isDelMirror && !existed && m.PostSHA == "") {
+		if !mirrorMatchesProposalPatch(*m, actualPatchSHA, pd, prop.BaseSHA) {
+			return nil, fmt.Sprintf("pre-apply snapshot mirror %q for (proposal=%q, rev=%d) does not match current patch body (patch_sha mismatch); human inspection required before retrying or removing mirror",
+				m.SnapshotID, prop.ProposalID, prop.PatchRev), mpath
+		}
+		return m, "", mpath
+	}
+	return nil, fmt.Sprintf("leftover snapshot mirror %q for (proposal=%q, rev=%d) matches neither current file nor mirror post_sha; human inspection required before retrying or removing mirror",
+		m.SnapshotID, prop.ProposalID, prop.PatchRev), mpath
 }
 
 // mirrorMatchesProposalPatch binds crash-recovery snapshot mirror reconciliation

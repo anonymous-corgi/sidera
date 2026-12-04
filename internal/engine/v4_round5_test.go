@@ -583,3 +583,250 @@ func TestRound5_159_ExcludedRowsMarkedMissingAndStaleRuntimeRootClearsMarker(t *
 		t.Fatalf("#159b: expected warning mentioning --retire-root for gone runtime root, got warnings=%v", warns)
 	}
 }
+
+func TestRound5_160_LeftoverMirrorBlockedInDryRunAndWorklist(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "proposal-store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
+
+	origContent := "# Doc\nline1\n"
+	docPath := filepath.Join(wsDir, "docs", "guide.md")
+	_ = os.WriteFile(docPath, []byte(origContent), 0o644)
+
+	policyPath := filepath.Join(wsDir, ".sidera-policy.yaml")
+	_ = os.WriteFile(policyPath, []byte(`
+risk_classes:
+  doc_update:
+    quorum: 1
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ProposalStore.Dir = storeDir
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	prop, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-MIRROR-160",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/guide.md",
+			Summary:    "update guide",
+			BaseSHA:    shaHex(origContent),
+			Patch:      "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,2 +1,3 @@\n # Doc\n line1\n+line2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a killed apply leaving a snapshot mirror whose pre_sha/post_sha
+	// match neither the current file on disk nor the current patch body.
+	mirrorPath := filepath.Join(storeDir, "snapshots", "P-MIRROR-160--rev1.json")
+	_ = os.WriteFile(mirrorPath, []byte(fmt.Sprintf(`{
+  "snapshot_id": "snap_leftover_160",
+  "proposal_id": "P-MIRROR-160",
+  "patch_rev": 1,
+  "patch_sha": "deadbeef00000000",
+  "root_id": "ws",
+  "rel_path": "docs/guide.md",
+  "existed": true,
+  "pre_sha": "1111111111111111",
+  "post_sha": "2222222222222222",
+  "pre_content_b64": "IyBEb2MKbGluZTEK",
+  "created_at": "2026-12-01T00:00:00Z"
+}`)), 0o644)
+
+	// 1. Pinned dry-run MUST report would_status="blocked" with mirror_path (NOT "applied"!).
+	dry, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       prop.Proposal.ProposalID,
+		Decision:         "approve",
+		ApplyWrite:       true,
+		DryRun:           true,
+		ExpectedPatchRev: prop.Proposal.PatchRev,
+		ExpectedPatchSHA: prop.Proposal.PatchSHA,
+		Actor:            "guardian-agent",
+	})
+	if err != nil {
+		t.Fatalf("#160: dry-run should return structured blocked status instead of err: %v", err)
+	}
+	if dry.Meta["would_status"] != "blocked" || dry.Meta["mirror_path"] != mirrorPath {
+		t.Fatalf("#160: expected would_status='blocked' and mirror_path=%q, got meta=%+v", mirrorPath, dry.Meta)
+	}
+
+	// 2. Live apply MUST fail with conflict naming the mirror path.
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       prop.Proposal.ProposalID,
+		Decision:         "approve",
+		ApplyWrite:       true,
+		ExpectedPatchRev: prop.Proposal.PatchRev,
+		ExpectedPatchSHA: prop.Proposal.PatchSHA,
+		Actor:            "guardian-agent",
+	}); err == nil || !strings.Contains(err.Error(), mirrorPath) {
+		t.Fatalf("#160: expected live apply conflict naming mirror path %q, got %v", mirrorPath, err)
+	}
+
+	// 3. reflect diagnose MUST mark the proposal awaiting_human with mirror_path!
+	diag, err := eng.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diag.PendingProposals) != 1 || !diag.PendingProposals[0].AwaitingHuman || !strings.Contains(diag.PendingProposals[0].AwaitingHumanReason, mirrorPath) {
+		t.Fatalf("#160: expected proposal marked awaiting_human with mirror path %q, got %+v", mirrorPath, diag.PendingProposals)
+	}
+
+	// 4. Case where target file ALREADY matches mirror.post_sha, but mirror.patch_sha differs (#148 + #160).
+	_ = os.WriteFile(docPath, []byte("# Doc\nline1\nother-change\n"), 0o644)
+	postOther := shaHex("# Doc\nline1\nother-change\n")
+	_ = os.WriteFile(mirrorPath, []byte(fmt.Sprintf(`{
+  "snapshot_id": "snap_leftover_160b",
+  "proposal_id": "P-MIRROR-160",
+  "patch_rev": 1,
+  "patch_sha": "deadbeef99999999",
+  "root_id": "ws",
+  "rel_path": "docs/guide.md",
+  "existed": true,
+  "pre_sha": %q,
+  "post_sha": %q,
+  "pre_content_b64": "IyBEb2MKbGluZTEK",
+  "created_at": "2026-12-01T00:00:00Z"
+}`, shaHex(origContent), postOther)), 0o644)
+	dry2, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       prop.Proposal.ProposalID,
+		Decision:         "approve",
+		ApplyWrite:       true,
+		DryRun:           true,
+		ExpectedPatchRev: prop.Proposal.PatchRev,
+		ExpectedPatchSHA: prop.Proposal.PatchSHA,
+		Actor:            "guardian-agent",
+	})
+	if err != nil || dry2.Meta["would_status"] != "blocked" || dry2.Meta["mirror_path"] != mirrorPath {
+		t.Fatalf("#160: expected patch_sha-mismatched mirror dry-run blocked with mirror_path, got err=%v meta=%+v", err, dry2.Meta)
+	}
+}
+
+func TestRound5_161_FuzzyRequiresExpectedPostSHAAndBlocksInterleavedEdit(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	docPath := filepath.Join(wsDir, "docs", "guide.md")
+	orig := "# Guide\n\nline 1\nline 2\nline 3\nline 4\nline 5\n"
+	_ = os.WriteFile(docPath, []byte(orig), 0o644)
+
+	policyPath := filepath.Join(wsDir, ".sidera-policy.yaml")
+	_ = os.WriteFile(policyPath, []byte(`
+risk_classes:
+  doc_update:
+    quorum: 1
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	prop, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/guide.md",
+			Summary:    "update line 4",
+			BaseSHA:    shaHex(orig),
+			Patch:      "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -3,5 +3,5 @@\n line 1\n line 2\n line 3\n-line 4\n+line 4 updated\n line 5\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Diverge file once and preview via --allow-fuzzy --dry-run.
+	_ = os.WriteFile(docPath, []byte("# Guide\n\nHEADER A\nline 1\nline 2\nline 3\nline 4\nline 5\n"), 0o644)
+	dry1, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: prop.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, AllowFuzzy: true, DryRun: true,
+		ExpectedPatchRev: prop.Proposal.PatchRev, ExpectedPatchSHA: prop.Proposal.PatchSHA, Actor: "guardian-agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previewSHA1, _ := dry1.Meta["preview_post_sha"].(string)
+	if previewSHA1 == "" {
+		t.Fatalf("#161: expected preview_post_sha from fuzzy dry-run, got %+v", dry1.Meta)
+	}
+
+	// 1. Live apply with AllowFuzzy=true and NO ExpectedPostSHA MUST be refused.
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: prop.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, AllowFuzzy: true,
+		ExpectedPatchRev: prop.Proposal.PatchRev, ExpectedPatchSHA: prop.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("#161: expected AllowFuzzy live apply without ExpectedPostSHA to be refused")
+	}
+
+	// 2. Interleaved external edit BEFORE live apply -> stale previewSHA1 MUST be rejected
+	//    and the error must NOT leak the unseen new post_sha!
+	interleaved := "# Guide\n\nHEADER B (UNSEEN EDIT)\nline 1\nline 2\nline 3\nline 4\nline 5\n"
+	_ = os.WriteFile(docPath, []byte(interleaved), 0o644)
+	unseenMergedSHA := shaHex("# Guide\n\nHEADER B (UNSEEN EDIT)\nline 1\nline 2\nline 3\nline 4 updated\nline 5\n")
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: prop.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, AllowFuzzy: true,
+		ExpectedPatchRev: prop.Proposal.PatchRev, ExpectedPatchSHA: prop.Proposal.PatchSHA,
+		ExpectedPostSHA: previewSHA1, Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("#161: expected stale preview_post_sha to be rejected after interleaved edit")
+	} else if strings.Contains(err.Error(), unseenMergedSHA) {
+		t.Fatalf("#161: mismatch error leaked unseen merged post_sha: %v", err)
+	}
+
+	// 3. Re-preview and pass the fresh preview_post_sha -> live apply succeeds!
+	dry2, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: prop.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, AllowFuzzy: true, DryRun: true,
+		ExpectedPatchRev: prop.Proposal.PatchRev, ExpectedPatchSHA: prop.Proposal.PatchSHA, Actor: "guardian-agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previewSHA2, _ := dry2.Meta["preview_post_sha"].(string)
+	if previewSHA2 != unseenMergedSHA {
+		t.Fatalf("#161: preview_post_sha=%q want %q", previewSHA2, unseenMergedSHA)
+	}
+	res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: prop.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, AllowFuzzy: true,
+		ExpectedPatchRev: prop.Proposal.PatchRev, ExpectedPatchSHA: prop.Proposal.PatchSHA,
+		ExpectedPostSHA: previewSHA2, Actor: "guardian-agent",
+	})
+	if err != nil || res.Status != "applied" {
+		t.Fatalf("#161: expected fuzzy apply with fresh preview_post_sha to succeed, got err=%v res=%+v", err, res)
+	}
+}

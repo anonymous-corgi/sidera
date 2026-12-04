@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -872,6 +873,34 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 	if p.Status == "approved" && !e.cfg.Lifecycle.GuardianLiveApply {
 		p.AwaitingHuman = true
 		p.AwaitingHumanReason = "approved-but-unapplied while lifecycle.guardian_live_apply is false" + noHumanNote
+		return
+	}
+
+	// #160: If a leftover conflicting snapshot mirror blocks apply on disk, surface
+	// the proposal as awaiting_human with the mirror path so maintenance runs do not
+	// retry a blocked apply in a loop.
+	if confined, cerr := confinedPath(root.AbsPath, relPath, true); cerr == nil {
+		curBytes, rerr := os.ReadFile(confined)
+		existed := rerr == nil
+		if rerr == nil || errors.Is(rerr, os.ErrNotExist) {
+			curSHA := ""
+			if existed {
+				curSHA = sha256Hex(curBytes)
+			}
+			var pd *ParsedDiff
+			actualPatchSHA := strings.TrimSpace(p.PatchSHA)
+			if rawPatch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(rawPatch) != "" {
+				actualPatchSHA = canonicalPatchSHA(rawPatch)
+				if parsed, perr := ParseUnifiedDiff(rawPatch); perr == nil {
+					pd = parsed
+				}
+			}
+			if _, blockedReason, mirrorPath := e.evaluateSnapshotMirror(*p, actualPatchSHA, pd, effKind, existed, curSHA); blockedReason != "" {
+				p.AwaitingHuman = true
+				p.AwaitingHumanReason = fmt.Sprintf("%s (mirror: %s)", blockedReason, mirrorPath)
+				return
+			}
+		}
 	}
 }
 

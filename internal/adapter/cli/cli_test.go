@@ -540,6 +540,64 @@ write_roots:
 		// Execute the real command end-to-end against the seeded guardian sandbox!
 		runCLI(args...)
 	}
+
+	// #161 bullet 5: Also execute EVERY concrete inline backtick `sidera ...` command
+	// from maintenance-session.md (e.g. both inline `sidera revert` lines and
+	// `sidera discover --retire-root`) so removing `--actor` from an inline command FAILS!
+	// Seed a runtime non-config root for `--retire-root` and a second applied proposal
+	// so every inline `sidera revert` executes against a real applied proposal.
+	rtDir := filepath.Join(tmp, "stale-runtime-root")
+	_ = os.MkdirAll(rtDir, 0o755)
+	_ = os.WriteFile(filepath.Join(rtDir, "tmp.md"), []byte("# Temp\n"), 0o644)
+	runtimeRootID := "stale-rt"
+	runCLI("discover", "--actor", "guardian-agent", "--register-root", rtDir, "--root-id", runtimeRootID)
+
+	// Seed a second applied proposal for the second inline `sidera revert` command.
+	patchApply2 := filepath.Join(tmp, "apply2.diff")
+	_ = os.WriteFile(patchApply2, []byte("--- a/docs/spec-v2.md\n+++ b/docs/spec-v2.md\n@@ -1,2 +1,2 @@\n # Spec V2\n-Current canonical spec.\n+Current canonical spec rev2.\n"), 0o644)
+	revApply2, shaApply2 := createProp("P-SOP-APPLY-2", "ws:docs/spec-v2.md", sumHex(headBody), patchApply2)
+	runCLI("resolve", "P-SOP-APPLY-2", "--approve", "--apply-write", "--rev", fmt.Sprintf("%d", revApply2), "--patch-sha", shaApply2, "--actor", "guardian-agent")
+
+	// Strip fenced code blocks before scanning inline backtick commands.
+	noFences := fenceRe.ReplaceAllString(string(raw), "")
+	inlineRe := regexp.MustCompile("`(sidera [^`]+)`")
+	revertQueue := []string{"P-SOP-APPLY", "P-SOP-APPLY-2"}
+	inlineExecuted := 0
+	for _, m := range inlineRe.FindAllStringSubmatch(noFences, -1) {
+		cmdLine := strings.TrimSpace(m[1])
+		// Skip abbreviated syntax summaries containing "..." or "|" option lists.
+		if strings.Contains(cmdLine, "...") || strings.Contains(cmdLine, "|") {
+			continue
+		}
+		toks := splitShellArgs(cmdLine)
+		if len(toks) < 2 || toks[0] != "sidera" {
+			continue
+		}
+		args := make([]string, 0, len(toks)-1)
+		for _, tok := range toks[1:] {
+			switch tok {
+			case "<root_id>":
+				if strings.Contains(cmdLine, "--retire-root") {
+					tok = runtimeRootID
+				} else {
+					tok = "ws"
+				}
+			case "<proposal_id>":
+				if strings.Contains(cmdLine, "revert") && len(revertQueue) > 0 {
+					tok = revertQueue[0]
+					revertQueue = revertQueue[1:]
+				} else {
+					tok = "P-SOP-APPLY"
+				}
+			}
+			args = append(args, tok)
+		}
+		runCLI(args...)
+		inlineExecuted++
+	}
+	if inlineExecuted < 3 {
+		t.Fatalf("#161: expected >=3 concrete inline SOP commands executed (retire-root + 2x revert), executed %d", inlineExecuted)
+	}
 }
 
 func TestRound4_89_153_ExcludeIgnoreCombineAndExitCodes(t *testing.T) {

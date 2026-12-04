@@ -398,10 +398,27 @@ path_rules:
 	}); err == nil || !strings.Contains(err.Error(), "needs rebase") {
 		t.Fatalf("#102: expected strict base_sha mismatch to return needs_rebase on guardian root, got %v", err)
 	}
-	// With explicit AllowFuzzy=true, it succeeds and reports fuzzy_applied=true in Meta.
+	// #161: AllowFuzzy=true without ExpectedPostSHA is refused on live apply;
+	// dry-run preview_post_sha binds live apply to the reviewed merged output.
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pStaleBase.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pStaleBase.Proposal.PatchRev, ExpectedPatchSHA: pStaleBase.Proposal.PatchSHA,
+		AllowFuzzy: true, Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("#161: expected AllowFuzzy live apply without ExpectedPostSHA to be refused")
+	}
+	fuzzyDry, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pStaleBase.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, DryRun: true,
+		ExpectedPatchRev: pStaleBase.Proposal.PatchRev, ExpectedPatchSHA: pStaleBase.Proposal.PatchSHA,
+		AllowFuzzy: true, Actor: "guardian-agent",
+	})
+	if err != nil || fuzzyDry.Meta["preview_post_sha"] == nil {
+		t.Fatalf("#102/#161: expected fuzzy dry-run preview_post_sha, got err=%v meta=%+v", err, fuzzyDry.Meta)
+	}
 	fuzzyRes, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pStaleBase.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
 		ExpectedPatchRev: pStaleBase.Proposal.PatchRev, ExpectedPatchSHA: pStaleBase.Proposal.PatchSHA,
+		ExpectedPostSHA: fuzzyDry.Meta["preview_post_sha"].(string),
 		AllowFuzzy: true, Actor: "guardian-agent",
 	})
 	if err != nil || fuzzyRes.Status != "applied" || fuzzyRes.Meta["fuzzy_applied"] != true {

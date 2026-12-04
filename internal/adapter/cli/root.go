@@ -898,7 +898,7 @@ func NewRootCmd() *cobra.Command {
 	// resolve
 	// -----------------------------------------------------------------------
 	var resApprove, resReject, resRevert, resApplyWrite, resForce, resAllowProtected, resAllowFuzzy, resDryRun bool
-	var resReason, resActor, resPatchSHA string
+	var resReason, resActor, resPatchSHA, resExpectPostSHA string
 	var resRev int
 	resolveCmd := &cobra.Command{
 		Use:   "resolve <proposal-id>",
@@ -935,6 +935,9 @@ func NewRootCmd() *cobra.Command {
 			if resAllowFuzzy && !resApprove {
 				return fmt.Errorf("%w: --allow-fuzzy is only valid with --approve", memory.ErrInvalidInput)
 			}
+			if strings.TrimSpace(resExpectPostSHA) != "" && !resApprove {
+				return fmt.Errorf("%w: --expect-post-sha is only valid with --approve", memory.ErrInvalidInput)
+			}
 			// #97: Never default resolve actor to "cli" or a privileged identity.
 			if strings.TrimSpace(resActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
 				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for resolve", memory.ErrInvalidInput)
@@ -957,6 +960,7 @@ func NewRootCmd() *cobra.Command {
 				Decision:         decision,
 				ExpectedPatchRev: resRev,
 				ExpectedPatchSHA: resPatchSHA,
+				ExpectedPostSHA:  resExpectPostSHA,
 				AllowFuzzy:       resAllowFuzzy,
 				DryRun:           resDryRun,
 				ApplyWrite:       resApplyWrite,
@@ -976,6 +980,7 @@ func NewRootCmd() *cobra.Command {
 	resolveCmd.Flags().BoolVar(&resRevert, "revert", false, "Revert an applied proposal using its pre-write snapshot")
 	resolveCmd.Flags().IntVar(&resRev, "rev", 0, "Expected patch_rev reviewed (required on guardian roots)")
 	resolveCmd.Flags().StringVar(&resPatchSHA, "patch-sha", "", "Expected body patch_sha reviewed (required on guardian roots)")
+	resolveCmd.Flags().StringVar(&resExpectPostSHA, "expect-post-sha", "", "Expected merged post_sha from --allow-fuzzy --dry-run (required with --allow-fuzzy on live apply)")
 	resolveCmd.Flags().BoolVar(&resAllowFuzzy, "allow-fuzzy", false, "Explicitly allow 3-way fuzzy apply when target diverged from base_sha")
 	resolveCmd.Flags().BoolVar(&resDryRun, "dry-run", false, "Run all policy/diff/lint checks without mutating disk, DB, or Markdown")
 	resolveCmd.Flags().BoolVar(&resApplyWrite, "apply-write", false, "Write approved promote_to_target/file_patch content directly to the confined write_root file")

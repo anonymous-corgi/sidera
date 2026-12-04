@@ -23,15 +23,15 @@ You are running a **Sidera Guardian Maintenance Session** (`--actor guardian-age
      ```bash
      sidera resolve <proposal_id> --reject --actor guardian-agent --reason "<why>"
      ```
-   - Preview a Tier 1 apply without mutating disk/DB (works even while `lifecycle.guardian_live_apply: false`; with `--allow-fuzzy`, returns `meta.preview_diff` and `meta.preview_content`):
+   - Preview a Tier 1 apply without mutating disk/DB (works even while `lifecycle.guardian_live_apply: false`; with `--allow-fuzzy`, returns `meta.preview_diff`, `meta.preview_content`, and `meta.preview_post_sha`):
      ```bash
      sidera resolve <proposal_id> --approve --apply-write --dry-run --rev <patch_rev> --patch-sha <patch_sha> --actor guardian-agent
      ```
-   - Approve & apply verified Tier 1 unified diffs (both `--rev` and `--patch-sha` are required on guardian roots so you only approve the exact patch revision you inspected):
+   - Approve & apply verified Tier 1 unified diffs (both `--rev` and `--patch-sha` are required on guardian roots so you only approve the exact patch revision you inspected; if using `--allow-fuzzy`, also pass `--expect-post-sha <preview_post_sha>` from the `--allow-fuzzy --dry-run` preview):
      ```bash
      sidera resolve <proposal_id> --approve --apply-write --rev <patch_rev> --patch-sha <patch_sha> --actor guardian-agent --reason "<verification summary>"
      ```
-   - Every write enforces exact `base_sha` match (unless `--allow-fuzzy` is explicitly passed), runs deterministic diff lint, captures a pre-write `file_snapshot` + `(proposal_id, patch_rev, patch_sha)` mirror for one-step `sidera revert <proposal_id> --actor guardian-agent --reason "<why>"`, and incrementally refreshes the search index.
+   - Every write enforces exact `base_sha` match (unless `--allow-fuzzy --expect-post-sha <preview_post_sha>` is explicitly passed after previewing), runs deterministic diff lint, captures a pre-write `file_snapshot` + `(proposal_id, patch_rev, patch_sha)` mirror for one-step `sidera revert <proposal_id> --actor guardian-agent --reason "<why>"`, and incrementally refreshes the search index.
    - **Never self-approve:** Guardian cannot approve proposals authored or revised by `guardian*` (or unattributed adapter defaults like `cli`/`mcp`/`http`). If Guardian drafts a proposal (e.g. from `promotion_candidates`), leave it `pending` (`awaiting_human: true`) and include it in the human digest.
 3. **Tier 2 — Protected / Human-Only (`rules/**`, `standards/**`, `**/space-charter.md`, `INDEX.md`, and ALL `delete` changes):**
    - **Hard-blocked in code:** Only identities listed in `governance.human_actors` may pass `--allow-protected` or approve Tier 2 / `delete` proposals (with explicit `--actor <your-handle>`, `--rev`, and `--patch-sha`).

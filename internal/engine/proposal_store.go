@@ -481,22 +481,33 @@ func parseMirrorRev(name, prefix string) int {
 	return n
 }
 
+// loadSnapshotMirrorExactRevWithPath loads only the mirror matching (proposalID, patchRev),
+// plus legacy <id>.json when patchRev <= 1, and returns its path on disk (#107, #160).
+func (e *CoreEngine) loadSnapshotMirrorExactRevWithPath(proposalID string, patchRev int) (*fileSnapshotDisk, string, error) {
+	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return nil, "", nil
+	}
+	rev := max(patchRev, 1)
+	p := filepath.Join(snapDir, snapshotMirrorFileName(proposalID, rev))
+	if snap, err := e.loadSnapshotMirrorAtPath(p); err != nil || snap != nil {
+		return snap, p, err
+	}
+	if rev <= 1 {
+		legacyP := filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json")
+		if snap, err := e.loadSnapshotMirrorAtPath(legacyP); err != nil || snap != nil {
+			return snap, legacyP, err
+		}
+	}
+	return nil, "", nil
+}
+
 // loadSnapshotMirrorExactRev loads only the mirror matching (proposalID, patchRev),
 // plus legacy <id>.json when patchRev <= 1. Used during apply/reconciliation so
 // a SUPERSEDE rev N never collides with an older rev's leftover mirror (#107).
 func (e *CoreEngine) loadSnapshotMirrorExactRev(proposalID string, patchRev int) (*fileSnapshotDisk, error) {
-	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
-	if err != nil || !enabled {
-		return nil, nil
-	}
-	rev := max(patchRev, 1)
-	if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, snapshotMirrorFileName(proposalID, rev))); err != nil || snap != nil {
-		return snap, err
-	}
-	if rev <= 1 {
-		return e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json"))
-	}
-	return nil, nil
+	snap, _, err := e.loadSnapshotMirrorExactRevWithPath(proposalID, patchRev)
+	return snap, err
 }
 
 func (e *CoreEngine) loadSnapshotMirrorForRev(proposalID string, patchRev int) (*fileSnapshotDisk, error) {

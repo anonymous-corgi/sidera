@@ -657,6 +657,7 @@ type ResolveRequest struct {
 	Decision         string         `json:"decision,omitempty" jsonschema:"For mode=single: approve, reject, or revert"`
 	ExpectedPatchRev int            `json:"expected_patch_rev,omitempty" jsonschema:"Pin approve/apply to the reviewed patch_rev (required on guardian roots)"`
 	ExpectedPatchSHA string         `json:"expected_patch_sha,omitempty" jsonschema:"Pin approve/apply to the reviewed patch_sha (required on guardian roots when a patch exists)"`
+	ExpectedPostSHA  string         `json:"expected_post_sha,omitempty" jsonschema:"Pin --allow-fuzzy live apply to the preview_post_sha from --allow-fuzzy --dry-run (required with --allow-fuzzy on live writes)"`
 	AllowFuzzy       bool           `json:"allow_fuzzy,omitempty" jsonschema:"Explicitly allow 3-way fuzzy apply when base_sha differs from current target file on guardian roots"`
 	Scope            string         `json:"scope,omitempty" jsonschema:"Optional scope filter for mode=settle_quorum"`
 	RootID           string         `json:"root_id,omitempty" jsonschema:"Optional root_id filter for mode=settle_quorum"`

@@ -85,14 +85,14 @@ go build -o sidera ./cmd/sidera
 For single-operator or small-team setups where an explicitly launched **Guardian Maintenance Session** curates metadata (Tier 0) and reviews/applies Tier 1 proposals while Tier 2 protected paths and deletes stay human-only:
 
 1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml).
-2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human; set `SIDERA_ACTOR` only to agent identities like `guardian-agent` or `worker-1`, never a `human_actors` handle).
+2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human; set `SIDERA_ACTOR` only to agent identities like `guardian-agent` or `worker-1`, never a `human_actors` handle). Non-human actor names containing the reserved words `guardian` or `maintenance` are treated as Guardian identities (and `governance.human_actors` is always checked first, so a configured human handle such as `maintenance-lead` still counts as human).
 3. Switch a write root's `promotion_policy` from `quorum` to `guardian` and attach a `policy_file`. **Important migration checklist (`quorum` → `guardian`):**
    - **Default-deny `path_rules`:** Unlike `quorum`, `guardian` roots reject any path matching no `path_rule`. Add explicit `path_rules` globs for every Tier-1 directory (e.g. `docs/**`, `skills/**`) and `protected: true` for Tier-2 paths (`rules/**`, `standards/**`, `INDEX.md`).
    - **Risk-class names:** Keep your existing `risk_classes` names (e.g. `doc_update`, `fact_fix`, `skill`) in the guardian policy OR rename them before switching; open proposals referencing a removed risk class are blocked for both Guardian and human until the policy includes that class or the proposal is superseded/rejected.
    - **Pre-existing open proposals:** Proposals created before attribution tracking (empty or adapter-default `created_by` such as `cli`/`mcp`/`http`) are surfaced as `awaiting_human: true` — either approve them explicitly as a configured `governance.human_actors` identity (`--actor your-handle --rev <N> --patch-sha <sha>`) or have a named worker re-submit (`--actor worker-1`).
 4. Run `sidera doctor` to verify all resolved paths and every root's `policy_file`, test shadow dry-runs (`resolve ... --approve --apply-write --dry-run`), and then set `lifecycle.guardian_live_apply: true`.
-5. Keep `curation.file` (defaults to `curation.yaml` next to `memory.db`) versioned as your durable Tier 0 overlay.
-6. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha` from `sidera reflect`, refuse self-approval across all authors/revisers, and hard-block Tier 2 paths and deletes).
+5. Keep `curation.file` versioned as your durable Tier 0 overlay. When unset, Sidera keeps using `<config_dir>/curation.yaml` if it already exists, and otherwise defaults to `curation.yaml` next to `memory.db`. If you share one `memory.yaml` across machines with local per-machine DBs, set `curation.file` explicitly (relative values resolve against `memory.yaml`'s directory).
+6. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha` from `sidera reflect`, refuse self-approval across all authors/revisers, require `--expect-post-sha <preview_post_sha>` from `--allow-fuzzy --dry-run` before any `--allow-fuzzy` live write, restrict non-human `revert` to guardian/maintenance actors who did not author the proposal, and hard-block Tier 2 paths and deletes).
 
 ### 5. Connect to an MCP Client (Antigravity / Claude Code / Cursor)
 ```json
@@ -124,10 +124,13 @@ Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v6`) 
 To roll back after an upgrade if needed:
 ```bash
 # 1. Stop any running sidera serve / mcp processes using memory.db
-# 2. Replace memory.db with the pre-upgrade backup and remove stale WAL/SHM sidecars
+# 2. Restore your pre-migration memory.yaml (removing newer config keys such as `governance:` that older strict binaries reject)
+# 3. Replace memory.db with the pre-upgrade backup and remove stale WAL/SHM sidecars
 rm -f ~/.local/share/sidera/memory.db-wal ~/.local/share/sidera/memory.db-shm
 cp ~/.local/share/sidera/memory.db.pre-v4.bak ~/.local/share/sidera/memory.db
-# 3. Verify with the previous sidera binary
+#    (If stepping back from schema v6 to a v5 binary only, v6 only adds a defaulted column, so run:
+#     sqlite3 ~/.local/share/sidera/memory.db "PRAGMA user_version = 5;")
+# 4. Verify with the previous sidera binary
 ./sidera doctor
 ```
 
