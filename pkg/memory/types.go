@@ -39,21 +39,28 @@ type RootEntry struct {
 
 // ScoreBreakdown exposes deterministic ranking sub-scores when RecallRequest.Explain is true.
 type ScoreBreakdown struct {
-	BaseRel         float64 `json:"base_rel"`
-	Coverage        float64 `json:"coverage"`
-	Relevance       float64 `json:"relevance"`
-	ScopeBoost      float64 `json:"scope_boost"`
-	RolePrior       float64 `json:"role_prior,omitempty"`
-	CanonicalPrior  float64 `json:"canonical_prior,omitempty"`
-	AuthorityWeight float64 `json:"authority_weight,omitempty"`
-	InlinkBoost     float64 `json:"inlink_boost,omitempty"`
-	FreshnessMult   float64 `json:"freshness_mult,omitempty"`
-	AdoptionMult    float64 `json:"adoption_mult,omitempty"`
-	PriorClamped    float64 `json:"prior_clamped"`
-	PriorGated      bool    `json:"prior_gated,omitempty"`
-	DemotionMult    float64 `json:"demotion_mult"`
-	ExplicitVersion bool    `json:"explicit_version,omitempty"`
-	FinalScore      float64 `json:"final_score"`
+	BaseRel            float64 `json:"base_rel"`
+	Coverage           float64 `json:"coverage"`
+	Relevance          float64 `json:"relevance"`
+	ScopeBoost         float64 `json:"scope_boost"`
+	RolePrior          float64 `json:"role_prior,omitempty"`
+	CanonicalPrior     float64 `json:"canonical_prior,omitempty"`
+	AuthorityWeight    float64 `json:"authority_weight,omitempty"`
+	InlinkBoost        float64 `json:"inlink_boost,omitempty"`
+	FreshnessMult      float64 `json:"freshness_mult,omitempty"`
+	AdoptionMult       float64 `json:"adoption_mult,omitempty"`
+	Confidence         float64 `json:"confidence,omitempty"`
+	HitFactor          float64 `json:"hit_factor,omitempty"`
+	StatusMult         float64 `json:"status_mult,omitempty"`
+	PinMult            float64 `json:"pin_mult,omitempty"`
+	PriorClamped       float64 `json:"prior_clamped"`
+	PriorGated         bool    `json:"prior_gated,omitempty"`
+	DemotionMult       float64 `json:"demotion_mult"`
+	ExplicitVersion    bool    `json:"explicit_version,omitempty"`
+	SubassetLift       float64 `json:"subasset_lift,omitempty"`
+	LiftedFromSubasset bool    `json:"lifted_from_subasset,omitempty"`
+	SupersededCapped   bool    `json:"superseded_capped,omitempty"`
+	FinalScore         float64 `json:"final_score"`
 }
 
 // TargetSummary is a compact discovery card for an indexed host file/asset

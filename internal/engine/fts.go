@@ -164,8 +164,9 @@ func extractShortTerms(q string) []string {
 		for _, sub := range splitCJKSubruns(tok) {
 			runes := []rune(sub)
 			if len(runes) == 1 {
-				// Keep single-rune CJK only if the entire query has no longer CJK terms.
-				if len(tokens) == 1 {
+				// #121: Keep non-stop single-rune CJK content chars even in mixed
+				// multi-token queries (e.g. "Go 锁") so they stay on the LIKE path.
+				if !cjkStopRunes[runes[0]] {
 					add(sub)
 				}
 			} else if len(runes) == 2 {
@@ -348,21 +349,45 @@ func computeGroupWeightedCoverage(
 	return matchedW / totalW
 }
 
+// containsBoundedFilename reports whether needle (a lowercase filename with
+// extension, e.g. "plan-v1.md") appears in haystack bounded on both sides by
+// non-filename characters (so "plan.md" never matches inside "backup-plan.md").
+func containsBoundedFilename(haystack, needle string) bool {
+	if needle == "" || len(needle) > len(haystack) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		leftOK := start == 0 || !isFilenameBoundaryChar(haystack[start-1])
+		rightOK := end == len(haystack) || !isFilenameBoundaryChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
 // queryExplicitlyTargetsDoc reports whether query explicitly asks for this
-// specific versioned/draft document (Opus N3), so superseded/draft demotion is
-// skipped when the caller explicitly queries e.g. "03-purchase-gaps-v1" or "draft".
+// specific versioned/draft document (Opus N3, hardened by #117): returns true
+// ONLY on an explicit relative path, exact bounded filename with extension, or
+// an explicit non-master version/status marker (v1, v2, draft, old, archive).
 func queryExplicitlyTargetsDoc(query, relPath, title string) bool {
 	ql := strings.ToLower(strings.TrimSpace(query))
 	if ql == "" {
 		return false
 	}
 	normRel := strings.ToLower(cleanRelPath(relPath))
-	base := strings.ToLower(filepath.Base(normRel))
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	if len(stem) >= 5 && strings.Contains(ql, stem) {
+	if normRel != "" && strings.Contains(ql, normRel) {
 		return true
 	}
-	if strings.Contains(ql, normRel) {
+	base := strings.ToLower(filepath.Base(normRel))
+	if strings.Contains(base, ".") && containsBoundedFilename(ql, base) {
 		return true
 	}
 	info := computeVersionFamily(relPath)

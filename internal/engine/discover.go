@@ -1242,6 +1242,13 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		return memory.TargetSummary{}, fmt.Errorf("upsert knowledge_target: %w", err)
 	}
 
+	// #120: When target file content actually changes, auto-clear prior misleading
+	// feedback tied to the previous content_hash so fixed docs recover immediately!
+	if hasExisting && prevHash != "" && prevHash != in.ContentHash {
+		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE target_stats SET negative_count = 0 WHERE target_key = ?`, targetKey)
+		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE target_feedback_events SET cleared_at = ? WHERE target_key = ? AND signal = 'misleading' AND cleared_at = ''`, nowStr, targetKey)
+	}
+
 	return memory.TargetSummary{
 		TargetID:         targetID,
 		TargetKey:        targetKey,

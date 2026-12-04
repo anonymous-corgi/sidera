@@ -87,8 +87,10 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 			return resp, err
 		}
 		resp.Sources = sources
-		// #73: Batch last_referenced_at touch into a single SQL statement.
-		if len(sources) > 0 {
+		// #73 + #119: Batch last_referenced_at touch into a single SQL statement with
+		// a short 200ms drop-on-busy timeout, and skip completely when SkipTelemetry=true.
+		if len(sources) > 0 && !req.SkipTelemetry && !isExcludedTelemetryActor(req.Actor) {
+			tctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 			nowStr := e.nowRFC3339()
 			ph := strings.TrimRight(strings.Repeat("?,", len(sources)), ",")
 			uArgs := make([]any, 0, len(sources)+1)
@@ -96,7 +98,8 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 			for _, s := range sources {
 				uArgs = append(uArgs, s.SourceID)
 			}
-			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE source_registry SET last_referenced_at = ? WHERE source_id IN (`+ph+`)`, uArgs...)
+			_, _ = e.handles.RW.ExecContext(tctx, `UPDATE source_registry SET last_referenced_at = ? WHERE source_id IN (`+ph+`)`, uArgs...)
+			cancel()
 		}
 	}
 
@@ -170,8 +173,19 @@ func (e *CoreEngine) recordRecallTelemetryBestEffort(
 		}
 	}
 
+	// #119: Run all telemetry writes in ONE short transaction with a 200ms timeout
+	// so Recall never stalls behind a slow writer (drops silently on busy/timeout).
+	tctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+
+	tx, err := e.handles.RW.BeginTx(tctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	logID := e.newID("qlog")
-	_, _ = e.handles.RW.ExecContext(ctx, `
+	if _, err := tx.ExecContext(tctx, `
 		INSERT INTO recall_logs (
 			log_id, query, query_hash, scope, layers_json,
 			memory_hits, target_hits, source_hits,
@@ -181,11 +195,13 @@ func (e *CoreEngine) recordRecallTelemetryBestEffort(
 		len(resp.Memories), len(resp.Targets), len(resp.Sources),
 		marshalJSONString(topTargetKeys, "[]"), marshalJSONString(topMemIDs, "[]"),
 		topScore, actor, dayUTC, nowStr,
-	)
+	); err != nil {
+		return
+	}
 
 	// Dedupe target impressions per (target_key, actor, query_hash, day_utc).
 	for _, tk := range topTargetKeys {
-		res, err := e.handles.RW.ExecContext(ctx, `
+		res, err := tx.ExecContext(tctx, `
 			INSERT OR IGNORE INTO recall_impressions (target_key, actor, query_hash, day_utc)
 			VALUES (?, ?, ?, ?)`,
 			tk, actor, qHash, dayUTC,
@@ -194,7 +210,7 @@ func (e *CoreEngine) recordRecallTelemetryBestEffort(
 			continue
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			_, _ = e.handles.RW.ExecContext(ctx, `
+			_, _ = tx.ExecContext(tctx, `
 				INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
 				VALUES (?, 1, 0, 0, ?)
 				ON CONFLICT(target_key) DO UPDATE SET
@@ -204,6 +220,7 @@ func (e *CoreEngine) recordRecallTelemetryBestEffort(
 			)
 		}
 	}
+	_ = tx.Commit()
 }
 
 func escapeSQLLike(s string) string {
@@ -222,28 +239,25 @@ func scopeSQLFilter(col, scope string) (string, []any) {
 		[]any{scope, esc + ":%", esc + "/%"}
 }
 
-// normalizeIndexScores min-max scales raw positive BM25 scores for a single
-// index to [0.25, 1.0]. Single-candidate or all-equal degenerate sets map to 1.0 (Opus N1).
+// normalizeIndexScores proportionally scales raw positive BM25 scores for a
+// single index by maxV, clamped to [0.05, 1.0] (#116). Unlike min-max scaling,
+// adding an irrelevant low-score candidate cannot perturb scores among top hits.
 func normalizeIndexScores(raw map[string]float64) map[string]float64 {
 	if len(raw) == 0 {
 		return nil
 	}
-	minV, maxV := math.MaxFloat64, -math.MaxFloat64
+	maxV := 0.0
 	for _, v := range raw {
-		if v < minV {
-			minV = v
-		}
 		if v > maxV {
 			maxV = v
 		}
 	}
 	out := make(map[string]float64, len(raw))
-	span := maxV - minV
 	for k, v := range raw {
-		if span <= 1e-9 {
+		if maxV <= 1e-9 || len(raw) == 1 {
 			out[k] = 1.0
 		} else {
-			out[k] = 0.25 + 0.75*(v-minV)/span
+			out[k] = clampFloat(v/maxV, 0.05, 1.0)
 		}
 	}
 	return out
@@ -338,6 +352,24 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 	if scClause, scArgs := scopeSQLFilter("m.scope", req.Scope); scClause != "" {
 		filterWhere = append(filterWhere, scClause)
 		filterArgs = append(filterArgs, scArgs...)
+	}
+
+	// #87 / #122: Push tag filter into SQL BEFORE FTS LIMIT 200 so rare tags are
+	// never crowded out by untagged higher-BM25 memories.
+	if len(req.Tags) > 0 {
+		var cleanTags []string
+		for _, tg := range req.Tags {
+			if s := strings.ToLower(strings.TrimSpace(tg)); s != "" {
+				cleanTags = append(cleanTags, s)
+			}
+		}
+		if len(cleanTags) > 0 {
+			ph := strings.TrimRight(strings.Repeat("?,", len(cleanTags)), ",")
+			filterWhere = append(filterWhere, "EXISTS (SELECT 1 FROM json_each(m.tags_json) WHERE lower(value) IN ("+ph+"))")
+			for _, tg := range cleanTags {
+				filterArgs = append(filterArgs, tg)
+			}
+		}
 	}
 
 	hasQuery := strings.TrimSpace(req.Query) != ""
@@ -476,6 +508,10 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 				Relevance:     c.relevance,
 				ScopeBoost:    c.scopeBoost,
 				RolePrior:     typeMult,
+				StatusMult:    statusMult,
+				PinMult:       pinMult,
+				Confidence:    c.card.Confidence,
+				HitFactor:     hitFactor,
 				FreshnessMult: decay,
 				PriorClamped:  priorClamped,
 				PriorGated:    priorGated,
@@ -490,7 +526,10 @@ func (e *CoreEngine) recallMemories(ctx context.Context, req memory.RecallReques
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score
 		}
-		return out[i].UpdatedAt > out[j].UpdatedAt
+		if out[i].UpdatedAt != out[j].UpdatedAt {
+			return out[i].UpdatedAt > out[j].UpdatedAt
+		}
+		return out[i].ID < out[j].ID
 	})
 	if len(out) > limit {
 		out = out[:limit]
@@ -901,11 +940,82 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 	now := e.now()
 	adoptionWeight := e.cfg.Search.AdoptionBoostWeight
 
+	// #120: Load active (non-cleared) misleading feedback events and compute
+	// exponential 90-day time decay per content_hash.
+	type negEvent struct {
+		contentHash string
+		createdAt   string
+	}
+	negEventsByKey := make(map[string][]negEvent)
+	hasAnyEventByKey := make(map[string]bool)
+	if nRows, nerr := e.handles.RO.QueryContext(ctx, `
+		SELECT target_key, content_hash, created_at, cleared_at
+		FROM target_feedback_events
+		WHERE signal = 'misleading'`); nerr == nil {
+		for nRows.Next() {
+			var tk, ch, ca, cl string
+			if nRows.Scan(&tk, &ch, &ca, &cl) == nil {
+				hasAnyEventByKey[tk] = true
+				if cl == "" {
+					negEventsByKey[tk] = append(negEventsByKey[tk], negEvent{contentHash: ch, createdAt: ca})
+				}
+			}
+		}
+		nRows.Close()
+	}
+	effectiveNegative := func(t memory.TargetSummary) float64 {
+		if hasAnyEventByKey[t.TargetKey] {
+			sum := 0.0
+			for _, ev := range negEventsByKey[t.TargetKey] {
+				if ev.contentHash != "" && t.ContentHash != "" && ev.contentHash != t.ContentHash {
+					continue
+				}
+				w := 1.0
+				if ts, err := time.Parse(time.RFC3339, ev.createdAt); err == nil {
+					if days := now.Sub(ts).Hours() / 24.0; days > 0 {
+						w = math.Exp(-days / 90.0)
+					}
+				}
+				sum += w
+			}
+			return sum
+		}
+		// Legacy fallback for pre-v5 rows that only have target_stats.negative_count.
+		if t.NegativeCount > 0 {
+			return float64(t.NegativeCount)
+		}
+		return 0
+	}
+	computeTargetDemotion := func(t memory.TargetSummary, explicit bool) float64 {
+		d := 1.0
+		if !explicit {
+			switch t.CanonicalStatus {
+			case "superseded":
+				d *= 0.25
+			case "superseded_heuristic":
+				d *= 0.50
+			}
+		}
+		if effNeg := effectiveNegative(t); effNeg > 0 {
+			d *= 1.0 / (1.0 + 0.4*effNeg)
+		}
+		if contested[t.TargetKey] || contested[cleanRelPath(t.RelPath)] {
+			d *= 0.65
+		}
+		return d
+	}
+
 	scoredMap := make(map[string]memory.TargetSummary, len(cands))
 	explicitMap := make(map[string]bool, len(cands))
 
 	for _, c := range cands {
 		t := c.target
+		// #122: Honor IncludeSuperseded — hide explicitly superseded targets by
+		// default unless caller passed IncludeSuperseded=true or explicitly queried it.
+		if !req.IncludeSuperseded && t.CanonicalStatus == "superseded" && !c.explicit {
+			continue
+		}
+
 		rolePrior := targetRolePrior(t.Role, t.KnowledgeKind)
 		canonPrior := 1.0
 		switch t.CanonicalStatus {
@@ -959,21 +1069,7 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		}
 
 		// Separate demotion multiplier (skipped for superseded when query explicitly targets it, Opus N3).
-		demotion := 1.0
-		if !c.explicit {
-			switch t.CanonicalStatus {
-			case "superseded":
-				demotion *= 0.25
-			case "superseded_heuristic":
-				demotion *= 0.50
-			}
-		}
-		if t.NegativeCount > 0 {
-			demotion *= 1.0 / (1.0 + 0.4*float64(t.NegativeCount))
-		}
-		if contested[t.TargetKey] || contested[cleanRelPath(t.RelPath)] {
-			demotion *= 0.65
-		}
+		demotion := computeTargetDemotion(t, c.explicit)
 
 		finalScore := c.relevance * c.scopeBoost * priorClamped * demotion
 		t.Score = finalScore
@@ -1000,10 +1096,19 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		explicitMap[t.TargetKey] = c.explicit
 	}
 
-	// Skill sub-asset grouping (Opus P1 #12): collapse bundled sub-assets under their
-	// parent SKILL.md unless the query explicitly names that sub-asset file.
+	// Skill sub-asset grouping (Opus P1 #12 + #118): collapse bundled sub-assets
+	// under their parent SKILL.md unless the query explicitly names that sub-asset.
+	// Enforce parent status/archived/superseded/scope filters AND apply parent's
+	// own demotion multiplier when lifting!
+	scoredKeys := make([]string, 0, len(scoredMap))
+	for tk := range scoredMap {
+		scoredKeys = append(scoredKeys, tk)
+	}
+	sort.Strings(scoredKeys)
+
 	collapsed := make(map[string]bool)
-	for tk, t := range scoredMap {
+	for _, tk := range scoredKeys {
+		t := scoredMap[tk]
 		if t.ParentSkillKey == "" || explicitMap[tk] {
 			continue
 		}
@@ -1013,22 +1118,68 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 			if err != nil || loaded.Status != "active" {
 				continue
 			}
+			if !req.IncludeArchived && loaded.CanonicalStatus == "archived" {
+				continue
+			}
+			if !req.IncludeSuperseded && loaded.CanonicalStatus == "superseded" {
+				continue
+			}
+			if ok, _ := scopeMatches(loaded.Scope, req.Scope); !ok {
+				continue
+			}
+			parentDem := computeTargetDemotion(loaded, false)
+			lifted := t.Score * 0.95 * parentDem
 			parent = loaded
-			parent.Score = t.Score * 0.95
-			if req.Explain && t.ScoreBreakdown != nil {
-				cp := *t.ScoreBreakdown
-				cp.FinalScore = parent.Score
+			parent.Score = lifted
+			if req.Explain {
+				var cp memory.ScoreBreakdown
+				if t.ScoreBreakdown != nil {
+					cp = *t.ScoreBreakdown
+				}
+				cp.DemotionMult = parentDem
+				cp.SubassetLift = lifted
+				cp.LiftedFromSubasset = true
+				cp.FinalScore = lifted
 				parent.ScoreBreakdown = &cp
 			}
-		} else if t.Score*0.95 > parent.Score {
-			parent.Score = t.Score * 0.95
-			if parent.ScoreBreakdown != nil {
-				parent.ScoreBreakdown.FinalScore = parent.Score
+		} else {
+			parentDem := computeTargetDemotion(parent, explicitMap[t.ParentSkillKey])
+			lifted := t.Score * 0.95 * parentDem
+			if lifted > parent.Score {
+				parent.Score = lifted
+				if parent.ScoreBreakdown != nil {
+					parent.ScoreBreakdown.SubassetLift = lifted
+					parent.ScoreBreakdown.LiftedFromSubasset = true
+					parent.ScoreBreakdown.FinalScore = lifted
+				}
 			}
 		}
 		parent.MatchedSubassets = append(parent.MatchedSubassets, t.RelPath)
 		scoredMap[t.ParentSkillKey] = parent
 		collapsed[tk] = true
+	}
+
+	// #116: Post-scoring invariant — a superseded doc (when not explicitly queried)
+	// must NEVER outrank its live successor when both are present in the result set!
+	for pass := 0; pass < 3; pass++ {
+		changed := false
+		for tk, t := range scoredMap {
+			if collapsed[tk] || t.SupersededBy == "" || explicitMap[tk] {
+				continue
+			}
+			if succ, ok := scoredMap[t.SupersededBy]; ok && !collapsed[t.SupersededBy] && succ.Score > 0 && t.Score >= succ.Score {
+				t.Score = succ.Score * 0.99
+				if t.ScoreBreakdown != nil {
+					t.ScoreBreakdown.FinalScore = t.Score
+					t.ScoreBreakdown.SupersededCapped = true
+				}
+				scoredMap[tk] = t
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
 	}
 
 	out := make([]memory.TargetSummary, 0, len(scoredMap))
@@ -1046,7 +1197,10 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score
 		}
-		return out[i].UpdatedAt > out[j].UpdatedAt
+		if out[i].UpdatedAt != out[j].UpdatedAt {
+			return out[i].UpdatedAt > out[j].UpdatedAt
+		}
+		return out[i].TargetKey < out[j].TargetKey
 	})
 	if len(out) > limit {
 		out = out[:limit]
@@ -1226,7 +1380,10 @@ func (e *CoreEngine) recallSources(ctx context.Context, scope, query string, lim
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score
 		}
-		return out[i].UpdatedAt > out[j].UpdatedAt
+		if out[i].UpdatedAt != out[j].UpdatedAt {
+			return out[i].UpdatedAt > out[j].UpdatedAt
+		}
+		return out[i].SourceID < out[j].SourceID
 	})
 	if len(out) > limit {
 		out = out[:limit]

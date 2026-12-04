@@ -912,14 +912,14 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 	fb := req.Feedback
 	sig := strings.ToLower(strings.TrimSpace(fb.Signal))
 	switch sig {
-	case "adopted", "verified", "misleading":
+	case "adopted", "verified", "misleading", "clear_misleading":
 	default:
-		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid feedback signal %q (expected adopted, verified, or misleading)", memory.ErrInvalidInput, fb.Signal)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid feedback signal %q (expected adopted, verified, misleading, or clear_misleading)", memory.ErrInvalidInput, fb.Signal)
 	}
-	// #114b: verified mutates verified_at and durable curation.yaml, so require
-	// curation-authorized actor (guardian/admin/human); regular sessions use adopted.
-	if sig == "verified" && !e.isCurationAuthorized(req.Actor) {
-		return memory.ReflectResponse{}, fmt.Errorf("%w: feedback signal \"verified\" requires a guardian/admin/human actor (got %q); use signal=\"adopted\" from worker sessions", memory.ErrForbidden, req.Actor)
+	// #114b + #120: verified (mutates verified_at + curation.yaml) and clear_misleading
+	// require a curation-authorized actor (guardian/admin/human); workers use adopted/misleading.
+	if (sig == "verified" || sig == "clear_misleading") && !e.isCurationAuthorized(req.Actor) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: feedback signal %q requires a guardian/admin/human actor (got %q)", memory.ErrForbidden, sig, req.Actor)
 	}
 
 	targetKey := strings.TrimSpace(fb.TargetKey)
@@ -927,38 +927,69 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 		_ = e.handles.RO.QueryRowContext(ctx, `SELECT target_key FROM knowledge_targets WHERE target_id = ?`, strings.TrimSpace(fb.TargetID)).Scan(&targetKey)
 	}
 	if targetKey == "" {
-		return memory.ReflectResponse{}, fmt.Errorf("target_key (root_id:rel_path) or valid target_id is required for mode=feedback")
+		return memory.ReflectResponse{}, fmt.Errorf("%w: target_key (root_id:rel_path) or valid target_id is required for mode=feedback", memory.ErrInvalidInput)
 	}
 
 	target, err := e.getTargetByKey(ctx, targetKey)
 	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("target %q not found: %w", targetKey, err)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: target %q not found: %v", memory.ErrNotFound, targetKey, err)
 	}
 
-	nowStr := e.nowRFC3339()
+	now := e.now()
+	nowStr := now.Format(time.RFC3339)
+	dayUTC := now.Format("2006-01-02")
 	actor := defaultActor(req.Actor)
+	deduped := false
 
-	switch sig {
-	case "adopted", "verified":
-		_, err = e.handles.RW.ExecContext(ctx, `
-			INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
-			VALUES (?, 0, 1, 0, ?)
-			ON CONFLICT(target_key) DO UPDATE SET
-				adoption_count = target_stats.adoption_count + 1,
-				last_recalled_at = excluded.last_recalled_at`,
-			targetKey, nowStr,
+	if sig == "clear_misleading" {
+		if _, err := e.handles.RW.ExecContext(ctx, `UPDATE target_stats SET negative_count = 0 WHERE target_key = ?`, targetKey); err != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("clear target negative_count: %w", err)
+		}
+		if _, err := e.handles.RW.ExecContext(ctx, `UPDATE target_feedback_events SET cleared_at = ? WHERE target_key = ? AND signal = 'misleading' AND cleared_at = ''`, nowStr, targetKey); err != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("clear target feedback events: %w", err)
+		}
+	} else {
+		// #120: Dedupe per (target_key, actor, signal, day_utc). Re-reporting after
+		// an explicit clear (cleared_at != '') re-activates the event cleanly.
+		res, ierr := e.handles.RW.ExecContext(ctx, `
+			INSERT INTO target_feedback_events (target_key, actor, signal, content_hash, day_utc, created_at, cleared_at)
+			VALUES (?, ?, ?, ?, ?, ?, '')
+			ON CONFLICT(target_key, actor, signal, day_utc) DO UPDATE SET
+				content_hash = excluded.content_hash,
+				created_at = excluded.created_at,
+				cleared_at = ''
+			WHERE target_feedback_events.cleared_at != ''`,
+			targetKey, actor, sig, target.ContentHash, dayUTC, nowStr,
 		)
-	case "misleading":
-		_, err = e.handles.RW.ExecContext(ctx, `
-			INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
-			VALUES (?, 0, 0, 1, ?)
-			ON CONFLICT(target_key) DO UPDATE SET
-				negative_count = target_stats.negative_count + 1`,
-			targetKey, nowStr,
-		)
-	}
-	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("record target feedback: %w", err)
+		if ierr != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("record target feedback event: %w", ierr)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			deduped = true
+		} else {
+			switch sig {
+			case "adopted", "verified":
+				_, err = e.handles.RW.ExecContext(ctx, `
+					INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
+					VALUES (?, 0, 1, 0, ?)
+					ON CONFLICT(target_key) DO UPDATE SET
+						adoption_count = target_stats.adoption_count + 1,
+						last_recalled_at = excluded.last_recalled_at`,
+					targetKey, nowStr,
+				)
+			case "misleading":
+				_, err = e.handles.RW.ExecContext(ctx, `
+					INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
+					VALUES (?, 0, 0, 1, ?)
+					ON CONFLICT(target_key) DO UPDATE SET
+						negative_count = target_stats.negative_count + 1`,
+					targetKey, nowStr,
+				)
+			}
+			if err != nil {
+				return memory.ReflectResponse{}, fmt.Errorf("record target feedback: %w", err)
+			}
+		}
 	}
 
 	if sig == "verified" {
@@ -980,19 +1011,25 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 	}
 
 	_ = e.logAudit(ctx, e.handles.RW, "target.feedback", "target", targetKey, actor, nil, map[string]any{
-		"signal": sig,
-		"note":   fb.Note,
+		"signal":  sig,
+		"note":    fb.Note,
+		"deduped": deduped,
 	})
 
 	refreshed, _ := e.getTargetByKey(ctx, targetKey)
 	if refreshed.TargetKey != "" {
 		target = refreshed
 	}
+	var respMeta map[string]any
+	if deduped {
+		respMeta = map[string]any{"deduped": true}
+	}
 	return memory.ReflectResponse{
 		Mode:           "feedback",
 		Status:         "applied",
 		Action:         sig,
 		FeedbackTarget: &target,
+		Meta:           respMeta,
 	}, nil
 }
 
