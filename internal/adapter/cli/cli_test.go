@@ -2,7 +2,9 @@ package cli_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -317,5 +319,313 @@ write_roots:
 	c2.SetArgs([]string{"--config", cfgPath, "reflect", "propose", "--kind", "custom", "--scope", "docs", "--target-ref", "ws:docs/a.md", "--summary", "agent env ok"})
 	if err := c2.Execute(); err != nil {
 		t.Fatalf("#134: SIDERA_ACTOR=guardian-agent failed: %v", err)
+	}
+}
+
+func TestRound4_152_MaintenanceSessionSOPExecutesCleanlyInSandbox(t *testing.T) {
+	t.Setenv("SIDERA_ACTOR", "")
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	propStore := filepath.Join(tmp, "proposal-store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(propStore, 0o755)
+
+	docBody := "# Guide\n\nline 1\nline 2\n"
+	headBody := "# Spec V2\nCurrent canonical spec.\n"
+	oldBody := "# Spec V1\nLegacy spec.\n"
+	newBody := "# Renamed Doc\nNew home.\n"
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "guide.md"), []byte(docBody), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "spec-v2.md"), []byte(headBody), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "spec-v1.md"), []byte(oldBody), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "new.md"), []byte(newBody), 0o644)
+
+	polPath := filepath.Join(tmp, "policy.yaml")
+	polYAML := `max_diff_lines_default: 100
+risk_classes:
+  tier1_doc:
+    quorum: 1
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`
+	_ = os.WriteFile(polPath, []byte(polYAML), 0o644)
+
+	cfgPath := filepath.Join(tmp, "memory.yaml")
+	cfgYAML := fmt.Sprintf(`version: 1
+database:
+  path: %s
+proposal_store:
+  dir: %s
+governance:
+  human_actors:
+    - alice-op
+lifecycle:
+  guardian_live_apply: true
+write_roots:
+  - id: ws
+    path: %s
+    access_mode: read_write
+    promotion_policy: guardian
+    policy_file: %s
+`, filepath.Join(tmp, "memory.db"), propStore, wsDir, polPath)
+	_ = os.WriteFile(cfgPath, []byte(cfgYAML), 0o644)
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		c := cli.NewRootCmd()
+		var out bytes.Buffer
+		c.SetOut(&out)
+		c.SetErr(&out)
+		c.SetArgs(append([]string{"--config", cfgPath}, args...))
+		if err := c.Execute(); err != nil {
+			t.Fatalf("command %v failed: %v\noutput: %s", args, err, out.String())
+		}
+		return out.String()
+	}
+
+	// Seed sandbox: presaturate, memories (mem_id, mem_a, mem_b), curation entries for deleted/old/new,
+	// two Tier-1 proposals (one to approve+apply, one to reject), and a patch file for propose.
+	runCLI("discover", "--actor", "guardian-agent")
+	sumHex := func(s string) string {
+		h := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+
+	// Create 3 memories for archive, merge/supersede, and dismiss tests.
+	recMem := func(title, summary string) string {
+		out := runCLI("record", "--actor", "worker-1", "--decision", "ADD", "--scope", "docs", "--title", title, "--summary", summary)
+		var resp memory.RecordResponse
+		_ = json.Unmarshal([]byte(out), &resp)
+		return resp.MemoryID
+	}
+	memArchive := recMem("Stale ephemeral note", "Old temporary fact")
+	memA := recMem("Deploy tip A", "Use atomic rename for deploys")
+	memB := recMem("Deploy tip B", "Use atomic rename during deploys")
+	memDisA := recMem("Distinct A", "First distinct rule")
+	memDisB := recMem("Distinct B", "Second distinct rule")
+
+	// Seed curation entries for old_path (to rename->new_path --merge) and deleted_path (to --remove).
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "old-ren.md"), []byte("# Old Ren\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "deleted.md"), []byte("# Deleted\n"), 0o644)
+	runCLI("discover", "--actor", "guardian-agent")
+	runCLI("discover", "curate", "--actor", "guardian-agent", "--root-id", "ws", "--rel-path", "docs/old-ren.md", "--enriched-summary", "Old ren summary")
+	runCLI("discover", "curate", "--actor", "guardian-agent", "--root-id", "ws", "--rel-path", "docs/new.md", "--enriched-summary", "New summary")
+	runCLI("discover", "curate", "--actor", "guardian-agent", "--root-id", "ws", "--rel-path", "docs/deleted.md", "--enriched-summary", "Deleted summary")
+	_ = os.Remove(filepath.Join(wsDir, "docs", "old-ren.md"))
+	_ = os.Remove(filepath.Join(wsDir, "docs", "deleted.md"))
+
+	// Seed patch files & two worker proposals (one for reject, one for dry-run + approve + evidence).
+	patchApply := filepath.Join(tmp, "apply.diff")
+	_ = os.WriteFile(patchApply, []byte("--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,4 +1,4 @@\n # Guide\n \n line 1\n-line 2\n+line 2 updated\n"), 0o644)
+	patchReject := filepath.Join(tmp, "reject.diff")
+	_ = os.WriteFile(patchReject, []byte("--- a/docs/spec-v1.md\n+++ b/docs/spec-v1.md\n@@ -1,2 +1,2 @@\n # Spec V1\n-Legacy spec.\n+Bad edit.\n"), 0o644)
+
+	createProp := func(id, targetRef, baseSHA, patchFile string) (int, string) {
+		out := runCLI("reflect", "propose", "--actor", "worker-1", "--id", id, "--decision", "ADD",
+			"--kind", "file_patch", "--change-kind", "modify", "--risk-class", "tier1_doc",
+			"--scope", "docs", "--target-ref", targetRef, "--base-sha", baseSHA,
+			"--summary", "Proposal "+id, "--rationale", "Test rationale", "--patch-file", patchFile)
+		var resp memory.ReflectResponse
+		_ = json.Unmarshal([]byte(out), &resp)
+		return resp.Proposal.PatchRev, resp.Proposal.PatchSHA
+	}
+	revApply, shaApply := createProp("P-SOP-APPLY", "ws:docs/guide.md", sumHex(docBody), patchApply)
+	_, _ = createProp("P-SOP-REJECT", "ws:docs/spec-v1.md", sumHex(oldBody), patchReject)
+
+	// Extract EVERY fenced bash `sidera ...` command from examples/prompts/maintenance-session.md
+	// and EXECUTE it against this real seeded sandbox!
+	docPath := filepath.Join("..", "..", "..", "examples", "prompts", "maintenance-session.md")
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceRe := regexp.MustCompile("(?s)```bash\\n(.*?)```")
+	var commands []string
+	for _, m := range fenceRe.FindAllStringSubmatch(string(raw), -1) {
+		for _, line := range strings.Split(m[1], "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "sidera ") {
+				commands = append(commands, line)
+			}
+		}
+	}
+	if len(commands) < 15 {
+		t.Fatalf("#152: expected >=15 fenced SOP commands, found %d", len(commands))
+	}
+
+	patchForPropose := filepath.Join(tmp, "propose-new.diff")
+	_ = os.WriteFile(patchForPropose, []byte("--- a/docs/new.md\n+++ b/docs/new.md\n@@ -1,2 +1,2 @@\n # Renamed Doc\n-New home.\n+New home promoted.\n"), 0o644)
+
+	for _, cmdLine := range commands {
+		toks := splitShellArgs(cmdLine)
+		if len(toks) < 2 || toks[0] != "sidera" {
+			continue
+		}
+		isReject := strings.Contains(cmdLine, "--reject")
+		isDismiss := strings.Contains(cmdLine, "reflect dismiss") && strings.Contains(cmdLine, "duplicate_pair")
+		isPropose := strings.Contains(cmdLine, "reflect propose")
+
+		args := make([]string, 0, len(toks)-1)
+		for _, tok := range toks[1:] {
+			switch tok {
+			case "<proposal_id>":
+				if isReject {
+					tok = "P-SOP-REJECT"
+				} else {
+					tok = "P-SOP-APPLY"
+				}
+			case "<patch_rev>":
+				tok = fmt.Sprintf("%d", revApply)
+			case "<patch_sha>":
+				tok = shaApply
+			case "<root_id>":
+				tok = "ws"
+			case "<rel_path>":
+				tok = "docs/guide.md"
+			case "<head_path>":
+				tok = "docs/spec-v2.md"
+			case "<old_path>":
+				if strings.Contains(cmdLine, "--rename-to") {
+					tok = "docs/old-ren.md"
+				} else {
+					tok = "docs/spec-v1.md"
+				}
+			case "<new_path>":
+				tok = "docs/new.md"
+			case "<deleted_path>":
+				tok = "docs/deleted.md"
+			case "<root_id:rel_path>":
+				if isPropose {
+					tok = "ws:docs/new.md"
+				} else {
+					tok = "ws:docs/guide.md"
+				}
+			case "<root_id:head_path>":
+				tok = "ws:docs/spec-v2.md"
+			case "<mem_id>":
+				if isPropose {
+					tok = memDisA
+				} else {
+					tok = memArchive
+				}
+			case "<mem_a>":
+				tok = memA
+			case "<mem_b>":
+				tok = memB
+			case "<mem_a>|<mem_b>":
+				if isDismiss {
+					tok = memDisA + "|" + memDisB
+				} else {
+					tok = memA + "|" + memB
+				}
+			case "<query>":
+				tok = "Guide"
+			case "<scope>":
+				tok = "docs"
+			case "<sha256>":
+				tok = sumHex(newBody)
+			case "<patch_file>":
+				tok = patchForPropose
+			case "<session_id>":
+				tok = "guardian-session-1"
+			case "<task_id>":
+				tok = "review-tier2-1"
+			}
+			args = append(args, tok)
+		}
+		// Execute the real command end-to-end against the seeded guardian sandbox!
+		runCLI(args...)
+	}
+}
+
+func TestRound4_89_153_ExcludeIgnoreCombineAndExitCodes(t *testing.T) {
+	t.Setenv("SIDERA_ACTOR", "")
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "keep.md"), []byte("# Keep\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "skip-a.md"), []byte("# Skip A\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "skip-b.md"), []byte("# Skip B\n"), 0o644)
+
+	cfgPath := filepath.Join(tmp, "memory.yaml")
+	cfgYAML := fmt.Sprintf(`version: 1
+database:
+  path: %s
+scan_roots:
+  - id: ws
+    path: %s
+    access_mode: scan_only
+`, filepath.Join(tmp, "memory.db"), wsDir)
+	_ = os.WriteFile(cfgPath, []byte(cfgYAML), 0o644)
+
+	// #89: --exclude skip-a.md --ignore skip-b.md MUST exclude BOTH files!
+	c := cli.NewRootCmd()
+	var buf bytes.Buffer
+	c.SetOut(&buf)
+	c.SetErr(&buf)
+	c.SetArgs([]string{"--config", cfgPath, "discover", "--exclude", "skip-a.md", "--ignore", "skip-b.md"})
+	if err := c.Execute(); err != nil {
+		t.Fatalf("#89 discover with --exclude and --ignore failed: %v", err)
+	}
+	var discResp memory.DiscoverResponse
+	_ = json.Unmarshal(buf.Bytes(), &discResp)
+	if discResp.IndexedCount != 1 || len(discResp.Targets) != 1 || discResp.Targets[0].RelPath != "keep.md" {
+		t.Fatalf("#89: expected only keep.md indexed when both --exclude and --ignore passed, got %+v", discResp.Targets)
+	}
+
+	// #89: --exclude with --sync-proposals MUST be rejected with ExitUsage (2)!
+	c2 := cli.NewRootCmd()
+	buf.Reset()
+	c2.SetOut(&buf)
+	c2.SetErr(&buf)
+	c2.SetArgs([]string{"--config", cfgPath, "discover", "--sync-proposals", "--exclude", "skip-a.md"})
+	err := c2.Execute()
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage {
+		t.Fatalf("#89: expected ExitUsage (2) for --sync-proposals --exclude, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+
+	// #153: record --op archive on unknown memory MUST return ExitNotFound (3)!
+	c3 := cli.NewRootCmd()
+	buf.Reset()
+	c3.SetOut(&buf)
+	c3.SetErr(&buf)
+	c3.SetArgs([]string{"--config", cfgPath, "record", "--op", "archive", "--target-id", "mem_missing_xyz"})
+	err = c3.Execute()
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitNotFound {
+		t.Fatalf("#153: expected ExitNotFound (3) for archive unknown memory, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+
+	// #153: discover curate on missing file MUST return ExitNotFound (3)!
+	c4 := cli.NewRootCmd()
+	buf.Reset()
+	c4.SetOut(&buf)
+	c4.SetErr(&buf)
+	c4.SetArgs([]string{"--config", cfgPath, "discover", "curate", "--actor", "guardian-agent", "--root-id", "ws", "--rel-path", "no-such-file.md", "--title", "X"})
+	err = c4.Execute()
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitNotFound {
+		t.Fatalf("#153: expected ExitNotFound (3) for curate missing file, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+
+	// #139 + #153: doctor with invalid policy_file MUST fail with ExitUsage (2)!
+	badCfgPath := filepath.Join(tmp, "bad-policy.yaml")
+	badCfg := fmt.Sprintf(`version: 1
+database:
+  path: %s
+write_roots:
+  - id: ws
+    path: %s
+    access_mode: read_write
+    promotion_policy: guardian
+    policy_file: ./does-not-exist-policy.yaml
+`, filepath.Join(tmp, "bad.db"), wsDir)
+	_ = os.WriteFile(badCfgPath, []byte(badCfg), 0o644)
+	c5 := cli.NewRootCmd()
+	buf.Reset()
+	c5.SetOut(&buf)
+	c5.SetErr(&buf)
+	c5.SetArgs([]string{"--config", badCfgPath, "doctor"})
+	err = c5.Execute()
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage {
+		t.Fatalf("#139/#153: expected doctor with bad policy_file to fail with ExitUsage (2), got err=%v code=%d", err, cli.ExitCodeForError(err))
 	}
 }

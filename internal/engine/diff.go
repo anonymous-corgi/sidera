@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
 // ErrNeedsRebase indicates that a unified diff could not be cleanly applied
@@ -307,7 +309,7 @@ func EffectiveChangeKind(pd *ParsedDiff, declared string) (string, error) {
 		derived = "add"
 	}
 	if decl != "" && decl != derived {
-		return derived, fmt.Errorf("change_kind_mismatch: declared change_kind %q conflicts with unified diff (%s)", decl, derived)
+		return derived, fmt.Errorf("%w: change_kind_mismatch: declared change_kind %q does not match unified diff (%s)", memory.ErrInvalidInput, decl, derived)
 	}
 	return derived, nil
 }
@@ -329,36 +331,36 @@ func countFileLines(b []byte) int {
 // targetRelPath so a patch written for another file cannot be applied by mistake.
 func ValidateDiffTargetPath(pd *ParsedDiff, targetRelPath string) error {
 	if pd == nil {
-		return fmt.Errorf("nil parsed diff")
+		return fmt.Errorf("%w: nil parsed diff", memory.ErrInvalidInput)
 	}
 	normTarget := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(strings.TrimSpace(targetRelPath), "./")))
 	if normTarget == "" || normTarget == "." {
-		return fmt.Errorf("path_mismatch: empty target relative path")
+		return fmt.Errorf("%w: path_mismatch: empty target relative path", memory.ErrInvalidInput)
 	}
 	switch {
 	case pd.IsAdd:
 		if strings.TrimSpace(pd.NewPath) == "" || strings.TrimSpace(pd.NewPath) == "/dev/null" {
-			return fmt.Errorf("path_mismatch: add diff missing +++ target path")
+			return fmt.Errorf("%w: path_mismatch: add diff missing +++ target path", memory.ErrInvalidInput)
 		}
 		if got, ok := headerMatchesTarget(pd.NewPath, "b/", normTarget); !ok {
-			return fmt.Errorf("path_mismatch: diff header +++ %q does not match target %q", got, normTarget)
+			return fmt.Errorf("%w: path_mismatch: diff header +++ %q does not match target %q", memory.ErrInvalidInput, got, normTarget)
 		}
 	case pd.IsDelete:
 		if strings.TrimSpace(pd.OldPath) == "" || strings.TrimSpace(pd.OldPath) == "/dev/null" {
-			return fmt.Errorf("path_mismatch: delete diff missing --- target path")
+			return fmt.Errorf("%w: path_mismatch: delete diff missing --- target path", memory.ErrInvalidInput)
 		}
 		if got, ok := headerMatchesTarget(pd.OldPath, "a/", normTarget); !ok {
-			return fmt.Errorf("path_mismatch: diff header --- %q does not match target %q", got, normTarget)
+			return fmt.Errorf("%w: path_mismatch: diff header --- %q does not match target %q", memory.ErrInvalidInput, got, normTarget)
 		}
 	default:
 		if strings.TrimSpace(pd.OldPath) == "" || strings.TrimSpace(pd.NewPath) == "" {
-			return fmt.Errorf("path_mismatch: modify diff must include both --- and +++ headers matching %q", normTarget)
+			return fmt.Errorf("%w: path_mismatch: modify diff must include both --- and +++ headers matching %q", memory.ErrInvalidInput, normTarget)
 		}
 		if got, ok := headerMatchesTarget(pd.OldPath, "a/", normTarget); !ok {
-			return fmt.Errorf("path_mismatch: diff header --- %q does not match target %q", got, normTarget)
+			return fmt.Errorf("%w: path_mismatch: diff header --- %q does not match target %q", memory.ErrInvalidInput, got, normTarget)
 		}
 		if got, ok := headerMatchesTarget(pd.NewPath, "b/", normTarget); !ok {
-			return fmt.Errorf("path_mismatch: diff header +++ %q does not match target %q", got, normTarget)
+			return fmt.Errorf("%w: path_mismatch: diff header +++ %q does not match target %q", memory.ErrInvalidInput, got, normTarget)
 		}
 	}
 	return nil

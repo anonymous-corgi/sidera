@@ -16,12 +16,14 @@ governance:
 
 curation:
   # Durable YAML overlay (Source of Truth for Tier-0 metadata, keyed by root_id:rel_path).
-  # Defaults to curation.yaml next to memory.yaml (or memory.db) if omitted.
-  file: ./curation.yaml
+  # Relative paths in memory.yaml resolve against memory.yaml's directory; defaults to
+  # curation.yaml next to memory.db if omitted.
+  file: ~/.local/share/sidera/curation.yaml
 
 proposal_store:
   # Optional synced directory storing proposals/<id>.md, evidence/, and snapshots/<id>--rev<N>.json.
-  dir: ./proposal-store
+  # Relative paths resolve against memory.yaml's directory.
+  dir: ~/.local/share/sidera/proposal-store
 
 search:
   enable_trigram: true
@@ -58,7 +60,8 @@ write_roots:
     access_mode: read_write
     default_role: knowledge
     promotion_policy: guardian
-    policy_file: ../policies/guardian-policy.yaml
+    # Relative policy_file paths (e.g. ../policies/guardian-policy.yaml) resolve against memory.yaml's directory.
+    policy_file: ~/.config/sidera/guardian-policy.yaml
     exclude_paths:
       - "private/**"
     role_rules:

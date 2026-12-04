@@ -26,7 +26,7 @@ func normalizeExpiresAt(raw string) (string, error) {
 	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
-		return "", fmt.Errorf("invalid expires_at %q (expected RFC3339 timestamp or YYYY-MM-DD): %w", raw, err)
+		return "", fmt.Errorf("%w: invalid expires_at %q (expected RFC3339 timestamp or YYYY-MM-DD): %v", memory.ErrInvalidInput, raw, err)
 	}
 	return t.UTC().Format(time.RFC3339Nano), nil
 }
@@ -37,14 +37,14 @@ func validateRecordItem(item memory.RecordItem) error {
 		switch op {
 		case "override", "pin", "unpin", "archive", "restore":
 		default:
-			return fmt.Errorf("unsupported op %q (expected override, pin, unpin, archive, or restore)", item.Op)
+			return fmt.Errorf("%w: unsupported op %q (expected override, pin, unpin, archive, or restore)", memory.ErrInvalidInput, item.Op)
 		}
 		targetID := item.TargetID
 		if targetID == "" && op == "override" {
 			targetID = item.OverrideTargetID
 		}
 		if strings.TrimSpace(targetID) == "" {
-			return fmt.Errorf("target_id is required for op %q", op)
+			return fmt.Errorf("%w: target_id is required for op %q", memory.ErrInvalidInput, op)
 		}
 		return nil
 	}
@@ -57,29 +57,29 @@ func validateRecordItem(item memory.RecordItem) error {
 		mode := strings.ToLower(strings.TrimSpace(item.Mode))
 		if mode == "force" {
 			if strings.TrimSpace(item.Scope) == "" || strings.TrimSpace(item.Title) == "" || strings.TrimSpace(item.Summary) == "" {
-				return fmt.Errorf("scope, title, and summary are required for ADD")
+				return fmt.Errorf("%w: scope, title, and summary are required for ADD", memory.ErrInvalidInput)
 			}
 		} else if strings.TrimSpace(item.Scope) == "" || strings.TrimSpace(item.Title) == "" {
-			return fmt.Errorf("scope and title are required for record")
+			return fmt.Errorf("%w: scope and title are required for record", memory.ErrInvalidInput)
 		}
 	case "ADD":
 		if strings.TrimSpace(item.Scope) == "" || strings.TrimSpace(item.Title) == "" || strings.TrimSpace(item.Summary) == "" {
-			return fmt.Errorf("scope, title, and summary are required for ADD")
+			return fmt.Errorf("%w: scope, title, and summary are required for ADD", memory.ErrInvalidInput)
 		}
 	case "REINFORCE":
 		if strings.TrimSpace(item.TargetID) == "" {
-			return fmt.Errorf("target_id is required for REINFORCE")
+			return fmt.Errorf("%w: target_id is required for REINFORCE", memory.ErrInvalidInput)
 		}
 	case "SUPERSEDE":
 		if strings.TrimSpace(item.TargetID) == "" {
-			return fmt.Errorf("target_id is required for SUPERSEDE")
+			return fmt.Errorf("%w: target_id is required for SUPERSEDE", memory.ErrInvalidInput)
 		}
 		if strings.TrimSpace(item.Summary) == "" {
-			return fmt.Errorf("summary is required for SUPERSEDE")
+			return fmt.Errorf("%w: summary is required for SUPERSEDE", memory.ErrInvalidInput)
 		}
 	case "NOOP":
 	default:
-		return fmt.Errorf("invalid decision %q (expected ADD, REINFORCE, SUPERSEDE, or NOOP)", item.Decision)
+		return fmt.Errorf("%w: invalid decision %q (expected ADD, REINFORCE, SUPERSEDE, or NOOP)", memory.ErrInvalidInput, item.Decision)
 	}
 	return nil
 }
@@ -170,9 +170,11 @@ func (e *CoreEngine) recordOneTx(ctx context.Context, tx *sql.Tx, item memory.Re
 			decision = "ADD"
 		} else {
 			if strings.TrimSpace(item.Scope) == "" || strings.TrimSpace(item.Title) == "" {
-				return memory.RecordResponse{}, fmt.Errorf("scope and title are required for record")
+				return memory.RecordResponse{}, fmt.Errorf("%w: scope and title are required for record", memory.ErrInvalidInput)
 			}
-			candidates, err := e.findSimilarMemories(ctx, item.Scope, item.Title, item.Summary)
+			// #86: Deduplicate against the active batch transaction so two near-identical
+			// auto_check items inside one batch catch each other instead of both adding.
+			candidates, err := e.findSimilarMemoriesTx(ctx, tx, item.Scope, item.Title, item.Summary)
 			if err != nil {
 				return memory.RecordResponse{}, err
 			}
@@ -210,28 +212,73 @@ func (e *CoreEngine) recordOneTx(ctx context.Context, tx *sql.Tx, item memory.Re
 	}
 }
 
-func (e *CoreEngine) findSimilarMemories(ctx context.Context, scope, title, summary string) ([]memory.MemoryCard, error) {
-	query := strings.TrimSpace(title + " " + summary)
+func (e *CoreEngine) findSimilarMemoriesTx(ctx context.Context, tx *sql.Tx, scope, title, summary string) ([]memory.MemoryCard, error) {
+	normTitle := strings.ToLower(strings.TrimSpace(title))
+	needle := title + " " + summary
+	var matches []memory.MemoryCard
+	seen := make(map[string]bool)
+
+	// 1. Scan active/candidate memories in this exact scope inside tx (sees both
+	//    committed rows and items added earlier in the same batch transaction, #86).
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+memorySelectCols+`
+		FROM memories m
+		WHERE m.scope = ? AND m.status IN ('active', 'candidate')
+		ORDER BY m.created_at DESC, m.id DESC
+		LIMIT 500`, scope)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		c, serr := scanMemoryRow(rows, false)
+		if serr != nil {
+			rows.Close()
+			return nil, serr
+		}
+		sameTitle := strings.ToLower(strings.TrimSpace(c.Title)) == normTitle
+		sim := jaccardSimilarity(needle, c.Title+" "+c.Summary)
+		if sameTitle || sim >= 0.45 {
+			c.Score = math.Max(sim, 0.5)
+			matches = append(matches, c)
+			seen[c.ID] = true
+			if len(matches) >= 3 {
+				break
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matches) >= 3 {
+		return matches, nil
+	}
+
+	// 2. Supplement with FTS/trigram recall for large scopes (>500 rows),
+	//    confirming each hit is still active/candidate in tx.
+	query := strings.TrimSpace(needle)
 	res, err := e.recallMemories(ctx, memory.RecallRequest{
 		Scope: scope,
 		Query: query,
 		Limit: 10,
 	}, 10)
 	if err != nil {
-		return nil, err
+		return matches, nil
 	}
-
-	normTitle := strings.ToLower(strings.TrimSpace(title))
-	var matches []memory.MemoryCard
 	for _, c := range res {
-		if c.Scope != scope {
+		if c.Scope != scope || seen[c.ID] {
+			continue
+		}
+		cur, cerr := e.getMemoryByIDTx(ctx, tx, c.ID)
+		if cerr != nil || cur == nil || (cur.Status != "active" && cur.Status != "candidate") {
 			continue
 		}
 		sameTitle := strings.ToLower(strings.TrimSpace(c.Title)) == normTitle
-		sim := jaccardSimilarity(title+" "+summary, c.Title+" "+c.Summary)
+		sim := jaccardSimilarity(needle, c.Title+" "+c.Summary)
 		if sameTitle || sim >= 0.45 {
 			c.Score = math.Max(sim, c.Score)
 			matches = append(matches, c)
+			seen[c.ID] = true
 			if len(matches) >= 3 {
 				break
 			}
@@ -374,11 +421,11 @@ func (e *CoreEngine) recordReinforceTx(ctx context.Context, tx *sql.Tx, item mem
 		var curStatus string
 		if qerr := tx.QueryRowContext(ctx, `SELECT status FROM memories WHERE id = ?`, item.TargetID).Scan(&curStatus); qerr != nil {
 			if errors.Is(qerr, sql.ErrNoRows) {
-				return memory.RecordResponse{}, fmt.Errorf("memory %q not found", item.TargetID)
+				return memory.RecordResponse{}, fmt.Errorf("%w: memory %q not found", memory.ErrNotFound, item.TargetID)
 			}
 			return memory.RecordResponse{}, qerr
 		}
-		return memory.RecordResponse{}, fmt.Errorf("conflict: cannot reinforce memory %q with status %q (expected active or candidate)", item.TargetID, curStatus)
+		return memory.RecordResponse{}, fmt.Errorf("%w: cannot reinforce memory %q with status %q (expected active or candidate)", memory.ErrConflict, item.TargetID, curStatus)
 	}
 
 	var newHits int
@@ -595,7 +642,7 @@ func (e *CoreEngine) recordStateOpTx(ctx context.Context, tx *sql.Tx, item memor
 		targetID = item.OverrideTargetID
 	}
 	if targetID == "" {
-		return memory.RecordResponse{}, fmt.Errorf("target_id is required for op %q", op)
+		return memory.RecordResponse{}, fmt.Errorf("%w: target_id is required for op %q", memory.ErrInvalidInput, op)
 	}
 
 	before, err := e.getMemoryByIDTx(ctx, tx, targetID)
@@ -603,7 +650,7 @@ func (e *CoreEngine) recordStateOpTx(ctx context.Context, tx *sql.Tx, item memor
 		return memory.RecordResponse{}, err
 	}
 	if before == nil {
-		return memory.RecordResponse{}, fmt.Errorf("memory %q not found", targetID)
+		return memory.RecordResponse{}, fmt.Errorf("%w: memory %q not found", memory.ErrNotFound, targetID)
 	}
 
 	nowStr := e.nowRFC3339()
@@ -620,7 +667,7 @@ func (e *CoreEngine) recordStateOpTx(ctx context.Context, tx *sql.Tx, item memor
 		res, err = tx.ExecContext(ctx, `UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND status IN ('active', 'candidate')`, nowStr, targetID)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n == 0 {
-				return memory.RecordResponse{}, fmt.Errorf("conflict: cannot archive memory %q with status %q", targetID, before.Status)
+				return memory.RecordResponse{}, fmt.Errorf("%w: cannot archive memory %q with status %q", memory.ErrConflict, targetID, before.Status)
 			}
 		}
 	case "restore":
@@ -629,11 +676,11 @@ func (e *CoreEngine) recordStateOpTx(ctx context.Context, tx *sql.Tx, item memor
 		res, err = tx.ExecContext(ctx, `UPDATE memories SET status = 'active', last_used_at = ?, updated_at = ? WHERE id = ? AND status = 'archived'`, nowStr, nowStr, targetID)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n == 0 {
-				return memory.RecordResponse{}, fmt.Errorf("conflict: cannot restore memory %q from status %q (only archived memories can be restored)", targetID, before.Status)
+				return memory.RecordResponse{}, fmt.Errorf("%w: cannot restore memory %q from status %q (only archived memories can be restored)", memory.ErrConflict, targetID, before.Status)
 			}
 		}
 	default:
-		return memory.RecordResponse{}, fmt.Errorf("unsupported op %q (expected override, pin, unpin, archive, or restore)", op)
+		return memory.RecordResponse{}, fmt.Errorf("%w: unsupported op %q (expected override, pin, unpin, archive, or restore)", memory.ErrInvalidInput, op)
 	}
 	if err != nil {
 		return memory.RecordResponse{}, fmt.Errorf("apply op %q: %w", op, err)

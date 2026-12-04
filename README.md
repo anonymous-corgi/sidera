@@ -68,23 +68,31 @@ go build -o sidera ./cmd/sidera
 ./sidera reflect evidence --proposal-id P-20261129-fix --kind verified \
   --root-conv-id conv-1 --task-id task-42 --note "Verified fix cleanly"
 
-# Approve a human_required / protected proposal explicitly (optional --apply-write)
-./sidera resolve P-20261129-fix --approve --allow-protected --apply-write --actor your-handle
+# Approve a human_required / protected proposal explicitly (on guardian roots,
+# pin --rev and --patch-sha from `sidera reflect` pending_proposals[] and pass
+# an explicit --actor listed in governance.human_actors; never export a human
+# identity in $SIDERA_ACTOR)
+./sidera resolve P-20261129-fix --approve --allow-protected --apply-write \
+  --rev 1 --patch-sha <patch_sha> --actor your-handle
 
 # Roll back any applied file write in one step using its pre-write snapshot
 # (captures a pre-revert safety snapshot; --force overrides status/post_sha guards after human review)
 ./sidera revert P-20261129-fix --actor your-handle
 ```
-*(Live writes are disabled by default via `lifecycle.quorum_live_apply: false` and `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded.)*
+*(Live writes are disabled by default via `lifecycle.quorum_live_apply: false` and `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded. All relative paths in `memory.yaml` — including `database.path`, `curation.file`, `proposal_store.dir`, root `path`, and `policy_file` — resolve against `memory.yaml`'s directory, not the caller's working directory.)*
 
 ### 4. Guardian Mode & Migrating from `quorum` to `guardian`
 For single-operator or small-team setups where an explicitly launched **Guardian Maintenance Session** curates metadata (Tier 0) and reviews/applies Tier 1 proposals while Tier 2 protected paths and deletes stay human-only:
 
 1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml).
-2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human).
-3. Switch a write root's `promotion_policy` from `quorum` to `guardian`, attach a default-deny `policy_file`, and set `lifecycle.guardian_live_apply: true` once shadow dry-runs look clean.
-4. Keep `curation.file` (defaults to `curation.yaml` next to `memory.yaml` / `memory.db`) versioned as your durable Tier 0 overlay.
-5. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha`, refuse self-approval across all authors/revisers, and hard-block Tier 2 paths and deletes).
+2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human; set `SIDERA_ACTOR` only to agent identities like `guardian-agent` or `worker-1`, never a `human_actors` handle).
+3. Switch a write root's `promotion_policy` from `quorum` to `guardian` and attach a `policy_file`. **Important migration checklist (`quorum` → `guardian`):**
+   - **Default-deny `path_rules`:** Unlike `quorum`, `guardian` roots reject any path matching no `path_rule`. Add explicit `path_rules` globs for every Tier-1 directory (e.g. `docs/**`, `skills/**`) and `protected: true` for Tier-2 paths (`rules/**`, `standards/**`, `INDEX.md`).
+   - **Risk-class names:** Keep your existing `risk_classes` names (e.g. `doc_update`, `fact_fix`, `skill`) in the guardian policy OR rename them before switching; open proposals referencing a removed risk class are blocked for both Guardian and human until the policy includes that class or the proposal is superseded/rejected.
+   - **Pre-existing open proposals:** Proposals created before attribution tracking (empty or adapter-default `created_by` such as `cli`/`mcp`/`http`) are surfaced as `awaiting_human: true` — either approve them explicitly as a configured `governance.human_actors` identity (`--actor your-handle --rev <N> --patch-sha <sha>`) or have a named worker re-submit (`--actor worker-1`).
+4. Run `sidera doctor` to verify all resolved paths and every root's `policy_file`, test shadow dry-runs (`resolve ... --approve --apply-write --dry-run`), and then set `lifecycle.guardian_live_apply: true`.
+5. Keep `curation.file` (defaults to `curation.yaml` next to `memory.db`) versioned as your durable Tier 0 overlay.
+6. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha` from `sidera reflect`, refuse self-approval across all authors/revisers, and hard-block Tier 2 paths and deletes).
 
 ### 5. Connect to an MCP Client (Antigravity / Claude Code / Cursor)
 ```json
@@ -92,12 +100,12 @@ For single-operator or small-team setups where an explicitly launched **Guardian
   "mcpServers": {
     "sidera": {
       "command": "/path/to/sidera",
-      "args": ["mcp", "--config", "/path/to/memory.yaml"]
+      "args": ["mcp", "--config", "/path/to/memory.yaml", "--actor", "worker-1"]
     }
   }
 }
 ```
-By default, `sidera mcp` runs in **safe worker mode** (5 tools: `sidera_resolve` is omitted and Tier-0 target metadata/curation mutations are blocked on `sidera_discover`). Pass `--enable-resolve` only on dedicated trusted operator/Guardian MCP sessions (or run privileged maintenance via CLI / `SIDERA_ADMIN_TOKEN` HTTP).
+Pass `--actor <worker-name>` (or set `SIDERA_ACTOR=<worker-name>` to a non-human agent identity) so worker proposals on `guardian` roots carry an attributed non-default author and can be reviewed/applied by Guardian sessions (without `--actor`, MCP defaults to `"mcp"` and proposals are marked `awaiting_human`). By default, `sidera mcp` runs in **safe worker mode** (5 tools: `sidera_resolve` is omitted and Tier-0 target metadata/curation mutations are blocked on `sidera_discover`). Pass `--enable-resolve` only on dedicated trusted operator/Guardian MCP sessions (or run privileged maintenance via CLI / `SIDERA_ADMIN_TOKEN` HTTP).
 
 ### 6. Run the HTTP REST API (for n8n & External Orchestrators)
 ```bash
@@ -108,9 +116,22 @@ export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: restricts /v1/resolve
 All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve}` plus `GET /healthz`.
 
 ### 7. CLI Exit Codes
-Sidera returns semantic exit codes for scripting and agent automation: `0` success, `1` internal/IO error, `2` usage/validation error, `3` not found, `4` policy/auth forbidden, `5` retryable conflict (`base_sha`/`patch_rev`/snapshot mismatch).
+Sidera returns semantic exit codes for scripting and agent automation: `0` success, `1` internal/IO error, `2` usage/validation/policy-config error, `3` not found, `4` policy/auth forbidden, `5` conflict (`base_sha` divergence requiring rebase or `--allow-fuzzy`, `patch_rev`/`patch_sha` mismatch, or snapshot/CAS conflict).
 
-### 8. Use Directly as a Go Library
+### 8. Schema Upgrades, Automatic Backup & Rollback
+Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v6`) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive schema upgrade (e.g. upgrading a pre-v4 DB where `knowledge_targets` is rebuilt), Sidera automatically creates a consistent SQLite backup next to the database via `VACUUM INTO '<db>.pre-v4.bak'` and sets `needs_presaturate` until an unfiltered clean `sidera discover` completes.
+
+To roll back after an upgrade if needed:
+```bash
+# 1. Stop any running sidera serve / mcp processes using memory.db
+# 2. Replace memory.db with the pre-upgrade backup and remove stale WAL/SHM sidecars
+rm -f ~/.local/share/sidera/memory.db-wal ~/.local/share/sidera/memory.db-shm
+cp ~/.local/share/sidera/memory.db.pre-v4.bak ~/.local/share/sidera/memory.db
+# 3. Verify with the previous sidera binary
+./sidera doctor
+```
+
+### 9. Use Directly as a Go Library
 ```go
 import (
     "context"

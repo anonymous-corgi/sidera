@@ -185,4 +185,46 @@ func TestHTTPAPIAllSixVerbsAndAdminGate(t *testing.T) {
 		t.Fatalf("#68: expected 409 for already-applied proposal, got %d", r409.StatusCode)
 	}
 	r409.Body.Close()
+
+	// 8. #153: Validation errors containing the word "conflicts" in text MUST map to 400 (not 409),
+	// and archive on unknown memory MUST map to 404.
+	rArch404 := post("/v1/record", "user-token", memory.RecordRequest{
+		RecordItem: memory.RecordItem{Op: "archive", TargetID: "mem_missing_999"},
+	})
+	if rArch404.StatusCode != http.StatusNotFound {
+		t.Fatalf("#153: expected 404 for archive on unknown memory, got %d", rArch404.StatusCode)
+	}
+	rArch404.Body.Close()
+
+	rObj400 := post("/v1/reflect", "user-token", memory.ReflectRequest{
+		Mode: "evidence",
+		Evidence: &memory.EvidenceInput{
+			ProposalID:    propOut.Proposal.ProposalID,
+			Kind:          "objection",
+			ObjectionType: "bogus_objection_type",
+			RootConvID:    "conv-1",
+			TaskID:        "task-1",
+		},
+	})
+	if rObj400.StatusCode != http.StatusBadRequest {
+		t.Fatalf("#153: expected 400 for invalid objection_type, got %d", rObj400.StatusCode)
+	}
+	rObj400.Body.Close()
+
+	rKind400 := post("/v1/reflect", "user-token", memory.ReflectRequest{
+		Mode: "propose",
+		Proposal: &memory.ProposalDraft{
+			Decision:   "ADD",
+			Kind:       "file_patch",
+			ChangeKind: "add",
+			Scope:      "global",
+			TargetRef:  "n8n_email_triage",
+			Summary:    "Mismatch test",
+			Patch:      "--- a/foo.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
+		},
+	})
+	if rKind400.StatusCode != http.StatusBadRequest {
+		t.Fatalf("#153: expected 400 for change_kind_mismatch, got %d", rKind400.StatusCode)
+	}
+	rKind400.Body.Close()
 }

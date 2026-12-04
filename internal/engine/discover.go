@@ -960,11 +960,17 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	relSlash := cleanRelPath(req.RelPath)
 	confined, err := confinedPath(root.AbsPath, relSlash, false)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: target %q not found under root %q", memory.ErrNotFound, req.RelPath, root.RootID)
+		}
 		return memory.DiscoverResponse{}, err
 	}
 
 	meta, hashHex, err := extractFileMetadata(confined, relSlash, root)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: target %q not found", memory.ErrNotFound, req.RelPath)
+		}
 		return memory.DiscoverResponse{}, fmt.Errorf("read target %q: %w", req.RelPath, err)
 	}
 
@@ -1753,7 +1759,10 @@ func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.Discover
 	if maxDepth <= 0 {
 		maxDepth = 5
 	}
-	isUnfiltered := strings.TrimSpace(req.RootID) == "" && strings.TrimSpace(req.Scope) == "" && req.IncludeUntracked
+	// #46 + #90: Unfiltered check requires empty root_id, empty scope, IncludeUntracked=true,
+	// AND zero extra --exclude/--ignore globs so excluded checks set partial:true and never
+	// overwrite the configured full proposal_store.manifest_path.
+	isUnfiltered := strings.TrimSpace(req.RootID) == "" && strings.TrimSpace(req.Scope) == "" && req.IncludeUntracked && len(req.IgnoreGlobs) == 0
 	manifestOut := strings.TrimSpace(req.ManifestPath)
 	// #46: Only write to the configured proposal_store.manifest_path on unfiltered
 	// runs that include untracked files so scoped checks never overwrite the full manifest.

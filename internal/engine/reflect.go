@@ -1632,18 +1632,18 @@ func validateEvidenceInput(in memory.EvidenceInput, defaultKind string) (memory.
 	}
 	validEvKinds := map[string]bool{"hit": true, "verified": true, "failed": true, "objection": true}
 	if !validEvKinds[out.Kind] {
-		return out, fmt.Errorf("invalid evidence kind %q (expected hit, verified, failed, or objection)", in.Kind)
+		return out, fmt.Errorf("%w: invalid evidence kind %q (expected hit, verified, failed, or objection)", memory.ErrInvalidInput, in.Kind)
 	}
 	out.RootConvID = strings.TrimSpace(out.RootConvID)
 	out.TaskID = strings.TrimSpace(out.TaskID)
 	if out.RootConvID == "" || out.TaskID == "" {
-		return out, fmt.Errorf("root_conv_id and task_id are required for independent evidence")
+		return out, fmt.Errorf("%w: root_conv_id and task_id are required for independent evidence", memory.ErrInvalidInput)
 	}
 	out.ObjectionType = strings.ToLower(strings.TrimSpace(out.ObjectionType))
 	if out.Kind == "objection" && out.ObjectionType != "" {
 		validObj := map[string]bool{"wrong": true, "narrower": true, "conflicts": true, "outdated": true}
 		if !validObj[out.ObjectionType] {
-			return out, fmt.Errorf("invalid objection_type %q (expected wrong, narrower, conflicts, or outdated)", in.ObjectionType)
+			return out, fmt.Errorf("%w: invalid objection_type %q (expected wrong, narrower, conflicts, or outdated)", memory.ErrInvalidInput, in.ObjectionType)
 		}
 	}
 	if out.Kind != "objection" {
@@ -1662,13 +1662,13 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		"custom":            true,
 	}
 	if !validKinds[d.Kind] {
-		return memory.ReflectResponse{}, fmt.Errorf("invalid proposal kind %q", d.Kind)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid proposal kind %q", memory.ErrInvalidInput, d.Kind)
 	}
 	if d.ChangeKind != "" && d.ChangeKind != "add" && d.ChangeKind != "modify" && d.ChangeKind != "delete" {
-		return memory.ReflectResponse{}, fmt.Errorf("invalid change_kind %q (expected add, modify, or delete)", d.ChangeKind)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid change_kind %q (expected add, modify, or delete)", memory.ErrInvalidInput, d.ChangeKind)
 	}
 	if strings.TrimSpace(d.Scope) == "" || strings.TrimSpace(d.TargetRef) == "" || strings.TrimSpace(d.Summary) == "" {
-		return memory.ReflectResponse{}, fmt.Errorf("scope, target_ref, and summary are required for proposal")
+		return memory.ReflectResponse{}, fmt.Errorf("%w: scope, target_ref, and summary are required for proposal", memory.ErrInvalidInput)
 	}
 
 	// #42: Validate attached evidence UP FRONT before creating the proposal

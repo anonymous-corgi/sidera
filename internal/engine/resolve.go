@@ -1378,7 +1378,7 @@ func (e *CoreEngine) resolveMergeMemories(
 
 	newSummary, hasSummary := stringField(prop.Payload, "merged_summary")
 	if strings.TrimSpace(keepID) == "" || (len(supersedeIDs) == 0 && (!hasSummary || strings.TrimSpace(newSummary) == "")) {
-		return memory.ResolveResponse{}, fmt.Errorf("merge_memories proposal %q has no actionable payload (requires keep_id plus supersede_ids or merged_summary)", prop.ProposalID)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: merge_memories proposal %q has no actionable payload (requires keep_id plus supersede_ids or merged_summary)", memory.ErrInvalidInput, prop.ProposalID)
 	}
 
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
@@ -1387,19 +1387,49 @@ func (e *CoreEngine) resolveMergeMemories(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// #84: Verify keep_id exists and is active/candidate before mutating anything.
+	keepMem, err := e.getMemoryByIDTx(ctx, tx, keepID)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if keepMem == nil {
+		return memory.ResolveResponse{}, fmt.Errorf("%w: keep_id memory %q not found", memory.ErrNotFound, keepID)
+	}
+	if keepMem.Status != "active" && keepMem.Status != "candidate" {
+		return memory.ResolveResponse{}, fmt.Errorf("%w: cannot merge into keep_id memory %q with status %q (expected active or candidate)", memory.ErrConflict, keepID, keepMem.Status)
+	}
+
+	// #84: Verify every supersede_id exists and is active/candidate (never re-point already-superseded rows).
+	for _, sid := range supersedeIDs {
+		sm, serr := e.getMemoryByIDTx(ctx, tx, sid)
+		if serr != nil {
+			return memory.ResolveResponse{}, serr
+		}
+		if sm == nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: supersede_id memory %q not found", memory.ErrNotFound, sid)
+		}
+		if sm.Status != "active" && sm.Status != "candidate" {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: cannot supersede memory %q with status %q (expected active or candidate)", memory.ErrConflict, sid, sm.Status)
+		}
+	}
+
 	if hasSummary && strings.TrimSpace(newSummary) != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE memories SET summary = ?, updated_at = ? WHERE id = ?`, newSummary, nowStr, keepID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE memories SET summary = ?, updated_at = ? WHERE id = ? AND status IN ('active', 'candidate')`, newSummary, nowStr, keepID); err != nil {
 			return memory.ResolveResponse{}, err
 		}
 	}
 
 	for _, sid := range supersedeIDs {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE memories SET status = 'superseded', valid_until = ?, superseded_by = ?, updated_at = ?
-			WHERE id = ?`,
+			WHERE id = ? AND status IN ('active', 'candidate')`,
 			nowStr, keepID, nowStr, sid,
-		); err != nil {
+		)
+		if err != nil {
 			return memory.ResolveResponse{}, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: memory %q is no longer active/candidate", memory.ErrConflict, sid)
 		}
 	}
 
@@ -1412,7 +1442,7 @@ func (e *CoreEngine) resolveMergeMemories(
 		return memory.ResolveResponse{}, err
 	}
 	if n, _ := propRes.RowsAffected(); n == 0 {
-		return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q (rev %d) is no longer open (concurrent update)", memory.ErrConflict, prop.ProposalID, prop.PatchRev)
 	}
 
 	if err := e.logAudit(ctx, tx, "proposal.approve_merge", "proposal", prop.ProposalID, actor,
@@ -1504,7 +1534,7 @@ func (e *CoreEngine) resolveFlagSuspect(
 ) (memory.ResolveResponse, error) {
 	archive, ok := prop.Payload["archive"].(bool)
 	if !ok || !archive {
-		return memory.ResolveResponse{}, fmt.Errorf("flag_suspect proposal %q has no actionable payload (set payload.archive=true to archive target memory)", prop.ProposalID)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: flag_suspect proposal %q has no actionable payload (set payload.archive=true to archive target memory)", memory.ErrInvalidInput, prop.ProposalID)
 	}
 
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
@@ -1513,12 +1543,26 @@ func (e *CoreEngine) resolveFlagSuspect(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?`, nowStr, prop.TargetRef)
+	// #84: Only active or candidate memories may be archived via flag_suspect
+	// (never overwrite a superseded memory to archived, which would allow restore
+	// to resurrect a second active copy!).
+	before, err := e.getMemoryByIDTx(ctx, tx, prop.TargetRef)
+	if err != nil {
+		return memory.ResolveResponse{}, err
+	}
+	if before == nil {
+		return memory.ResolveResponse{}, fmt.Errorf("%w: memory %q not found", memory.ErrNotFound, prop.TargetRef)
+	}
+	if before.Status != "active" && before.Status != "candidate" {
+		return memory.ResolveResponse{}, fmt.Errorf("%w: cannot archive memory %q with status %q (expected active or candidate)", memory.ErrConflict, prop.TargetRef, before.Status)
+	}
+
+	res, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND status IN ('active', 'candidate')`, nowStr, prop.TargetRef)
 	if err != nil {
 		return memory.ResolveResponse{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return memory.ResolveResponse{}, fmt.Errorf("memory %q not found", prop.TargetRef)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: memory %q is no longer active/candidate", memory.ErrConflict, prop.TargetRef)
 	}
 	affected := []string{prop.TargetRef}
 
@@ -1531,7 +1575,7 @@ func (e *CoreEngine) resolveFlagSuspect(
 		return memory.ResolveResponse{}, err
 	}
 	if n, _ := propRes.RowsAffected(); n == 0 {
-		return memory.ResolveResponse{}, fmt.Errorf("proposal %q (rev %d) is no longer open (concurrent update)", prop.ProposalID, prop.PatchRev)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q (rev %d) is no longer open (concurrent update)", memory.ErrConflict, prop.ProposalID, prop.PatchRev)
 	}
 
 	if err := e.logAudit(ctx, tx, "proposal.approve_suspect", "proposal", prop.ProposalID, actor, nil, map[string]any{"affected": affected}); err != nil {

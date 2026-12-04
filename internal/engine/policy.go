@@ -108,6 +108,11 @@ func LoadQuorumPolicy(rootAbs, policyPath string) (QuorumPolicy, error) {
 	yamlBytes := extractYAMLOrFrontmatter(raw)
 	var pol QuorumPolicy
 	if len(bytes.TrimSpace(yamlBytes)) > 0 {
+		// #93: Reject case-insensitive duplicate keys in change_kind_floors (e.g. "Delete:" and "delete:")
+		// before normalizePolicy lowercases keys.
+		if dupErr := checkPolicyDuplicateKeys(yamlBytes); dupErr != nil {
+			return QuorumPolicy{}, fmt.Errorf("%w: invalid policy_file %q: %v", memory.ErrInvalidInput, absPath, dupErr)
+		}
 		dec := yaml.NewDecoder(bytes.NewReader(yamlBytes))
 		dec.KnownFields(true)
 		if err := dec.Decode(&pol); err != nil && !errors.Is(err, io.EOF) {
@@ -119,6 +124,32 @@ func LoadQuorumPolicy(rootAbs, policyPath string) (QuorumPolicy, error) {
 		return QuorumPolicy{}, fmt.Errorf("%w: invalid policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
 	}
 	return pol, nil
+}
+
+func checkPolicyDuplicateKeys(yamlBytes []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(yamlBytes, &doc); err != nil {
+		return nil // let strict decoder report syntax errors
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "change_kind_floors" && root.Content[i+1].Kind == yaml.MappingNode {
+			seen := make(map[string]string)
+			m := root.Content[i+1]
+			for j := 0; j+1 < len(m.Content); j += 2 {
+				rawKey := m.Content[j].Value
+				normKey := strings.ToLower(strings.TrimSpace(rawKey))
+				if prev, exists := seen[normKey]; exists {
+					return fmt.Errorf("duplicate change_kind_floors key %q (case-insensitive collision with %q at line %d)", rawKey, prev, m.Content[j].Line)
+				}
+				seen[normKey] = rawKey
+			}
+		}
+	}
+	return nil
 }
 
 func extractYAMLOrFrontmatter(raw []byte) []byte {

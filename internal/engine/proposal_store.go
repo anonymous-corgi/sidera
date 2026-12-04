@@ -1455,16 +1455,18 @@ func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Prop
 	payload := map[string]any{
 		"source_file": path,
 	}
-	// #47: Parse structured non-patch payload section if present.
+	// #47 + #94: Parse structured non-patch payload section if present, surfacing
+	// malformed JSON as a parse error instead of silently dropping it.
 	if extraBlock := extractFirstFencedBlock(payloadSec); strings.TrimSpace(extraBlock) != "" {
 		var extra map[string]any
-		if uerr := json.Unmarshal([]byte(extraBlock), &extra); uerr == nil {
-			for k, v := range extra {
-				if k == "source_file" || strings.HasPrefix(k, "_") {
-					continue
-				}
-				payload[k] = v
+		if uerr := json.Unmarshal([]byte(extraBlock), &extra); uerr != nil {
+			return memory.Proposal{}, markdownParseError{fmt.Errorf("invalid JSON in ## Payload section: %w", uerr)}
+		}
+		for k, v := range extra {
+			if k == "source_file" || strings.HasPrefix(k, "_") {
+				continue
 			}
+			payload[k] = v
 		}
 	}
 	if patchText != "" {

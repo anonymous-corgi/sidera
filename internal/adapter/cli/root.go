@@ -381,7 +381,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// discover
 	// -----------------------------------------------------------------------
-	var discPresat, discExcludes []string
+	var discPresat, discExcludes, discIgnores []string
 	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discRetireRootID, discPromoPolicy, discPolicyFile, discActor string
 	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks, discForce bool
 	var discMaxDepth int
@@ -389,7 +389,9 @@ func NewRootCmd() *cobra.Command {
 		Use:   "discover",
 		Short: "Presaturate roots, recompute links/families, check filesystem drift, sync Markdown proposals, retire runtime roots, or curate targets",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			// #67: Reject mutually exclusive modes and no-op flag combinations.
+			// #67 + #89: Reject mutually exclusive modes and no-op flag combinations;
+			// combine separate --exclude and --ignore slices without clobbering.
+			allExcludes := append(append([]string{}, discExcludes...), discIgnores...)
 			modeCount := 0
 			if discSyncProposals {
 				modeCount++
@@ -417,6 +419,9 @@ func NewRootCmd() *cobra.Command {
 			}
 			if !discSyncProposals && discPropDir != "" {
 				return fmt.Errorf("%w: --proposal-store-dir is only valid with --sync-proposals", memory.ErrInvalidInput)
+			}
+			if len(allExcludes) > 0 && (discSyncProposals || discRecomputeRanks || discRetireRootID != "") {
+				return fmt.Errorf("%w: --exclude/--ignore is only valid with presaturate, --check-drift, or --register-root", memory.ErrInvalidInput)
 			}
 
 			eng, cfg, err := openEngine(cmd.Context())
@@ -449,7 +454,7 @@ func NewRootCmd() *cobra.Command {
 					DefaultRole:     discRole,
 					PromotionPolicy: discPromoPolicy,
 					PolicyFile:      discPolicyFile,
-					ExcludePaths:    discExcludes,
+					ExcludePaths:    allExcludes,
 				}
 			case discCheckDrift:
 				req.Mode = "check_drift"
@@ -458,14 +463,14 @@ func NewRootCmd() *cobra.Command {
 				req.IncludeUntracked = discUntracked
 				req.ManifestPath = discManifest
 				req.MaxDepth = discMaxDepth
-				req.IgnoreGlobs = discExcludes
+				req.IgnoreGlobs = allExcludes
 			default:
 				req.Mode = "presaturate"
 				req.RootPaths = discPresat
 				req.AccessMode = discAccessMode
 				req.Role = discRole
 				req.MaxDepth = discMaxDepth
-				req.IgnoreGlobs = discExcludes
+				req.IgnoreGlobs = allExcludes
 				req.Force = discForce
 			}
 
@@ -492,7 +497,7 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().StringVar(&discRootID, "root-id", "", "Root ID for --register-root or --check-drift")
 	discoverCmd.Flags().StringVar(&discScope, "scope", "", "Filter drift check by scope")
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "exclude", nil, "Relative path prefixes or /** globs to exclude (for presaturate, check-drift, or register-root)")
-	discoverCmd.Flags().StringSliceVar(&discExcludes, "ignore", nil, "Alias for --exclude")
+	discoverCmd.Flags().StringSliceVar(&discIgnores, "ignore", nil, "Alias for --exclude (combines with --exclude)")
 	discoverCmd.Flags().IntVar(&discMaxDepth, "max-depth", 5, "Max recursion depth")
 	discoverCmd.Flags().BoolVar(&discForce, "force", false, "Allow bulk mark-missing during presaturate even when a root is empty or >50% of targets disappear")
 	discoverCmd.Flags().StringVar(&discActor, "actor", "", "Caller identity for audit trail (defaults to $SIDERA_ACTOR or cli)")

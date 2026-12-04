@@ -26,10 +26,33 @@ var networkFSMagics = map[uint64]string{
 	0x65735543: "fusectl",
 }
 
+// resolveSymlinksEvenDangling resolves symlink chains on dbPath even when the
+// final target does not exist yet (e.g. a dangling symlink pointing onto a
+// network/FUSE mount on first open, #63).
+func resolveSymlinksEvenDangling(p string) string {
+	cur := filepath.Clean(p)
+	for hop := 0; hop < 16; hop++ {
+		fi, err := os.Lstat(cur)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			break
+		}
+		link, rerr := os.Readlink(cur)
+		if rerr != nil {
+			break
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(cur), link)
+		}
+		cur = filepath.Clean(link)
+	}
+	return cur
+}
+
 // CheckLocalDisk verifies that dbPath does not reside on a network or FUSE
 // filesystem where SQLite WAL locking is unsafe.
 func CheckLocalDisk(dbPath string) error {
-	dir := filepath.Dir(dbPath)
+	resolvedTarget := resolveSymlinksEvenDangling(dbPath)
+	dir := filepath.Dir(resolvedTarget)
 	// Walk upward to the nearest existing directory so the check works even
 	// before parent directories are created.
 	probe := dir
@@ -42,6 +65,9 @@ func CheckLocalDisk(dbPath string) error {
 			break
 		}
 		probe = parent
+	}
+	if realProbe, err := filepath.EvalSymlinks(probe); err == nil {
+		probe = realProbe
 	}
 
 	var st unix.Statfs_t
@@ -60,8 +86,26 @@ func CheckLocalDisk(dbPath string) error {
 
 // IsNetworkFS reports whether path resides on a detected network/FUSE filesystem.
 func IsNetworkFS(path string) (bool, string) {
+	resolved := resolveSymlinksEvenDangling(path)
+	probe := resolved
+	if _, err := os.Stat(probe); err != nil {
+		probe = filepath.Dir(resolved)
+		for {
+			if _, serr := os.Stat(probe); serr == nil {
+				break
+			}
+			parent := filepath.Dir(probe)
+			if parent == probe {
+				break
+			}
+			probe = parent
+		}
+	}
+	if realProbe, err := filepath.EvalSymlinks(probe); err == nil {
+		probe = realProbe
+	}
 	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil {
+	if err := unix.Statfs(probe, &st); err != nil {
 		return false, ""
 	}
 	name, ok := networkFSMagics[uint64(st.Type)]

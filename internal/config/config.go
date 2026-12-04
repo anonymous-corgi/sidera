@@ -96,30 +96,64 @@ type LifecycleConfig struct {
 	decayLambdaSet    bool
 }
 
-// UnmarshalYAML preserves strict KnownFields validation while distinguishing
-// an explicitly configured decay_lambda: 0 from an omitted field (#72).
+// UnmarshalYAML preserves strict KnownFields validation with original YAML line
+// numbers and type name ("config.LifecycleConfig", #91) while distinguishing an
+// explicitly configured decay_lambda: 0 from an omitted field (#72).
 func (l *LifecycleConfig) UnmarshalYAML(value *yaml.Node) error {
-	explicitZeroCheck := false
-	if value.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(value.Content); i += 2 {
-			if value.Content[i].Value == "decay_lambda" {
-				explicitZeroCheck = true
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("yaml: line %d: cannot unmarshal %s into config.LifecycleConfig", value.Line, value.ShortTag())
+	}
+	var out LifecycleConfig
+	var errs []string
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		kNode := value.Content[i]
+		vNode := value.Content[i+1]
+		switch kNode.Value {
+		case "episodic_ttl_days":
+			if err := vNode.Decode(&out.EpisodicTTLDays); err != nil {
+				return err
 			}
+		case "candidate_ttl_days":
+			if err := vNode.Decode(&out.CandidateTTLDays); err != nil {
+				return err
+			}
+		case "decay_lambda":
+			if err := vNode.Decode(&out.DecayLambda); err != nil {
+				return err
+			}
+			out.decayLambdaSet = true
+		case "candidate_promote_hits":
+			if err := vNode.Decode(&out.CandidatePromoteHits); err != nil {
+				return err
+			}
+		case "promotion_hit_threshold":
+			if err := vNode.Decode(&out.PromotionHitThreshold); err != nil {
+				return err
+			}
+		case "source_dormant_days":
+			if err := vNode.Decode(&out.SourceDormantDays); err != nil {
+				return err
+			}
+		case "override_suspect_threshold":
+			if err := vNode.Decode(&out.OverrideSuspectThresh); err != nil {
+				return err
+			}
+		case "quorum_live_apply":
+			if err := vNode.Decode(&out.QuorumLiveApply); err != nil {
+				return err
+			}
+		case "guardian_live_apply":
+			if err := vNode.Decode(&out.GuardianLiveApply); err != nil {
+				return err
+			}
+		default:
+			errs = append(errs, fmt.Sprintf("  line %d: field %s not found in type config.LifecycleConfig", kNode.Line, kNode.Value))
 		}
 	}
-	raw, err := yaml.Marshal(value)
-	if err != nil {
-		return err
+	if len(errs) > 0 {
+		return fmt.Errorf("yaml: unmarshal errors:\n%s", strings.Join(errs, "\n"))
 	}
-	type plain LifecycleConfig
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	var p plain
-	if err := dec.Decode(&p); err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	*l = LifecycleConfig(p)
-	l.decayLambdaSet = explicitZeroCheck
+	*l = out
 	return nil
 }
 
