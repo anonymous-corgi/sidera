@@ -748,6 +748,25 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		for id := range likeMatchedTerms {
 			allCandIDs[id] = struct{}{}
 		}
+		// #147b: Direct filename/path lookup when query names a file with extension
+		// (e.g. "deploy.md") so exact-filename queries never miss or drop past LIMIT 200.
+		for _, fn := range extractFilenameQueries(req.Query) {
+			likeSuffix := "%/" + escapeSQLLike(fn)
+			qArgs := append([]any{fn, likeSuffix}, scArgs...)
+			rows, err := e.handles.RO.QueryContext(ctx, `
+				SELECT t.target_id FROM knowledge_targets t
+				WHERE t.status = 'active' AND (LOWER(t.rel_path) = ? OR LOWER(t.rel_path) LIKE ? ESCAPE '\')`+extraFilter+`
+				LIMIT 50`, qArgs...)
+			if err == nil {
+				for rows.Next() {
+					var id string
+					if rows.Scan(&id) == nil {
+						allCandIDs[id] = struct{}{}
+					}
+				}
+				rows.Close()
+			}
+		}
 		if len(allCandIDs) == 0 {
 			return nil, nil
 		}
@@ -786,16 +805,17 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 
 	queryGroups := decomposeQueryGroups(req.Query)
 	type scoredTarget struct {
-		target        memory.TargetSummary
-		indexedLower  string
-		titleLower    string
-		indexedLatin  map[string]struct{}
-		titleLatin    map[string]struct{}
-		baseRel       float64
-		coverage      float64
-		relevance     float64
-		scopeBoost    float64
-		explicit      bool
+		target       memory.TargetSummary
+		indexedLower string
+		titleLower   string
+		indexedLatin map[string]struct{}
+		titleLatin   map[string]struct{}
+		baseRel      float64
+		coverage     float64
+		relevance    float64
+		scopeBoost   float64
+		explicit     bool
+		exactFile    bool
 	}
 	var cands []scoredTarget
 
@@ -825,6 +845,7 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		titleLower := ""
 		var indexedLatin, titleLatin map[string]struct{}
 		explicit := false
+		exactFile := false
 		if hasQuery {
 			indexedLower = strings.ToLower(strings.Join([]string{
 				t.Title, aliasesJSON, tagsJSON, headingsText, t.EnrichedSummary, t.Summary, bodyExcerpt, t.RelPath,
@@ -833,6 +854,7 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 			indexedLatin = extractLatinTokenSet(indexedLower)
 			titleLatin = extractLatinTokenSet(titleLower)
 			explicit = queryExplicitlyTargetsDoc(req.Query, t.RelPath, t.Title)
+			exactFile = queryExplicitlyNamesPath(req.Query, t.RelPath)
 		}
 		cands = append(cands, scoredTarget{
 			target:       t,
@@ -842,6 +864,7 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 			titleLatin:   titleLatin,
 			scopeBoost:   boost,
 			explicit:     explicit,
+			exactFile:    exactFile,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -927,6 +950,20 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 			cands[i].baseRel = br
 			cands[i].coverage = cov
 			cands[i].relevance = br * (0.20 + 0.55*cov + 0.25*titleCov)
+			// #147b: When query explicitly names this document's exact path or
+			// filename (e.g. "deploy.md"), guarantee strong relevance so it ranks Top-1.
+			if cands[i].exactFile {
+				if cands[i].baseRel < 0.95 {
+					cands[i].baseRel = 0.95
+				}
+				if cands[i].coverage < 1.0 {
+					cands[i].coverage = 1.0
+				}
+				if cands[i].relevance < 1.0 {
+					cands[i].relevance = 1.0
+				}
+				cands[i].relevance *= 2.5
+			}
 		}
 	} else {
 		for i := range cands {
@@ -1010,11 +1047,9 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 
 	for _, c := range cands {
 		t := c.target
-		// #122: Honor IncludeSuperseded — hide explicitly superseded targets by
-		// default unless caller passed IncludeSuperseded=true or explicitly queried it.
-		if !req.IncludeSuperseded && t.CanonicalStatus == "superseded" && !c.explicit {
-			continue
-		}
+		// #144: Score superseded targets normally (with ×0.25 demotion) and defer
+		// hiding until after grouping so a superseded doc is hidden ONLY when its
+		// live successor is actually present in the same result set!
 
 		rolePrior := targetRolePrior(t.Role, t.KnowledgeKind)
 		canonPrior := 1.0
@@ -1115,18 +1150,21 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		parent, hasParent := scoredMap[t.ParentSkillKey]
 		if !hasParent {
 			loaded, err := e.getTargetByKey(ctx, t.ParentSkillKey)
-			if err != nil || loaded.Status != "active" {
+			if err != nil {
 				continue
 			}
-			if !req.IncludeArchived && loaded.CanonicalStatus == "archived" {
-				continue
-			}
-			if !req.IncludeSuperseded && loaded.CanonicalStatus == "superseded" {
+			// #146: Propagate inactive/archived parent filtering to bundled sub-assets
+			// so sub-assets of an archived skill never come back on their own!
+			if loaded.Status != "active" || (!req.IncludeArchived && loaded.CanonicalStatus == "archived") {
+				collapsed[tk] = true
 				continue
 			}
 			if ok, _ := scopeMatches(loaded.Scope, req.Scope); !ok {
 				continue
 			}
+			// #146: For active or superseded parent skills, collapse the sub-asset into
+			// the parent with the parent's own demotion (×0.25 if superseded); the
+			// post-grouping #144/#116 passes then hide or cap it below its successor!
 			parentDem := computeTargetDemotion(loaded, false)
 			lifted := t.Score * 0.95 * parentDem
 			parent = loaded
@@ -1157,6 +1195,44 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		parent.MatchedSubassets = append(parent.MatchedSubassets, t.RelPath)
 		scoredMap[t.ParentSkillKey] = parent
 		collapsed[tk] = true
+	}
+
+	// #122 + #144 + #146: Hide curated `superseded` targets by default ONLY when
+	// a live (active, non-archived, non-superseded) successor is present in this
+	// result set. When the successor is missing/archived/out-of-query, keep the
+	// doc with its ×0.25 demotion and superseded_by pointer intact!
+	if !req.IncludeSuperseded {
+		hasLiveSuccessorInSet := func(startKey string) bool {
+			visited := map[string]bool{startKey: true}
+			cur := scoredMap[startKey].SupersededBy
+			for hop := 0; hop < 8 && cur != ""; hop++ {
+				if visited[cur] {
+					return false
+				}
+				visited[cur] = true
+				succ, ok := scoredMap[cur]
+				if !ok {
+					return false
+				}
+				if !collapsed[cur] && succ.Status == "active" && succ.CanonicalStatus != "archived" && succ.CanonicalStatus != "superseded" {
+					return true
+				}
+				cur = succ.SupersededBy
+			}
+			return false
+		}
+		var toHide []string
+		for tk, t := range scoredMap {
+			if collapsed[tk] || explicitMap[tk] || t.CanonicalStatus != "superseded" {
+				continue
+			}
+			if hasLiveSuccessorInSet(tk) {
+				toHide = append(toHide, tk)
+			}
+		}
+		for _, tk := range toHide {
+			collapsed[tk] = true
+		}
 	}
 
 	// #116: Post-scoring invariant — a superseded doc (when not explicitly queried)

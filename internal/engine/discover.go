@@ -1116,6 +1116,15 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	if curPath != "" {
 		respMeta["curation_file"] = curPath
 	}
+	// #144: Warn when --superseded-by names no active live target.
+	if hasCuration && strings.TrimSpace(req.SupersededBy) != "" {
+		sb := strings.TrimSpace(req.SupersededBy)
+		if succ, serr := e.getTargetByKey(ctx, sb); serr != nil || succ.Status != "active" {
+			respMeta["warning"] = fmt.Sprintf("superseded_by %q does not match any active indexed target", sb)
+		} else if succ.CanonicalStatus == "archived" || succ.CanonicalStatus == "superseded" {
+			respMeta["warning"] = fmt.Sprintf("superseded_by %q points to a target with canonical_status=%q", sb, succ.CanonicalStatus)
+		}
+	}
 	return memory.DiscoverResponse{
 		Status:       "ok",
 		IndexedCount: 1,

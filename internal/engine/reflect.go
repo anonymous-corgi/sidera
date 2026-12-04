@@ -1043,16 +1043,18 @@ func (e *CoreEngine) findCurationAnomalies(ctx context.Context) ([]memory.Curati
 		}}, err
 	}
 	activeKeys := make(map[string]bool)
+	activeCanon := make(map[string]string)
 	supByMap := make(map[string]string)
 
-	rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_key, superseded_by FROM knowledge_targets WHERE status = 'active'`)
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT target_key, canonical_status, superseded_by FROM knowledge_targets WHERE status = 'active'`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var tk, sb string
-		if err := rows.Scan(&tk, &sb); err == nil {
+		var tk, cs, sb string
+		if err := rows.Scan(&tk, &cs, &sb); err == nil {
 			activeKeys[tk] = true
+			activeCanon[tk] = cs
 			if sb != "" {
 				supByMap[tk] = sb
 			}
@@ -1076,6 +1078,13 @@ func (e *CoreEngine) findCurationAnomalies(ctx context.Context) ([]memory.Curati
 				Kind:      "dangling_superseded_by",
 				TargetKey: tk,
 				Detail:    fmt.Sprintf("superseded_by points to %q which is not an active target", sb),
+			})
+		} else if activeCanon[sb] == "archived" || activeCanon[sb] == "superseded" {
+			// #144: Flag archived or already-superseded successors as dangling!
+			out = append(out, memory.CurationAnomaly{
+				Kind:      "dangling_superseded_by",
+				TargetKey: tk,
+				Detail:    fmt.Sprintf("superseded_by points to %q whose canonical_status is %q", sb, activeCanon[sb]),
 			})
 		}
 	}

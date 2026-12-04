@@ -66,10 +66,43 @@ func splitCJKSubruns(cjkToken string) []string {
 	return out
 }
 
+// stripFilenameExtensions replaces filename tokens like "deploy.md" with their
+// stem ("deploy") for FTS/coverage tokenization (#147b), so the bare extension
+// ("md", "yaml") does not match every file of that type in the corpus.
+func stripFilenameExtensions(q string) string {
+	return filenameTokenRe.ReplaceAllStringFunc(q, func(tok string) string {
+		ext := filepath.Ext(tok)
+		stem := strings.TrimSuffix(tok, ext)
+		if stem == "" {
+			return tok
+		}
+		return stem
+	})
+}
+
+// extractFilenameQueries returns deduplicated lowercase filename tokens with
+// extensions (e.g. "deploy.md", "docs/deploy.md") present in q (#147b).
+func extractFilenameQueries(q string) []string {
+	matches := filenameTokenRe.FindAllString(q, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		lm := strings.ToLower(strings.TrimSpace(m))
+		if lm != "" && !seen[lm] {
+			seen[lm] = true
+			out = append(out, lm)
+		}
+	}
+	return out
+}
+
 // buildUnicode61Query converts arbitrary user text into a safe FTS5 unicode61
 // MATCH expression where each word token is quoted and joined with OR.
 func buildUnicode61Query(q string) string {
-	tokens := extractSearchTokens(q)
+	tokens := extractSearchTokens(stripFilenameExtensions(q))
 	if len(tokens) == 0 {
 		return ""
 	}
@@ -88,8 +121,12 @@ func buildUnicode61Query(q string) string {
 	for _, tok := range tokens {
 		add(tok)
 		if containsCJK(tok) {
-			for _, sub := range splitCJKSubruns(tok) {
-				add(sub)
+			if utf8.RuneCountInString(tok) >= 3 {
+				for _, sub := range splitCJKSubruns(tok) {
+					if utf8.RuneCountInString(sub) >= 2 {
+						add(sub)
+					}
+				}
 			}
 		}
 	}
@@ -101,7 +138,7 @@ func buildUnicode61Query(q string) string {
 // decomposed into overlapping 3-grams over particle-split subruns (Opus P1 #8)
 // so queries like "咖啡豆的偏好" match "咖啡选豆偏好画像".
 func buildTrigramQuery(q string) string {
-	tokens := extractSearchTokens(q)
+	tokens := extractSearchTokens(stripFilenameExtensions(q))
 	seen := make(map[string]struct{})
 	var quoted []string
 	add := func(t string) {
@@ -143,8 +180,11 @@ func buildTrigramQuery(q string) string {
 
 // extractShortTerms returns CJK 1–2 rune terms AND overlapping 2-grams from
 // longer CJK subruns (Opus P1 #8) for safe parameterized LIKE matching.
+// #121 + #147: Keep standalone 1-rune non-stop CJK tokens (e.g. "Go 锁") on the
+// LIKE path, but NEVER cut a 2-rune CJK word like "用法" down to a lone noisy
+// rune ("法") — keep the intact 2-rune word instead.
 func extractShortTerms(q string) []string {
-	tokens := extractSearchTokens(q)
+	tokens := extractSearchTokens(stripFilenameExtensions(q))
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(t string) {
@@ -161,15 +201,23 @@ func extractShortTerms(q string) []string {
 		if !containsCJK(tok) {
 			continue
 		}
+		tokRunes := []rune(tok)
+		if len(tokRunes) == 1 {
+			if !cjkStopRunes[tokRunes[0]] {
+				add(tok)
+			}
+			continue
+		}
+		if len(tokRunes) == 2 {
+			add(tok)
+			continue
+		}
 		for _, sub := range splitCJKSubruns(tok) {
 			runes := []rune(sub)
-			if len(runes) == 1 {
-				// #121: Keep non-stop single-rune CJK content chars even in mixed
-				// multi-token queries (e.g. "Go 锁") so they stay on the LIKE path.
-				if !cjkStopRunes[runes[0]] {
-					add(sub)
-				}
-			} else if len(runes) == 2 {
+			if len(runes) < 2 {
+				continue
+			}
+			if len(runes) == 2 {
 				add(sub)
 			} else {
 				limit := len(runes) - 1
@@ -251,15 +299,43 @@ type queryTokenGroup struct {
 }
 
 func decomposeQueryGroups(q string) []queryTokenGroup {
-	tokens := extractSearchTokens(q)
+	tokens := extractSearchTokens(stripFilenameExtensions(q))
 	var groups []queryTokenGroup
 	for _, tok := range tokens {
 		if !containsCJK(tok) {
-			groups = append(groups, queryTokenGroup{IsCJK: false, Units: []string{tok}})
+			if strings.Contains(tok, "_") {
+				units := []string{tok}
+				seen := map[string]bool{tok: true}
+				for _, part := range strings.Split(tok, "_") {
+					if part != "" && !seen[part] {
+						seen[part] = true
+						units = append(units, part)
+					}
+				}
+				groups = append(groups, queryTokenGroup{IsCJK: false, Units: units})
+			} else {
+				groups = append(groups, queryTokenGroup{IsCJK: false, Units: []string{tok}})
+			}
 			continue
 		}
-		for _, sub := range splitCJKSubruns(tok) {
+		tokRunes := []rune(tok)
+		if len(tokRunes) <= 2 {
+			groups = append(groups, queryTokenGroup{IsCJK: true, Units: []string{tok}})
+			continue
+		}
+		subs := splitCJKSubruns(tok)
+		hasMulti := false
+		for _, sub := range subs {
+			if utf8.RuneCountInString(sub) >= 2 {
+				hasMulti = true
+				break
+			}
+		}
+		for _, sub := range subs {
 			runes := []rune(sub)
+			if len(runes) == 1 && hasMulti {
+				continue
+			}
 			if len(runes) <= 2 {
 				groups = append(groups, queryTokenGroup{IsCJK: true, Units: []string{sub}})
 				continue
@@ -294,11 +370,21 @@ func matchQueryUnit(u string, isCJK bool, docLower string, docLatinTokens map[st
 	return strings.Contains(docLower, u)
 }
 
+// extractLatinTokenSet extracts Latin/digit tokens from text matching unicode61
+// tokenization (#145): splits snake_case identifiers on '_' AND keeps the joined
+// form so both "busy timeout" and "busy_timeout" get full coverage.
 func extractLatinTokenSet(text string) map[string]struct{} {
 	set := make(map[string]struct{})
 	for _, tok := range extractSearchTokens(text) {
 		if !containsCJK(tok) {
 			set[tok] = struct{}{}
+			if strings.Contains(tok, "_") {
+				for _, part := range strings.Split(tok, "_") {
+					if part != "" {
+						set[part] = struct{}{}
+					}
+				}
+			}
 		}
 	}
 	return set
@@ -373,11 +459,9 @@ func containsBoundedFilename(haystack, needle string) bool {
 	}
 }
 
-// queryExplicitlyTargetsDoc reports whether query explicitly asks for this
-// specific versioned/draft document (Opus N3, hardened by #117): returns true
-// ONLY on an explicit relative path, exact bounded filename with extension, or
-// an explicit non-master version/status marker (v1, v2, draft, old, archive).
-func queryExplicitlyTargetsDoc(query, relPath, title string) bool {
+// queryExplicitlyNamesPath reports whether query names this document's exact
+// relative path or bounded filename with extension (e.g. "deploy.md", #147b).
+func queryExplicitlyNamesPath(query, relPath string) bool {
 	ql := strings.ToLower(strings.TrimSpace(query))
 	if ql == "" {
 		return false
@@ -387,7 +471,19 @@ func queryExplicitlyTargetsDoc(query, relPath, title string) bool {
 		return true
 	}
 	base := strings.ToLower(filepath.Base(normRel))
-	if strings.Contains(base, ".") && containsBoundedFilename(ql, base) {
+	return strings.Contains(base, ".") && containsBoundedFilename(ql, base)
+}
+
+// queryExplicitlyTargetsDoc reports whether query explicitly asks for this
+// specific versioned/draft document (Opus N3, hardened by #117): returns true
+// ONLY on an explicit relative path, exact bounded filename with extension, or
+// an explicit non-master version/status marker (v1, v2, draft, old, archive).
+func queryExplicitlyTargetsDoc(query, relPath, title string) bool {
+	ql := strings.ToLower(strings.TrimSpace(query))
+	if ql == "" {
+		return false
+	}
+	if queryExplicitlyNamesPath(ql, relPath) {
 		return true
 	}
 	info := computeVersionFamily(relPath)
