@@ -1,0 +1,69 @@
+# Sidera Guardian Governance Policy — ai-space (Shared Cross-Model Knowledge Space)
+# Default-deny is enforced in Go on promotion_policy: guardian roots:
+# unmatched paths are REFUSED even if the proposer declares a risk_class.
+rolling_window_days: 30
+objection_timeout_days: 14
+max_diff_lines_default: 300
+
+risk_classes:
+  doc_update:
+    quorum: 1
+    require_verified: 0
+    max_diff_lines: 300
+    max_added_lines: 250
+    max_removed_lines: 150
+  skill_update:
+    quorum: 1
+    require_verified: 0
+    max_diff_lines: 250
+    max_added_lines: 200
+    max_removed_lines: 100
+  fact_fix:
+    quorum: 1
+    require_verified: 0
+    max_diff_lines: 120
+  pitfall:
+    quorum: 1
+    require_verified: 0
+    max_diff_lines: 150
+  delete:
+    human_only: true
+    max_diff_lines: 1000
+
+change_kind_floors:
+  delete: delete
+
+path_rules:
+  # Tier 2 — Strictly human-approved + self-governance wall (Guardian blocked in code)
+  - glob: "rules/**"
+    protected: true
+  - glob: "standards/**"
+    protected: true
+  - glob: "**/space-charter.md"
+    protected: true
+  - glob: "rules/sidera-memory.md"
+    protected: true
+  - glob: "skills/sidera-maintenance/**"
+    protected: true
+  - glob: "sidera/**"
+    protected: true
+  - glob: "**/guardian-policy*.yaml"
+    protected: true
+  - glob: "**/memory.yaml"
+    protected: true
+  - glob: "**/curation.yaml"
+    protected: true
+  - glob: "INDEX.md"
+    protected: true
+
+  # Tier 1 — Explicitly allow-listed ai-space docs/domains/skills (Guardian review + snapshot)
+  - glob: "skills/**"
+    risk_class: skill_update
+  - glob: "domains/**"
+    risk_class: doc_update
+  - glob: "documents/**"
+    risk_class: doc_update
+  - glob: "projects/**"
+    risk_class: doc_update
+  - glob: "chatgpt/**"
+    risk_class: doc_update

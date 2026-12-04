@@ -1,0 +1,58 @@
+# Sidera Guardian Governance Policy — agentic-local (Local Workspace)
+# Default-deny is enforced in Go on promotion_policy: guardian roots.
+# CRITICAL: projects/** on agentic-local contains live source-code repos (incl. sidera itself)
+# and is BOTH excluded via root exclude_paths AND explicitly protected here.
+rolling_window_days: 30
+objection_timeout_days: 14
+max_diff_lines_default: 250
+
+risk_classes:
+  doc_update:
+    quorum: 1
+    require_verified: 0
+    max_diff_lines: 250
+    max_added_lines: 200
+    max_removed_lines: 100
+  skill_update:
+    quorum: 1
+    require_verified: 0
+    max_diff_lines: 200
+    max_added_lines: 150
+    max_removed_lines: 80
+  fact_fix:
+    quorum: 1
+    require_verified: 0
+    max_diff_lines: 100
+  delete:
+    human_only: true
+    max_diff_lines: 1000
+
+change_kind_floors:
+  delete: delete
+
+path_rules:
+  # Tier 2 — Strictly human-approved + self-governance + local code-repo wall
+  - glob: "rules/**"
+    protected: true
+  - glob: "rules/sidera-memory.md"
+    protected: true
+  - glob: "INDEX.md"
+    protected: true
+  - glob: "sidera/**"
+    protected: true
+  - glob: "projects/**"
+    protected: true
+  - glob: "skills/sidera-maintenance/**"
+    protected: true
+  - glob: "**/guardian-policy*.yaml"
+    protected: true
+  - glob: "**/memory.yaml"
+    protected: true
+  - glob: "**/curation.yaml"
+    protected: true
+
+  # Tier 1 — Narrowly allow-listed non-maintenance local skills & prompt templates only
+  - glob: "skills/**"
+    risk_class: skill_update
+  - glob: "llm-context/**"
+    risk_class: doc_update

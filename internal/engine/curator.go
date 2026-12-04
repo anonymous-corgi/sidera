@@ -313,6 +313,12 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Reason = err.Error()
 		return out, ""
 	}
+	if xerr := e.checkRootWriteExclusion(root, relPath, confined, false); xerr != nil {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{fmt.Sprintf("excluded_path: %v", xerr)}
+		out.Reason = xerr.Error()
+		return out, ""
+	}
 	targetKey := root.RootID + ":" + relPath
 	var curBytes []byte
 	var existed bool

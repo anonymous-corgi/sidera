@@ -80,6 +80,16 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 	}
 	nowStr := e.nowRFC3339()
 
+	// Opus B3: Code-enforced Tier 2 hard wall — a guardian actor is strictly
+	// forbidden from passing allow_protected / --allow-protected.
+	if decision == "approve" && req.AllowProtected && isGuardianActor(actor) {
+		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
+			map[string]any{"status": prop.Status, "target_ref": prop.TargetRef},
+			map[string]any{"reason": "guardian actor forbidden from allow_protected"},
+		)
+		return memory.ResolveResponse{}, fmt.Errorf("refusing allow_protected for guardian actor %q: Tier 2 protected/human_only paths require human approval", actor)
+	}
+
 	if decision == "reject" {
 		res, err := e.handles.RW.ExecContext(ctx, `
 			UPDATE proposals SET status = 'rejected', resolved_at = ?, resolved_by = ?, resolution_note = ?
@@ -151,6 +161,18 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, err
 	}
 
+	// P0-a: Hard-refuse writes to any path excluded by root.ExcludePaths or Sidera's
+	// own control plane (DB files, memory.yaml, curation.yaml, proposal_store, and
+	// policy_file for non-human/guardian actors).
+	blockPolicy := isGuardianActor(actor) || !req.AllowProtected
+	if xerr := e.checkRootWriteExclusion(root, relPath, confined, blockPolicy); xerr != nil {
+		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, actor,
+			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath},
+			map[string]any{"reason": xerr.Error()},
+		)
+		return memory.ResolveResponse{}, xerr
+	}
+
 	// Read current target bytes up front so quorum policy checks (including
 	// hunkless delete line counting #29) and apply share a consistent view.
 	curBytes, rerr := os.ReadFile(confined)
@@ -182,15 +204,34 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		pd = &ParsedDiff{IsDelete: true}
 	}
 
-	// On quorum roots, single-proposal approve MUST enforce the root's policy,
-	// deterministic lint, hunkless-delete line counts, and protected/human_only guard (#20, #29, #30).
-	if root.PromotionPolicy == "quorum" {
+	// On guardian roots, prevent self-approval (Opus #13): an actor cannot approve
+	// its own proposal, and a guardian actor cannot approve proposals authored by guardian*.
+	if root.PromotionPolicy == "guardian" && prop.CreatedBy != "" {
+		if strings.EqualFold(strings.TrimSpace(prop.CreatedBy), strings.TrimSpace(actor)) ||
+			(isGuardianActor(prop.CreatedBy) && isGuardianActor(actor)) {
+			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_self_approval", "proposal", prop.ProposalID, actor,
+				map[string]any{"created_by": prop.CreatedBy, "target_ref": prop.TargetRef},
+				map[string]any{"reason": "self-approval forbidden on guardian root"},
+			)
+			return memory.ResolveResponse{}, fmt.Errorf("refusing self-approval on guardian root: actor %q cannot approve proposal %q authored by %q", actor, prop.ProposalID, prop.CreatedBy)
+		}
+	}
+
+	// On quorum and guardian roots (or any root declaring a policy_file), enforce
+	// declarative path_rules (default-deny on guardian roots, P0-b), protected/human_only
+	// guard, deterministic lint, and base_sha.
+	if root.PromotionPolicy == "quorum" || root.PromotionPolicy == "guardian" || root.PolicyFile != "" {
 		pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
 		if perr != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("load quorum policy for root %q: %w", root.RootID, perr)
+			return memory.ResolveResponse{}, fmt.Errorf("load policy for root %q: %w", root.RootID, perr)
 		}
-		rule, rerr := pol.ResolveRuleForChange(relPath, prop.RiskClass, effectiveKind)
+		defaultDeny := root.PromotionPolicy == "guardian"
+		rule, rerr := pol.ResolveRuleForChangeStrict(relPath, prop.RiskClass, effectiveKind, defaultDeny)
 		if rerr != nil {
+			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_policy", "proposal", prop.ProposalID, actor,
+				map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "risk_class": prop.RiskClass},
+				map[string]any{"reason": rerr.Error()},
+			)
 			return memory.ResolveResponse{}, rerr
 		}
 		if (rule.Protected || rule.HumanOnly) && !req.AllowProtected {
@@ -198,30 +239,42 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			if rule.Protected {
 				kindLabel = fmt.Sprintf("protected path %q", relPath)
 			}
+			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
+				map[string]any{"target_ref": prop.TargetRef, "change_kind": effectiveKind},
+				map[string]any{"reason": kindLabel},
+			)
 			return memory.ResolveResponse{}, fmt.Errorf("refusing to approve %s without explicit override (pass --allow-protected / allow_protected=true)", kindLabel)
 		}
-		if pd == nil {
-			return memory.ResolveResponse{}, fmt.Errorf("quorum proposal %q has no unified diff patch", prop.ProposalID)
+		if pd == nil && (root.PromotionPolicy == "quorum" || root.PromotionPolicy == "guardian") {
+			return memory.ResolveResponse{}, fmt.Errorf("%s proposal %q has no unified diff patch", root.PromotionPolicy, prop.ProposalID)
 		}
-		if pd.IsDelete && strings.TrimSpace(prop.BaseSHA) == "" {
+		if pd != nil && pd.IsDelete && strings.TrimSpace(prop.BaseSHA) == "" {
 			return memory.ResolveResponse{}, fmt.Errorf("missing_base_sha: delete proposal requires base_sha")
 		}
-		lintPD := pd
-		if pd.IsDelete && pd.RemovedLines == 0 && existed {
-			lineCount := countFileLines(curBytes)
-			cp := *pd
-			cp.RemovedLines = lineCount
-			if cp.DiffLines < lineCount {
-				cp.DiffLines = lineCount
-			}
-			lintPD = &cp
+		if root.PromotionPolicy == "guardian" && existed && strings.TrimSpace(prop.BaseSHA) == "" {
+			return memory.ResolveResponse{}, fmt.Errorf("missing_base_sha: modifying existing file %q on guardian root requires base_sha", relPath)
 		}
-		if issues := LintPatchWithLimits(lintPD, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
-			return memory.ResolveResponse{}, fmt.Errorf("quorum policy lint_failed: %s", strings.Join(issues, "; "))
+		if pd != nil {
+			lintPD := pd
+			if pd.IsDelete && pd.RemovedLines == 0 && existed {
+				lineCount := countFileLines(curBytes)
+				cp := *pd
+				cp.RemovedLines = lineCount
+				if cp.DiffLines < lineCount {
+					cp.DiffLines = lineCount
+				}
+				lintPD = &cp
+			}
+			if issues := LintPatchWithLimits(lintPD, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
+				return memory.ResolveResponse{}, fmt.Errorf("policy lint_failed: %s", strings.Join(issues, "; "))
+			}
 		}
 	}
 
 	shouldWrite := req.ApplyWrite || root.PromotionPolicy == "auto"
+	if shouldWrite && root.PromotionPolicy == "guardian" && isGuardianActor(actor) && !e.cfg.Lifecycle.GuardianLiveApply {
+		return memory.ResolveResponse{}, fmt.Errorf("guardian_live_apply is disabled in config; enable lifecycle.guardian_live_apply: true or omit --apply-write to approve without writing disk")
+	}
 	if !shouldWrite {
 		tx, err := e.handles.RW.BeginTx(ctx, nil)
 		if err != nil {
@@ -307,6 +360,16 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			}, nil
 		}
 		return memory.ResolveResponse{}, err
+	}
+
+	// Best-effort refresh of the modified/deleted target in the index so Recall reflects writes immediately.
+	if isDelete {
+		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, cleanRelPath(relPath))
+	} else if meta, hashHex, merr := extractFileMetadata(confined, cleanRelPath(relPath), root); merr == nil {
+		ov, _ := e.loadCurationOverlay()
+		rowInput := mergeTargetPrecedence(root, cleanRelPath(relPath), meta, hashHex, ov.Targets[makeTargetKey(root.RootID, relPath)], nil)
+		_, _ = e.upsertTargetRow(ctx, root, rowInput)
+		_, _ = e.recomputeLinksAndFamilies(ctx)
 	}
 
 	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
@@ -619,6 +682,18 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	confined, err := confinedPath(root.AbsPath, relPath, true)
 	if err != nil {
 		return memory.ResolveResponse{}, err
+	}
+
+	// P0-a: Hard-refuse writes to any path excluded by root.ExcludePaths or Sidera's
+	// own control plane (DB files, memory.yaml, curation.yaml, proposal_store, and
+	// policy_file for non-human/guardian actors).
+	blockPolicy := isGuardianActor(actor) || !req.AllowProtected
+	if xerr := e.checkRootWriteExclusion(root, relPath, confined, blockPolicy); xerr != nil {
+		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, actor,
+			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath},
+			map[string]any{"reason": xerr.Error()},
+		)
+		return memory.ResolveResponse{}, xerr
 	}
 
 	// Inspect current file state to verify post_sha and capture a pre-revert safety snapshot.

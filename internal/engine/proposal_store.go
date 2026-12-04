@@ -33,6 +33,7 @@ type proposalFrontmatter struct {
 	PatchSHA   string `yaml:"patch_sha,omitempty"`
 	Signature  string `yaml:"signature,omitempty"`
 	Status     string `yaml:"status,omitempty"`
+	CreatedBy  string `yaml:"created_by,omitempty"`
 	Created    string `yaml:"created,omitempty"`
 }
 
@@ -244,6 +245,7 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 		PatchSHA:   patchSHA,
 		Signature:  p.Signature,
 		Status:     p.Status,
+		CreatedBy:  p.CreatedBy,
 		Created:    p.CreatedAt,
 	}
 	if fm.Signature == "" {
@@ -758,9 +760,9 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			INSERT INTO proposals (
 				proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 				base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
-				evidence_ids_json, discussion_json, snapshot_id, status, created_at,
+				evidence_ids_json, discussion_json, snapshot_id, status, created_by, created_at,
 				resolved_at, resolved_by, resolution_note
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
 			ON CONFLICT(proposal_id) DO UPDATE SET
 				kind = excluded.kind,
 				change_kind = excluded.change_kind,
@@ -776,11 +778,12 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				rationale = excluded.rationale,
 				payload_json = excluded.payload_json,
 				discussion_json = excluded.discussion_json,
-				status = excluded.status`,
+				status = excluded.status,
+				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END`,
 			p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
 			p.BaseSHA, incomingRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
 			marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
-			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedAt,
+			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.CreatedAt,
 			existingResAt, existingResBy, existingResNote,
 		)
 		if err != nil {
@@ -1077,9 +1080,9 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 			INSERT INTO proposals (
 				proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 				base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
-				evidence_ids_json, discussion_json, snapshot_id, status, created_at,
+				evidence_ids_json, discussion_json, snapshot_id, status, created_by, created_at,
 				resolved_at, resolved_by, resolution_note
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
 			ON CONFLICT(proposal_id) DO UPDATE SET
 				kind = excluded.kind,
 				change_kind = excluded.change_kind,
@@ -1095,11 +1098,12 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 				rationale = excluded.rationale,
 				payload_json = excluded.payload_json,
 				discussion_json = excluded.discussion_json,
-				status = excluded.status`,
+				status = excluded.status,
+				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END`,
 			p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
 			p.BaseSHA, incomingRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
 			marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
-			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedAt,
+			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.CreatedAt,
 			existingResAt, existingResBy, existingResNote,
 		); err != nil {
 			return fmt.Errorf("sync single proposal %q: %w", proposalID, err)
@@ -1133,7 +1137,7 @@ func (e *CoreEngine) defaultQuorumRootID(ctx context.Context) string {
 	var id string
 	_ = e.handles.RO.QueryRowContext(ctx, `
 		SELECT root_id FROM knowledge_roots
-		WHERE status = 'active' AND promotion_policy = 'quorum'
+		WHERE status = 'active' AND promotion_policy IN ('guardian', 'quorum')
 		ORDER BY root_id ASC LIMIT 1`).Scan(&id)
 	if id != "" {
 		return id
@@ -1277,6 +1281,7 @@ func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Prop
 		Payload:    payload,
 		Discussion: parseDiscussionLines(discSec),
 		Status:     status,
+		CreatedBy:  strings.TrimSpace(fm.CreatedBy),
 		CreatedAt:  created,
 	}, nil
 }
