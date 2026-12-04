@@ -1,0 +1,41 @@
+# Declarative Guardian Policy File (Default-Deny)
+# On promotion_policy: guardian roots, any path not matching a path_rule below
+# is refused by default, and ALL delete proposals are hard-blocked as human_only in code.
+
+risk_classes:
+  tier1_doc:
+    quorum: 1
+    max_diff_lines: 120
+    max_added_lines: 100
+    max_removed_lines: 40
+  tier1_skill:
+    quorum: 1
+    max_diff_lines: 150
+    max_added_lines: 120
+    max_removed_lines: 50
+  tier2_protected:
+    human_only: true
+    max_diff_lines: 200
+
+path_rules:
+  # Tier 2: Hard-blocked for guardian agents even if --allow-protected is passed.
+  - glob: "rules/**"
+    protected: true
+    risk_class: tier2_protected
+  - glob: "standards/**"
+    protected: true
+    risk_class: tier2_protected
+  - glob: "**/space-charter.md"
+    protected: true
+    risk_class: tier2_protected
+  - glob: "INDEX.md"
+    protected: true
+    risk_class: tier2_protected
+
+  # Tier 1: Autonomous Guardian review + apply (when lifecycle.guardian_live_apply: true).
+  - glob: "skills/**"
+    risk_class: tier1_skill
+  - glob: "domains/**"
+    risk_class: tier1_doc
+  - glob: "docs/**"
+    risk_class: tier1_doc

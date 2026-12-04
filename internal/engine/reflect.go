@@ -1553,7 +1553,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 
 	resp := memory.ReflectResponse{
 		Mode:     "propose",
-		Status:   "applied",
+		Status:   "recorded",
 		Action:   "ADD",
 		Proposal: &prop,
 		Meta:     e.attachConfigMeta(nil),
@@ -1839,7 +1839,7 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 
 	resp := memory.ReflectResponse{
 		Mode:     "propose",
-		Status:   "applied",
+		Status:   "recorded",
 		Action:   "SUPERSEDE",
 		Proposal: &updated,
 		Meta:     e.attachConfigMeta(nil),

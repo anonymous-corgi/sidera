@@ -206,7 +206,7 @@ Human-readable rationale lives below the frontmatter.
 			Patch:      patchV1,
 		},
 	})
-	if err != nil || propResp.Status != "applied" || propResp.Proposal.PatchRev != 1 {
+	if err != nil || propResp.Status != "recorded" || propResp.Proposal.PatchRev != 1 {
 		t.Fatalf("propose add failed: err=%v resp=%+v", err, propResp)
 	}
 

@@ -1,0 +1,83 @@
+# Sidera Guardian Maintenance Configuration (v0.3+)
+# Demonstrates Tier 0 (curation.yaml), Tier 1 (Guardian auto-apply), and Tier 2 (human-only).
+version: 1
+
+database:
+  # Always keep memory.db on local disk (SQLite WAL is unsafe on network/FUSE mounts).
+  path: ~/.local/share/sidera/memory.db
+  allow_network_fs: false
+
+governance:
+  # Inverted actor default: ONLY identities listed here count as human operators.
+  # Every other actor (including guardian-agent, worker sessions, cli, mcp, http)
+  # is strictly subject to guardian policy rules and cannot use --allow-protected.
+  human_actors:
+    - your-handle
+
+curation:
+  # Durable YAML overlay (Source of Truth for Tier-0 metadata, keyed by root_id:rel_path).
+  # Defaults to curation.yaml next to memory.yaml (or memory.db) if omitted.
+  file: ./curation.yaml
+
+proposal_store:
+  # Optional synced directory storing proposals/<id>.md, evidence/, and snapshots/<id>--rev<N>.json.
+  dir: ./proposal-store
+
+search:
+  enable_trigram: true
+  catalog_max_tokens: 1200
+  default_recall_limit: 8
+  adoption_boost_weight: 0.0
+  recall_log_retention_days: 90
+  stateful_stale_days: 90
+
+lifecycle:
+  episodic_ttl_days: 30
+  candidate_ttl_days: 14
+  decay_lambda: 0.015
+  promotion_hit_threshold: 3
+  source_dormant_days: 30
+  override_suspect_threshold: 2
+  # Keep false during shadow/review rollout; set true when enabling Tier-1 Guardian writes.
+  guardian_live_apply: false
+  quorum_live_apply: false
+
+scan_roots:
+  - id: workspace
+    path: ~/workspace/docs
+    access_mode: scan_only
+    default_role: knowledge
+    promotion_policy: read_only
+    exclude_paths:
+      - ".git/**"
+      - "node_modules/**"
+
+write_roots:
+  - id: knowledge-base
+    path: ~/knowledge-base
+    access_mode: read_write
+    default_role: knowledge
+    promotion_policy: guardian
+    policy_file: ../policies/guardian-policy.yaml
+    exclude_paths:
+      - "private/**"
+    role_rules:
+      - glob: "rules/**"
+        role: rule
+        volatility: evergreen
+      - glob: "standards/**"
+        role: rule
+        volatility: evergreen
+      - glob: "domains/**"
+        role: domain
+        volatility: evergreen
+      - glob: "skills/**/SKILL.md"
+        role: skill
+        volatility: evergreen
+      - glob: "skills/**"
+        role: reference
+        volatility: evergreen
+      - glob: "docs/**"
+        role: knowledge
+        knowledge_kind: note
+        volatility: evergreen

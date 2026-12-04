@@ -69,15 +69,24 @@ go build -o sidera ./cmd/sidera
   --root-conv-id conv-1 --task-id task-42 --note "Verified fix cleanly"
 
 # Approve a human_required / protected proposal explicitly (optional --apply-write)
-./sidera resolve P-20261129-fix --approve --allow-protected --apply-write
+./sidera resolve P-20261129-fix --approve --allow-protected --apply-write --actor your-handle
 
 # Roll back any applied file write in one step using its pre-write snapshot
 # (captures a pre-revert safety snapshot; --force overrides status/post_sha guards after human review)
-./sidera revert P-20261129-fix
+./sidera revert P-20261129-fix --actor your-handle
 ```
-*(Live quorum writes are disabled by default via `lifecycle.quorum_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded.)*
+*(Live writes are disabled by default via `lifecycle.quorum_live_apply: false` and `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded.)*
 
-### 4. Connect to an MCP Client (Antigravity / Claude Code / Cursor)
+### 4. Guardian Mode & Migrating from `quorum` to `guardian`
+For single-operator or small-team setups where an explicitly launched **Guardian Maintenance Session** curates metadata (Tier 0) and reviews/applies Tier 1 proposals while Tier 2 protected paths and deletes stay human-only:
+
+1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml).
+2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human).
+3. Switch a write root's `promotion_policy` from `quorum` to `guardian`, attach a default-deny `policy_file`, and set `lifecycle.guardian_live_apply: true` once shadow dry-runs look clean.
+4. Keep `curation.file` (defaults to `curation.yaml` next to `memory.yaml` / `memory.db`) versioned as your durable Tier 0 overlay.
+5. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha`, refuse self-approval across all authors/revisers, and hard-block Tier 2 paths and deletes).
+
+### 5. Connect to an MCP Client (Antigravity / Claude Code / Cursor)
 ```json
 {
   "mcpServers": {
@@ -88,9 +97,9 @@ go build -o sidera ./cmd/sidera
   }
 }
 ```
-Pass `--disable-resolve` on worker sessions to restrict `sidera_resolve` to a Guardian session, CLI, or admin HTTP token.
+By default, `sidera mcp` runs in **safe worker mode** (5 tools: `sidera_resolve` is omitted and Tier-0 target metadata/curation mutations are blocked on `sidera_discover`). Pass `--enable-resolve` only on dedicated trusted operator/Guardian MCP sessions (or run privileged maintenance via CLI / `SIDERA_ADMIN_TOKEN` HTTP).
 
-### 5. Run the HTTP REST API (for n8n & External Orchestrators)
+### 6. Run the HTTP REST API (for n8n & External Orchestrators)
 ```bash
 export SIDERA_HTTP_TOKEN="your-secret-token"
 export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: restricts /v1/resolve separately
@@ -98,7 +107,10 @@ export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: restricts /v1/resolve
 ```
 All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve}` plus `GET /healthz`.
 
-### 6. Use Directly as a Go Library
+### 7. CLI Exit Codes
+Sidera returns semantic exit codes for scripting and agent automation: `0` success, `1` internal/IO error, `2` usage/validation error, `3` not found, `4` policy/auth forbidden, `5` retryable conflict (`base_sha`/`patch_rev`/snapshot mismatch).
+
+### 8. Use Directly as a Go Library
 ```go
 import (
     "context"
@@ -118,6 +130,7 @@ atlas, _ := eng.Catalog(context.Background(), memory.CatalogRequest{View: "l0"})
 ## Documentation & Examples
 - Architecture specification: [docs/rfc-001-architecture.md](docs/rfc-001-architecture.md)
 - Blank-slate config: [examples/configs/blank-slate.yaml](examples/configs/blank-slate.yaml)
+- Guardian config + policy: [examples/configs/guardian.yaml](examples/configs/guardian.yaml), [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml)
 - Workspace + n8n federated config: [examples/configs/workspace-federated.yaml](examples/configs/workspace-federated.yaml)
 - Quorum + Markdown SoT config: [examples/configs/quorum-evolution.yaml](examples/configs/quorum-evolution.yaml)
 - Guardian / Maintenance Conversation Session SOP: [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md)

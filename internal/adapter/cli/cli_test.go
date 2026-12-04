@@ -2,13 +2,19 @@ package cli_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/anonymous-corgi/sidera/internal/adapter/cli"
+	"github.com/anonymous-corgi/sidera/internal/engine"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
 func TestCLIInitTildeGuardReinforceFlagsAndDoctor(t *testing.T) {
@@ -116,6 +122,132 @@ func TestCLIInitHonorsEnvAndRejectsInvalidFlagCombos(t *testing.T) {
 		cmd.SetArgs(append([]string{"--config", envCfg}, args...))
 		if err := cmd.Execute(); err == nil {
 			t.Fatalf("#67: expected error for invalid CLI flag combo %v", args)
+		}
+	}
+}
+
+func TestCLIExitCodes(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"ok", nil, cli.ExitOK},
+		{"internal", errors.New("disk I/O failure"), cli.ExitInternal},
+		{"invalid_input", fmt.Errorf("%w: bad flag", memory.ErrInvalidInput), cli.ExitUsage},
+		{"cobra_unknown_flag", errors.New("unknown flag: --bogus"), cli.ExitUsage},
+		{"not_found", fmt.Errorf("%w: proposal missing", memory.ErrNotFound), cli.ExitNotFound},
+		{"sql_no_rows", sql.ErrNoRows, cli.ExitNotFound},
+		{"forbidden", fmt.Errorf("%w: Tier 2 blocked", memory.ErrForbidden), cli.ExitForbidden},
+		{"conflict", fmt.Errorf("%w: patch_rev mismatch", memory.ErrConflict), cli.ExitConflict},
+		{"needs_rebase", engine.ErrNeedsRebase, cli.ExitConflict},
+	}
+	for _, tc := range tests {
+		if got := cli.ExitCodeForError(tc.err); got != tc.want {
+			t.Fatalf("#132 ExitCodeForError(%s): got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// splitShellArgs performs lightweight shell-style tokenization for doc command linting.
+func splitShellArgs(line string) []string {
+	var args []string
+	var cur strings.Builder
+	inQuote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote != 0 {
+			if c == inQuote {
+				inQuote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			if cur.Len() > 0 {
+				args = append(args, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
+// TestMaintenanceSessionPromptCLISyntax verifies #130 automatically: every
+// `sidera ...` command documented in examples/prompts/maintenance-session.md
+// must resolve to a valid cobra subcommand, parse all flags without unknown-flag
+// errors, and satisfy positional arg validators!
+func TestMaintenanceSessionPromptCLISyntax(t *testing.T) {
+	docPath := filepath.Join("..", "..", "..", "examples", "prompts", "maintenance-session.md")
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("read maintenance-session.md: %v", err)
+	}
+	content := string(raw)
+
+	var commands []string
+	// Extract from fenced bash blocks.
+	fenceRe := regexp.MustCompile("(?s)```bash\\n(.*?)```")
+	for _, m := range fenceRe.FindAllStringSubmatch(content, -1) {
+		for _, line := range strings.Split(m[1], "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "sidera ") {
+				commands = append(commands, line)
+			}
+		}
+	}
+	// Also extract inline backtick commands starting with `sidera ` (skipping trailing `...` ellipses).
+	inlineRe := regexp.MustCompile("`(sidera [^`]+)`")
+	for _, m := range inlineRe.FindAllStringSubmatch(content, -1) {
+		line := strings.TrimSpace(m[1])
+		if strings.Contains(line, "...") {
+			continue
+		}
+		commands = append(commands, line)
+	}
+	if len(commands) < 10 {
+		t.Fatalf("#130: expected >=10 sidera commands in maintenance-session.md, found %d", len(commands))
+	}
+
+	for _, cmdLine := range commands {
+		toks := splitShellArgs(cmdLine)
+		if len(toks) < 2 || toks[0] != "sidera" {
+			continue
+		}
+		// Replace numeric placeholders like <patch_rev> so IntVar flags parse cleanly.
+		args := make([]string, 0, len(toks)-1)
+		for _, tok := range toks[1:] {
+			if tok == "<patch_rev>" {
+				tok = "1"
+			}
+			args = append(args, tok)
+		}
+		root := cli.NewRootCmd()
+		target, remArgs, err := root.Find(args)
+		if err != nil {
+			t.Fatalf("#130 invalid command %q: Find error: %v", cmdLine, err)
+		}
+		if target == nil || target == root {
+			t.Fatalf("#130 command %q did not resolve to a subcommand", cmdLine)
+		}
+		if err := target.ParseFlags(remArgs); err != nil {
+			t.Fatalf("#130 invalid flags in %q: %v", cmdLine, err)
+		}
+		posArgs := target.Flags().Args()
+		if target.Args != nil {
+			if err := target.Args(target, posArgs); err != nil {
+				t.Fatalf("#130 invalid positional args in %q (args=%v): %v", cmdLine, posArgs, err)
+			}
 		}
 	}
 }
