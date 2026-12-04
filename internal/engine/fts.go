@@ -21,7 +21,10 @@ var cjkStopRunes = map[rune]bool{
 	'你': true, '他': true, '它': true, '们': true, '现': true, '放': true,
 }
 
-var explicitVerTokenRe = regexp.MustCompile(`(?i)\b(v\d+|master|draft|old|archive)\b`)
+var (
+	explicitVerTokenRe = regexp.MustCompile(`(?i)\b(v\d+|master|draft|old|archive)\b`)
+	pathQueryRe        = regexp.MustCompile(`(?i)(?:[a-z0-9._-]+/)*[a-z0-9][a-z0-9._-]*\.(?:md|mdx|txt|rst|yaml|yml|toml|json)`)
+)
 
 // containsCJK reports whether s contains Han, Hiragana, Katakana, or Hangul runes.
 func containsCJK(s string) bool {
@@ -80,10 +83,10 @@ func stripFilenameExtensions(q string) string {
 	})
 }
 
-// extractFilenameQueries returns deduplicated lowercase filename tokens with
-// extensions (e.g. "deploy.md", "docs/deploy.md") present in q (#147b).
+// extractFilenameQueries returns deduplicated lowercase filename or relative-path
+// tokens with extensions (e.g. "deploy.md", "roles/oncall/role.md") present in q (#147b, #156).
 func extractFilenameQueries(q string) []string {
-	matches := filenameTokenRe.FindAllString(q, -1)
+	matches := pathQueryRe.FindAllString(q, -1)
 	if len(matches) == 0 {
 		return nil
 	}
@@ -212,9 +215,22 @@ func extractShortTerms(q string) []string {
 			add(tok)
 			continue
 		}
-		for _, sub := range splitCJKSubruns(tok) {
+		subs := splitCJKSubruns(tok)
+		hasMulti := false
+		for _, sub := range subs {
+			if utf8.RuneCountInString(sub) >= 2 {
+				hasMulti = true
+				break
+			}
+		}
+		for _, sub := range subs {
 			runes := []rune(sub)
 			if len(runes) < 2 {
+				// #157: When stop-rune splitting leaves only 1-rune non-stop subrun(s)
+				// and no >=2-rune subrun (e.g. "锁怎么用" -> ["锁"]), keep the rune as a LIKE term.
+				if !hasMulti && len(runes) == 1 && !cjkStopRunes[runes[0]] {
+					add(sub)
+				}
 				continue
 			}
 			if len(runes) == 2 {
@@ -435,10 +451,15 @@ func computeGroupWeightedCoverage(
 	return matchedW / totalW
 }
 
-// containsBoundedFilename reports whether needle (a lowercase filename with
-// extension, e.g. "plan-v1.md") appears in haystack bounded on both sides by
-// non-filename characters (so "plan.md" never matches inside "backup-plan.md").
-func containsBoundedFilename(haystack, needle string) bool {
+func isPathBoundaryChar(b byte) bool {
+	return isFilenameBoundaryChar(b) || b == '/' || b == '.'
+}
+
+// containsBoundedPath reports whether needle (a lowercase relative path or filename
+// with extension) appears in haystack bounded on both sides by non-path characters
+// (so "role.md" never matches inside "roles/oncall/role.md", and "plan.md" never
+// matches inside "backup-plan.md").
+func containsBoundedPath(haystack, needle string) bool {
 	if needle == "" || len(needle) > len(haystack) {
 		return false
 	}
@@ -450,8 +471,8 @@ func containsBoundedFilename(haystack, needle string) bool {
 		}
 		start := offset + idx
 		end := start + len(needle)
-		leftOK := start == 0 || !isFilenameBoundaryChar(haystack[start-1])
-		rightOK := end == len(haystack) || !isFilenameBoundaryChar(haystack[end])
+		leftOK := start == 0 || !isPathBoundaryChar(haystack[start-1])
+		rightOK := end == len(haystack) || !isPathBoundaryChar(haystack[end])
 		if leftOK && rightOK {
 			return true
 		}
@@ -459,32 +480,38 @@ func containsBoundedFilename(haystack, needle string) bool {
 	}
 }
 
-// queryExplicitlyNamesPath reports whether query names this document's exact
-// relative path or bounded filename with extension (e.g. "deploy.md", #147b).
-func queryExplicitlyNamesPath(query, relPath string) bool {
+// queryExplicitlyNamesFullPath reports whether query names this document's exact
+// relative path containing a directory separator (e.g. "roles/oncall/ROLE.md", #156).
+func queryExplicitlyNamesFullPath(query, relPath string) bool {
 	ql := strings.ToLower(strings.TrimSpace(query))
 	if ql == "" {
 		return false
 	}
 	normRel := strings.ToLower(cleanRelPath(relPath))
-	if normRel != "" && strings.Contains(ql, normRel) {
-		return true
+	if normRel == "" || !strings.Contains(normRel, "/") {
+		return false
 	}
-	base := strings.ToLower(filepath.Base(normRel))
-	return strings.Contains(base, ".") && containsBoundedFilename(ql, base)
+	return containsBoundedPath(ql, normRel)
 }
 
-// queryExplicitlyTargetsDoc reports whether query explicitly asks for this
-// specific versioned/draft document (Opus N3, hardened by #117): returns true
-// ONLY on an explicit relative path, exact bounded filename with extension, or
-// an explicit non-master version/status marker (v1, v2, draft, old, archive).
-func queryExplicitlyTargetsDoc(query, relPath, title string) bool {
+// queryExplicitlyNamesBasename reports whether query names this document's exact
+// standalone basename with extension (not preceded by '/' or filename chars, #156).
+func queryExplicitlyNamesBasename(query, relPath string) bool {
 	ql := strings.ToLower(strings.TrimSpace(query))
 	if ql == "" {
 		return false
 	}
-	if queryExplicitlyNamesPath(ql, relPath) {
-		return true
+	normRel := strings.ToLower(cleanRelPath(relPath))
+	base := strings.ToLower(filepath.Base(normRel))
+	return strings.Contains(base, ".") && containsBoundedPath(ql, base)
+}
+
+// queryExplicitlyTargetsVersion reports whether query explicitly mentions this
+// document's non-master version/status marker (v1, v2, draft, old, archive).
+func queryExplicitlyTargetsVersion(query, relPath string) bool {
+	ql := strings.ToLower(strings.TrimSpace(query))
+	if ql == "" {
+		return false
 	}
 	info := computeVersionFamily(relPath)
 	if info.ExplicitVersion != "" && info.ExplicitVersion != "master" {

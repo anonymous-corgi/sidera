@@ -661,11 +661,13 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 	var likeMatchedTerms map[string][]string
 	var shortTerms []string
 	var baseRelScores map[string]float64
+	var uniqueBasenames map[string]bool
 
 	if hasQuery {
 		unicodeRaw = make(map[string]float64)
 		trigramRaw = make(map[string]float64)
 		likeMatchedTerms = make(map[string][]string)
+		uniqueBasenames = make(map[string]bool)
 
 		if ftsQ := buildUnicode61Query(req.Query); ftsQ != "" {
 			qArgs := append([]any{ftsQ}, scArgs...)
@@ -748,23 +750,49 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		for id := range likeMatchedTerms {
 			allCandIDs[id] = struct{}{}
 		}
-		// #147b: Direct filename/path lookup when query names a file with extension
-		// (e.g. "deploy.md") so exact-filename queries never miss or drop past LIMIT 200.
+		// #147b + #156: Direct lookup when query names a full relative path
+		// (e.g. "roles/oncall/ROLE.md") OR a basename that uniquely identifies
+		// exactly one active indexed file (e.g. "deploy.md"). Colliding basenames
+		// like "SKILL.md" or "ROLE.md" are NOT blindly injected or boosted.
 		for _, fn := range extractFilenameQueries(req.Query) {
 			likeSuffix := "%/" + escapeSQLLike(fn)
-			qArgs := append([]any{fn, likeSuffix}, scArgs...)
-			rows, err := e.handles.RO.QueryContext(ctx, `
-				SELECT t.target_id FROM knowledge_targets t
-				WHERE t.status = 'active' AND (LOWER(t.rel_path) = ? OR LOWER(t.rel_path) LIKE ? ESCAPE '\')`+extraFilter+`
-				LIMIT 50`, qArgs...)
-			if err == nil {
-				for rows.Next() {
-					var id string
-					if rows.Scan(&id) == nil {
-						allCandIDs[id] = struct{}{}
+			if strings.Contains(fn, "/") {
+				qArgs := append([]any{fn, likeSuffix}, scArgs...)
+				rows, err := e.handles.RO.QueryContext(ctx, `
+					SELECT t.target_id FROM knowledge_targets t
+					WHERE t.status = 'active' AND (LOWER(t.rel_path) = ? OR LOWER(t.rel_path) LIKE ? ESCAPE '\')`+extraFilter+`
+					LIMIT 50`, qArgs...)
+				if err == nil {
+					for rows.Next() {
+						var id string
+						if rows.Scan(&id) == nil {
+							allCandIDs[id] = struct{}{}
+						}
 					}
+					rows.Close()
 				}
-				rows.Close()
+				continue
+			}
+			var cnt int
+			if e.handles.RO.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM knowledge_targets
+				WHERE status = 'active' AND (LOWER(rel_path) = ? OR LOWER(rel_path) LIKE ? ESCAPE '\')`,
+				fn, likeSuffix).Scan(&cnt) == nil && cnt == 1 {
+				uniqueBasenames[fn] = true
+				qArgs := append([]any{fn, likeSuffix}, scArgs...)
+				rows, err := e.handles.RO.QueryContext(ctx, `
+					SELECT t.target_id FROM knowledge_targets t
+					WHERE t.status = 'active' AND (LOWER(t.rel_path) = ? OR LOWER(t.rel_path) LIKE ? ESCAPE '\')`+extraFilter+`
+					LIMIT 5`, qArgs...)
+				if err == nil {
+					for rows.Next() {
+						var id string
+						if rows.Scan(&id) == nil {
+							allCandIDs[id] = struct{}{}
+						}
+					}
+					rows.Close()
+				}
 			}
 		}
 		if len(allCandIDs) == 0 {
@@ -853,8 +881,10 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 			titleLower = strings.ToLower(strings.Join([]string{t.Title, aliasesJSON, tagsJSON, t.RelPath}, " "))
 			indexedLatin = extractLatinTokenSet(indexedLower)
 			titleLatin = extractLatinTokenSet(titleLower)
-			explicit = queryExplicitlyTargetsDoc(req.Query, t.RelPath, t.Title)
-			exactFile = queryExplicitlyNamesPath(req.Query, t.RelPath)
+			base := strings.ToLower(filepath.Base(cleanRelPath(t.RelPath)))
+			exactFile = queryExplicitlyNamesFullPath(req.Query, t.RelPath) ||
+				(uniqueBasenames[base] && queryExplicitlyNamesBasename(req.Query, t.RelPath))
+			explicit = exactFile || queryExplicitlyTargetsVersion(req.Query, t.RelPath)
 		}
 		cands = append(cands, scoredTarget{
 			target:       t,

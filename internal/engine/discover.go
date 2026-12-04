@@ -536,22 +536,6 @@ func (e *CoreEngine) getRootByID(ctx context.Context, rootID string) (memory.Roo
 	return r, nil
 }
 
-func (e *CoreEngine) getRootByAbsPath(ctx context.Context, absPath string) (memory.RootEntry, bool) {
-	var r memory.RootEntry
-	var excludeJSON, roleRulesJSON string
-	err := e.handles.RO.QueryRowContext(ctx, `
-		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
-		FROM knowledge_roots WHERE abs_path = ?`, filepath.Clean(absPath)).Scan(
-		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &roleRulesJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
-	)
-	if err != nil {
-		return r, false
-	}
-	r.ExcludePaths = unmarshalStringSlice(excludeJSON)
-	r.RoleRules = unmarshalRoleRules(roleRulesJSON)
-	return r, true
-}
-
 // checkMostSpecificRoot enforces #104a defense-in-depth: if a strictly more
 // specific active writable or config-origin root owns confinedAbs, refuse
 // addressing the file through an enclosing outer root. (#135: runtime scan_only
@@ -702,21 +686,38 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	resp.Status = "ok"
 	var warnings []string
 	var skippedRoots []string
+	var skippedConfigRoots []string
+	walkedRoots := 0
 	skippedFiles := 0
 	missingMarked := 0
 	curationExported := 0
 
-	// #139 + #143: If curation.yaml does not exist yet but SQLite holds curated
-	// rows (e.g. upgrade from pre-overlay DB or missing overlay file), export
-	// those rows into curation.yaml and warn instead of wiping them on crawl.
-	if expCnt, expWarn, expErr := e.exportSQLiteCurationIfMissing(ctx, &ov); expErr == nil && expCnt > 0 {
-		curationExported = expCnt
-		if expWarn != "" {
-			warnings = append(warnings, expWarn)
+	// #158b: When curation.file is explicitly set and its parent directory does
+	// not exist (e.g. unmounted or unavailable shared dir), do NOT create the
+	// directory or export a stale overlay; warn and preserve SQLite curation.
+	explicitCurMissingDir := false
+	if strings.TrimSpace(e.cfg.Curation.File) != "" {
+		if curPath, cerr := e.curationFilePath(); cerr == nil && curPath != "" {
+			if _, statErr := os.Stat(filepath.Dir(curPath)); errors.Is(statErr, os.ErrNotExist) {
+				explicitCurMissingDir = true
+				warnings = append(warnings, fmt.Sprintf("explicit curation.file %q parent directory %q does not exist; skipping overlay export and preserving existing SQLite curation for this run", curPath, filepath.Dir(curPath)))
+			}
 		}
 	}
 
-	preserveCurated := e.CurationFilePath() == ""
+	// #139 + #143 + #158: If curation.yaml does not exist yet but SQLite holds
+	// curated rows (e.g. upgrade from pre-overlay DB or missing overlay file),
+	// export ALL curated columns into curation.yaml and warn instead of wiping.
+	if !explicitCurMissingDir {
+		if expCnt, expWarn, expErr := e.exportSQLiteCurationIfMissing(ctx, &ov); expErr == nil && expCnt > 0 {
+			curationExported = expCnt
+			if expWarn != "" {
+				warnings = append(warnings, expWarn)
+			}
+		}
+	}
+
+	preserveCurated := e.CurationFilePath() == "" || explicitCurMissingDir
 
 	for _, pt := range targets {
 		root := pt.root
@@ -724,9 +725,15 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		info, err := os.Stat(walkRoot)
 		if err != nil || !info.IsDir() {
 			skippedRoots = append(skippedRoots, root.RootID)
-			warnings = append(warnings, fmt.Sprintf("root %q (%s) unavailable or not a directory; skipped", root.RootID, walkRoot))
+			if root.Origin == "config" {
+				skippedConfigRoots = append(skippedConfigRoots, root.RootID)
+				warnings = append(warnings, fmt.Sprintf("root %q (%s) unavailable or not a directory; skipped", root.RootID, walkRoot))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("non-config root %q (%s) unavailable or not a directory; skipped (run 'sidera discover --retire-root %s --actor guardian-agent' to retire it)", root.RootID, walkRoot, root.RootID))
+			}
 			continue
 		}
+		walkedRoots++
 		// #141: Keep memory.yaml and policy_file visible to crawl/recall/drift (forWrite=false).
 		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "", false, false)
 		seenRelPaths := make(map[string]bool)
@@ -822,23 +829,33 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		}
 		if walkHadErr {
 			skippedRoots = append(skippedRoots, root.RootID)
+			if root.Origin == "config" {
+				skippedConfigRoots = append(skippedConfigRoots, root.RootID)
+			}
 			warnings = append(warnings, fmt.Sprintf("root %q encountered walk errors; skipped mark-missing for safety", root.RootID))
 		}
 
-		// #111 + #135 + #140: Only mark missing on a full-root unfiltered clean walk;
-		// skip rows deeper than maxDepth and protect against empty/unmounted roots or bulk wipes.
+		// #111 + #135 + #140 + #159a: Only mark missing on a full-root unfiltered clean walk;
+		// rows now matching root.ExcludePaths are always marked missing, while remaining
+		// missing rows respect maxDepth and the empty/50% safety guards.
 		if pt.subPrefix == "" && len(req.IgnoreGlobs) == 0 && !walkHadErr {
 			nowStr := e.nowRFC3339()
 			if activeRows, qerr := e.handles.RO.QueryContext(ctx,
 				`SELECT target_id, rel_path FROM knowledge_targets WHERE root_id = ? AND status = 'active'`,
 				root.RootID); qerr == nil {
 				type staleRow struct{ id, rel string }
+				var toMarkExcluded []staleRow
 				var toMark []staleRow
 				prevWithinDepth := 0
 				for activeRows.Next() {
 					var id, rp string
 					if activeRows.Scan(&id, &rp) == nil {
 						cRel := cleanRelPath(rp)
+						fullAbs := filepath.Join(root.AbsPath, filepath.FromSlash(cRel))
+						if isPathExcluded(fullAbs, cRel, false, exclPatterns, skipAbs) {
+							toMarkExcluded = append(toMarkExcluded, staleRow{id: id, rel: cRel})
+							continue
+						}
 						// #140a: Never mark rows deeper than current maxDepth missing!
 						if strings.Count(cRel, "/")+1 > maxDepth {
 							continue
@@ -851,6 +868,13 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 				}
 				activeRows.Close()
 
+				for _, sr := range toMarkExcluded {
+					if _, uerr := e.handles.RW.ExecContext(ctx,
+						`UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`,
+						nowStr, sr.id); uerr == nil {
+						missingMarked++
+					}
+				}
 				if len(toMark) > 0 {
 					if len(seenRelPaths) == 0 && prevWithinDepth > 0 && !req.Force {
 						warnings = append(warnings, fmt.Sprintf("root %q yielded 0 indexable files (previously had %d active targets); skipped mark-missing to protect against unmounted/empty mount (pass force=true to override)", root.RootID, prevWithinDepth))
@@ -889,9 +913,10 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	if len(warnings) > 0 {
 		resp.Meta["warnings"] = warnings
 	}
-	// #140b: Clear needs_presaturate ONLY after an unfiltered crawl that walked
-	// every active root without error or unavailable root.
-	if len(targets) > 0 && len(req.RootPaths) == 0 && len(req.IgnoreGlobs) == 0 && len(skippedRoots) == 0 {
+	// #140b + #159b: Clear needs_presaturate after an unfiltered crawl that walked
+	// at least one root and all config-declared roots without error; stale non-config
+	// roots emit a warning with --retire-root instead of pinning telemetry off forever.
+	if walkedRoots > 0 && len(req.RootPaths) == 0 && len(req.IgnoreGlobs) == 0 && len(skippedConfigRoots) == 0 {
 		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = 'needs_presaturate'`)
 	}
 	// #126: Run telemetry retention pruning during presaturate (instead of inside read-only diagnose).
@@ -1599,16 +1624,17 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 	// when content_hash is unchanged. ONLY carry forward prior SQLite curation
 	// columns when preserveCurated is true (in-memory DB without curation.yaml,
 	// or temporarily unparseable curation.yaml during apply/revert — #110, #112, #143).
-	var prevHash, prevChangedAt, prevRole, prevKnowledgeKind, prevVolatility, prevCanonicalStatus, prevSupersededBy string
+	var prevHash, prevChangedAt, prevRole, prevScope, prevTitle, prevSummary, prevTags string
+	var prevKnowledgeKind, prevVolatility, prevCanonicalStatus, prevSupersededBy string
 	var prevEnrichedSummary, prevAliases, prevVerifiedAt, prevEnrichedHash string
 	var prevAuthWeight float64
 	hasExisting := e.handles.RO.QueryRowContext(ctx, `
-		SELECT content_hash, content_changed_at, role, knowledge_kind, volatility,
-		       canonical_status, superseded_by, authority_weight,
+		SELECT content_hash, content_changed_at, role, scope, title, summary, tags_json,
+		       knowledge_kind, volatility, canonical_status, superseded_by, authority_weight,
 		       enriched_summary, aliases_json, verified_at, enriched_hash
 		FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(
-		&prevHash, &prevChangedAt, &prevRole, &prevKnowledgeKind, &prevVolatility,
-		&prevCanonicalStatus, &prevSupersededBy, &prevAuthWeight,
+		&prevHash, &prevChangedAt, &prevRole, &prevScope, &prevTitle, &prevSummary, &prevTags,
+		&prevKnowledgeKind, &prevVolatility, &prevCanonicalStatus, &prevSupersededBy, &prevAuthWeight,
 		&prevEnrichedSummary, &prevAliases, &prevVerifiedAt, &prevEnrichedHash,
 	) == nil
 
@@ -1633,10 +1659,22 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		if in.EnrichedHash == "" && prevEnrichedHash != "" {
 			in.EnrichedHash = prevEnrichedHash
 		}
-		// #143a: Preserve curated classification/ranking fields when curation.yaml
-		// is temporarily unparseable or unavailable.
+		// #143a + #158b: Preserve ALL curated fields when curation.yaml is
+		// temporarily unparseable or unavailable (missing explicit parent dir).
 		if prevRole != "" && validRoles[prevRole] {
 			in.Role = prevRole
+		}
+		if prevScope != "" {
+			in.Scope = prevScope
+		}
+		if prevTitle != "" {
+			in.Title = prevTitle
+		}
+		if prevSummary != "" {
+			in.Summary = prevSummary
+		}
+		if prevTags != "" && prevTags != "[]" {
+			in.Tags = unmarshalStringSlice(prevTags)
 		}
 		if prevKnowledgeKind != "" && validKnowledgeKinds[prevKnowledgeKind] {
 			in.KnowledgeKind = prevKnowledgeKind

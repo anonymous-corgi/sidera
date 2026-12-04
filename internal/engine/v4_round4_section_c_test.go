@@ -136,10 +136,13 @@ write_roots:
 	_ = eng.Close()
 
 	// #139c: Default curation.yaml path must agree between -c memory.yaml and SIDERA_DB=...
+	// when no pre-existing <config_dir>/curation.yaml exists (#158b preserves legacy sibling overlays).
 	dbDir := filepath.Join(tmp, "shared-db")
+	freshCfgDir := filepath.Join(tmp, "fresh-configs")
 	_ = os.MkdirAll(dbDir, 0o755)
+	_ = os.MkdirAll(freshCfgDir, 0o755)
 	cfgNoCur := config.Default()
-	cfgNoCur.LoadedFrom = filepath.Join(cfgDir, "other.yaml")
+	cfgNoCur.LoadedFrom = filepath.Join(freshCfgDir, "other.yaml")
 	cfgNoCur.Database.Path = filepath.Join(dbDir, "memory.db")
 	engA, err := engine.Open(ctx, cfgNoCur)
 	if err != nil {

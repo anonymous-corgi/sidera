@@ -245,15 +245,25 @@ func clampAuthorityWeight(w float64) float64 {
 	return w
 }
 
-// curationFilePath resolves the durable curation.yaml path (#109, #139c):
+// curationFilePath resolves the durable curation.yaml path (#109, #139c, #158b):
 // 1. explicit config curation.file
-// 2. sibling curation.yaml next to on-disk memory.db (so -c memory.yaml and
-//    SIDERA_DB=... always agree on the exact same default overlay path)
-// 3. sibling curation.yaml next to memory.yaml (LoadedFrom) for in-memory DBs
-// 4. empty string only for pure in-memory DBs with no config file.
+// 2. existing sibling curation.yaml next to memory.yaml (LoadedFrom) for backwards
+//    compatibility with pre-v6 deployments that did not set curation.file explicitly
+// 3. sibling curation.yaml next to on-disk memory.db (so fresh -c memory.yaml and
+//    SIDERA_DB=... agree on the same default overlay path)
+// 4. sibling curation.yaml next to memory.yaml (LoadedFrom) for in-memory DBs
+// 5. empty string only for pure in-memory DBs with no config file.
 func (e *CoreEngine) curationFilePath() (string, error) {
 	if p := strings.TrimSpace(e.cfg.Curation.File); p != "" {
 		return config.ExpandPath(p)
+	}
+	if lf := strings.TrimSpace(e.cfg.LoadedFrom); lf != "" {
+		if exp, err := config.ExpandPath(lf); err == nil && exp != "" {
+			cfgSib := filepath.Join(filepath.Dir(exp), "curation.yaml")
+			if _, statErr := os.Stat(cfgSib); statErr == nil {
+				return cfgSib, nil
+			}
+		}
 	}
 	if e.handles != nil {
 		dbp := strings.TrimSpace(e.handles.Path)
@@ -269,10 +279,35 @@ func (e *CoreEngine) curationFilePath() (string, error) {
 	return "", nil
 }
 
-// exportSQLiteCurationIfMissing (#139, #143): when curation.yaml does NOT exist
-// on disk yet (e.g., upgrading a DB curated before curation.file defaulted to
-// durable YAML, or a relocated/missing overlay file), export any SQLite-only
-// curated rows into ov and write curation.yaml instead of wiping them on crawl.
+func sameFoldedStringSet(a, b []string) bool {
+	sa := make(map[string]struct{}, len(a))
+	for _, s := range a {
+		if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
+			sa[t] = struct{}{}
+		}
+	}
+	sb := make(map[string]struct{}, len(b))
+	for _, s := range b {
+		if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
+			sb[t] = struct{}{}
+		}
+	}
+	if len(sa) != len(sb) {
+		return false
+	}
+	for k := range sa {
+		if _, ok := sb[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// exportSQLiteCurationIfMissing (#139, #143, #158): when curation.yaml does NOT
+// exist on disk yet (e.g., upgrading a DB curated before curation.file defaulted
+// to durable YAML, or a deleted overlay file), export ALL curated SQLite columns
+// into ov and write curation.yaml instead of wiping them on crawl.
+// Refuses to recreate a missing parent directory when curation.file is explicitly set.
 func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *CurationOverlay) (int, string, error) {
 	curPath, err := e.curationFilePath()
 	if err != nil || curPath == "" {
@@ -283,17 +318,46 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return 0, "", nil
 	}
+	// #158b: Never recreate a missing parent directory for an explicit curation.file
+	// (for example an unmounted or temporarily unavailable shared directory).
+	if strings.TrimSpace(e.cfg.Curation.File) != "" {
+		if _, dirErr := os.Stat(filepath.Dir(curPath)); errors.Is(dirErr, os.ErrNotExist) {
+			return 0, "", nil
+		}
+	}
+
+	curatedInAudit := make(map[string]bool)
+	if aRows, aerr := e.handles.RO.QueryContext(ctx, `
+		SELECT DISTINCT entity_id FROM audit_events
+		WHERE event_type = 'target.upsert' AND after_json LIKE '%"curation_write":true%'`); aerr == nil {
+		for aRows.Next() {
+			var eid string
+			if aRows.Scan(&eid) == nil && eid != "" {
+				curatedInAudit[eid] = true
+			}
+		}
+		aRows.Close()
+	}
+
+	rootCache := make(map[string]memory.RootEntry)
+	loadRoot := func(rid string) (memory.RootEntry, bool) {
+		if r, ok := rootCache[rid]; ok {
+			return r, true
+		}
+		r, rerr := e.getRootByID(ctx, rid)
+		if rerr != nil {
+			return r, false
+		}
+		rootCache[rid] = r
+		return r, true
+	}
 
 	rows, err := e.handles.RO.QueryContext(ctx, `
-		SELECT target_key, rel_path, enriched_summary, aliases_json, verified_at, enriched_hash,
-		       canonical_status, superseded_by, authority_weight
+		SELECT target_key, root_id, rel_path, role, scope, title, summary, tags_json,
+		       knowledge_kind, volatility, canonical_status, superseded_by, authority_weight,
+		       enriched_summary, aliases_json, verified_at, enriched_hash
 		FROM knowledge_targets
-		WHERE enriched_summary != ''
-		   OR (aliases_json != '' AND aliases_json != '[]')
-		   OR verified_at != ''
-		   OR enriched_hash != ''
-		   OR canonical_status IN ('canonical', 'superseded', 'archived')
-		   OR ABS(authority_weight - 1.0) > 0.0001`)
+		WHERE status = 'active'`)
 	if err != nil {
 		return 0, "", err
 	}
@@ -305,36 +369,132 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 	nowStr := e.nowRFC3339()
 	exported := 0
 	for rows.Next() {
-		var tk, relPath, enrSum, aliasJSON, verAt, enrHash, canon, supBy string
+		var tk, rootID, relPath, role, scope, title, summary, tagsJSON string
+		var kk, vol, canon, supBy, enrSum, aliasJSON, verAt, enrHash string
 		var weight float64
-		if scanErr := rows.Scan(&tk, &relPath, &enrSum, &aliasJSON, &verAt, &enrHash, &canon, &supBy, &weight); scanErr != nil {
+		if scanErr := rows.Scan(
+			&tk, &rootID, &relPath, &role, &scope, &title, &summary, &tagsJSON,
+			&kk, &vol, &canon, &supBy, &weight,
+			&enrSum, &aliasJSON, &verAt, &enrHash,
+		); scanErr != nil {
 			continue
 		}
+		tags := unmarshalStringSlice(tagsJSON)
 		aliases := unmarshalStringSlice(aliasJSON)
 		hasEnriched := strings.TrimSpace(enrSum) != "" || len(aliases) > 0 || strings.TrimSpace(verAt) != "" || strings.TrimSpace(enrHash) != ""
 		hasCuratedStatus := canon == "superseded" || canon == "archived" || (canon == "canonical" && !computeVersionFamily(relPath).IsMaster)
 		hasCuratedWeight := math.Abs(weight-1.0) > 0.0001 && weight >= 0.5 && weight <= 2.0
-		if !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
-			continue
+
+		// Compare against what a fresh crawl of the file on disk would produce so we
+		// export EVERY curated column (role, scope, title, summary, tags, kind,
+		// volatility, status, weight, enrichment) without exporting uncurated files.
+		var base *targetUpsertInput
+		if root, ok := loadRoot(rootID); ok {
+			if confined, cerr := confinedPath(root.AbsPath, relPath, false); cerr == nil {
+				if meta, hashHex, merr := extractFileMetadata(confined, relPath, root); merr == nil {
+					b := mergeTargetPrecedence(root, relPath, meta, hashHex, CurationEntry{}, nil)
+					base = &b
+				}
+			}
 		}
-		entry := CurationEntry{
-			EnrichedSummary: strings.TrimSpace(enrSum),
-			Aliases:         aliases,
-			VerifiedAt:      strings.TrimSpace(verAt),
-			EnrichedHash:    strings.TrimSpace(enrHash),
-			UpdatedAt:       nowStr,
-			UpdatedBy:       "sqlite-auto-export",
+
+		var entry CurationEntry
+		changed := false
+		if strings.TrimSpace(enrSum) != "" {
+			entry.EnrichedSummary = strings.TrimSpace(enrSum)
+			changed = true
 		}
-		if hasCuratedStatus {
+		if len(aliases) > 0 && (base == nil || !sameFoldedStringSet(aliases, base.Aliases)) {
+			entry.Aliases = aliases
+			changed = true
+		}
+		if strings.TrimSpace(verAt) != "" && (base == nil || strings.TrimSpace(verAt) != strings.TrimSpace(base.VerifiedAt)) {
+			entry.VerifiedAt = strings.TrimSpace(verAt)
+			changed = true
+		}
+		if strings.TrimSpace(enrHash) != "" {
+			entry.EnrichedHash = strings.TrimSpace(enrHash)
+			changed = true
+		}
+		if hasCuratedStatus || (base != nil && canon != "" && canon != base.CanonicalStatus) {
 			entry.CanonicalStatus = canon
 			if canon == "superseded" && strings.TrimSpace(supBy) != "" {
 				entry.SupersededBy = strings.TrimSpace(supBy)
 			}
+			changed = true
 		}
-		if hasCuratedWeight {
+		if hasCuratedWeight || (base != nil && math.Abs(weight-base.AuthorityWeight) > 0.0001 && weight >= 0.5 && weight <= 2.0) {
 			w := clampAuthorityWeight(weight)
 			entry.AuthorityWeight = &w
+			changed = true
 		}
+
+		if base != nil {
+			if role != "" && role != base.Role {
+				entry.Role = role
+				changed = true
+			}
+			if scope != "" && scope != base.Scope {
+				entry.Scope = scope
+				changed = true
+			}
+			if title != "" && title != base.Title {
+				entry.Title = title
+				changed = true
+			}
+			if summary != "" && summary != base.Summary {
+				entry.Summary = summary
+				changed = true
+			}
+			if len(tags) > 0 && !sameFoldedStringSet(tags, base.Tags) {
+				entry.Tags = tags
+				changed = true
+			}
+			if kk != "" && kk != base.KnowledgeKind {
+				entry.KnowledgeKind = kk
+				changed = true
+			}
+			if vol != "" && vol != base.Volatility {
+				entry.Volatility = vol
+				changed = true
+			}
+		} else {
+			// File unavailable on disk: fall back to audit/curation signals and export
+			// all non-empty curated columns so nothing is dropped.
+			hasFallbackSignal := curatedInAudit[tk] || hasEnriched || hasCuratedStatus || hasCuratedWeight ||
+				(kk != "" && kk != "note") || (vol != "" && vol != "evergreen")
+			if !hasFallbackSignal {
+				continue
+			}
+			if role != "" {
+				entry.Role = role
+			}
+			if scope != "" {
+				entry.Scope = scope
+			}
+			if title != "" {
+				entry.Title = title
+			}
+			if summary != "" {
+				entry.Summary = summary
+			}
+			if len(tags) > 0 {
+				entry.Tags = tags
+			}
+			if kk != "" {
+				entry.KnowledgeKind = kk
+			}
+			if vol != "" {
+				entry.Volatility = vol
+			}
+			changed = true
+		}
+
+		if !changed {
+			continue
+		}
+		entry.UpdatedAt = nowStr
+		entry.UpdatedBy = "sqlite-auto-export"
 		ov.Targets[tk] = entry
 		exported++
 	}

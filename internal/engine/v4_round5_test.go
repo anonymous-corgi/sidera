@@ -2,6 +2,8 @@ package engine_test
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,5 +210,376 @@ path_rules:
 	}
 	if len(diag.PendingProposals) != 1 || !strings.Contains(diag.PendingProposals[0].AwaitingHumanReason, "governance.human_actors") {
 		t.Fatalf("#155b: expected awaiting_human_reason to note empty governance.human_actors, got %+v", diag.PendingProposals)
+	}
+}
+
+func TestRound5_156_BasenameCollisionVsUniqueAndFullPath(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+
+	// 10 skills/*/SKILL.md + 1 doc about SKILL.md frontmatter fields.
+	for i := 0; i < 10; i++ {
+		dir := filepath.Join(wsDir, "skills", fmt.Sprintf("skill-%02d", i))
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(fmt.Sprintf("# Skill %02d\nRoutine checklist for task %02d.\n", i, i)), 0o644)
+	}
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "skill-frontmatter.md"), []byte("# SKILL.md Frontmatter Fields\nEvery SKILL.md header defines frontmatter fields: name, description, and trigger keywords.\n"), 0o644)
+
+	// 8 roles/<name>/ROLE.md.
+	roleNames := []string{"alpha", "beta", "gamma", "delta", "oncall", "release", "security", "zeta"}
+	for _, rn := range roleNames {
+		dir := filepath.Join(wsDir, "roles", rn)
+		_ = os.MkdirAll(dir, 0o755)
+		body := fmt.Sprintf("# %s Role\nStandard responsibilities for %s.\n", rn, rn)
+		if rn == "oncall" {
+			body = "# Oncall Role\nCovers oncall triage, incident escalation, and alert response.\n"
+		}
+		_ = os.WriteFile(filepath.Join(dir, "ROLE.md"), []byte(body), 0o644)
+	}
+
+	// Unique filename ops/deploy.md.
+	_ = os.MkdirAll(filepath.Join(wsDir, "ops"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "ops", "deploy.md"), []byte("# Release Steps\nRun canary checks before traffic cutover.\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark skill-00/SKILL.md superseded.
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "skills/skill-00/SKILL.md",
+		Actor: "guardian-agent", CanonicalStatus: "superseded", SupersededBy: "ws:skills/skill-01/SKILL.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. "SKILL.md frontmatter fields" -> docs/skill-frontmatter.md must be Top-1,
+	//    and superseded skill-00/SKILL.md must NOT be surfaced at top.
+	r1, err := eng.Recall(ctx, memory.RecallRequest{Query: "SKILL.md frontmatter fields", Limit: 8, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r1.Targets) == 0 || r1.Targets[0].RelPath != "docs/skill-frontmatter.md" {
+		t.Fatalf("#156: expected docs/skill-frontmatter.md Top-1 for 'SKILL.md frontmatter fields', got %+v", r1.Targets)
+	}
+	for _, tgt := range r1.Targets {
+		if tgt.RelPath == "skills/skill-00/SKILL.md" {
+			t.Fatalf("#156: superseded skill-00/SKILL.md should not bypass hiding on ambiguous basename query, got %+v", r1.Targets)
+		}
+	}
+
+	// 2. All three ROLE.md queries must return roles/oncall/ROLE.md as Top-1!
+	for _, q := range []string{
+		"which ROLE.md covers oncall triage",
+		"oncall ROLE.md",
+		"roles/oncall/ROLE.md",
+	} {
+		r, err := eng.Recall(ctx, memory.RecallRequest{Query: q, Limit: 8, SkipTelemetry: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Targets) == 0 || r.Targets[0].RelPath != "roles/oncall/ROLE.md" {
+			t.Fatalf("#156: expected roles/oncall/ROLE.md Top-1 for %q, got %+v", q, r.Targets)
+		}
+	}
+
+	// 3. Unique basename "deploy.md" still boosts ops/deploy.md to Top-1.
+	r3, err := eng.Recall(ctx, memory.RecallRequest{Query: "deploy.md", Limit: 5, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r3.Targets) == 0 || r3.Targets[0].RelPath != "ops/deploy.md" {
+		t.Fatalf("#156: expected unique basename 'deploy.md' to return ops/deploy.md Top-1, got %+v", r3.Targets)
+	}
+}
+
+func TestRound5_157_SingleRuneCJKAfterStopSplit(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "go-lock.md"), []byte("# Go 锁机制\n介绍互斥锁和读写锁的基本原则。\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "dist-lock.md"), []byte("# 分布式锁\n使用租约机制避免死锁。\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "redis-usage.md"), []byte("# Redis 用法\n连接池与超时配置指南。\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Recall(ctx, memory.RecallRequest{Query: "锁怎么用", Limit: 5, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Targets) < 2 {
+		t.Fatalf("#157: expected '锁怎么用' to return both lock docs, got %+v", res.Targets)
+	}
+	foundGo, foundDist := false, false
+	for _, tgt := range res.Targets {
+		if tgt.RelPath == "go-lock.md" {
+			foundGo = true
+		}
+		if tgt.RelPath == "dist-lock.md" {
+			foundDist = true
+		}
+	}
+	if !foundGo || !foundDist {
+		t.Fatalf("#157: expected both go-lock.md and dist-lock.md for '锁怎么用', got %+v", res.Targets)
+	}
+}
+
+func TestRound5_158_CurationFullExportLegacyDefaultAndMissingParentDir(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "a.md"), []byte("# A\nPlain doc content.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "b.md"), []byte("# B\nUncurated sibling doc.\n"), 0o644)
+
+	// (a) Full-column export when curation.yaml vanishes: role, title, tags, knowledge_kind, volatility preserved!
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "db-a", "memory.db")
+	cfg.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode:          "upsert_target",
+		RootID:        "ws",
+		RelPath:       "a.md",
+		Actor:         "guardian-agent",
+		Role:          "domain",
+		Title:         "Router handbook",
+		Tags:          []string{"network"},
+		KnowledgeKind: "fact_sheet",
+		Volatility:    "stateful",
+	}); err != nil {
+		t.Fatalf("curate a.md: %v", err)
+	}
+	curPath := eng.CurationFilePath()
+	if err := os.Remove(curPath); err != nil {
+		t.Fatal(err)
+	}
+	pres, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pres.Meta["curation_exported"] != 1 {
+		t.Fatalf("#158a: expected exactly 1 curated target exported (not uncurated b.md), got meta=%+v", pres.Meta)
+	}
+	cat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotA *memory.TargetSummary
+	for i := range cat.Targets {
+		if cat.Targets[i].RelPath == "a.md" {
+			gotA = &cat.Targets[i]
+		}
+	}
+	if gotA == nil || gotA.Role != "domain" || gotA.Title != "Router handbook" ||
+		gotA.KnowledgeKind != "fact_sheet" || gotA.Volatility != "stateful" ||
+		len(gotA.Tags) != 1 || gotA.Tags[0] != "network" {
+		t.Fatalf("#158a: curated columns lost on overlay export/replay: %+v", gotA)
+	}
+	_ = eng.Close()
+
+	// (b) Trigger 1: upgrade from pre-v6 where <config_dir>/curation.yaml exists and curation.file is unset.
+	legacyCfgDir := filepath.Join(tmp, "legacy-cfg")
+	legacyDBDir := filepath.Join(tmp, "legacy-db")
+	_ = os.MkdirAll(legacyCfgDir, 0o755)
+	_ = os.MkdirAll(legacyDBDir, 0o755)
+	legacyCurPath := filepath.Join(legacyCfgDir, "curation.yaml")
+	_ = os.WriteFile(legacyCurPath, []byte(`version: 1
+targets:
+  "ws:a.md":
+    role: domain
+    title: "Router handbook"
+    tags: ["network"]
+    knowledge_kind: fact_sheet
+    volatility: stateful
+`), 0o644)
+	cfgLegacy := config.Default()
+	cfgLegacy.LoadedFrom = filepath.Join(legacyCfgDir, "memory.yaml")
+	cfgLegacy.Database.Path = filepath.Join(legacyDBDir, "memory.db")
+	cfgLegacy.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	engLeg, err := engine.Open(ctx, cfgLegacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if engLeg.CurationFilePath() != legacyCurPath {
+		t.Fatalf("#158b: expected existing <config_dir>/curation.yaml %q to stay active, got %q", legacyCurPath, engLeg.CurationFilePath())
+	}
+	if _, err := engLeg.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	catLeg, err := engLeg.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legA *memory.TargetSummary
+	for i := range catLeg.Targets {
+		if catLeg.Targets[i].RelPath == "a.md" {
+			legA = &catLeg.Targets[i]
+		}
+	}
+	if legA == nil || legA.Role != "domain" || legA.Title != "Router handbook" || legA.KnowledgeKind != "fact_sheet" || legA.Volatility != "stateful" {
+		t.Fatalf("#158b: legacy <config_dir>/curation.yaml was ignored: %+v", legA)
+	}
+	_ = engLeg.Close()
+
+	// (c) Trigger 2: explicit curation.file whose parent directory is missing for one run
+	//     must NOT recreate the directory, must warn, and must preserve SQLite curation!
+	missingParent := filepath.Join(tmp, "unmounted-share")
+	missingCur := filepath.Join(missingParent, "curation.yaml")
+	cfgMissing := config.Default()
+	cfgMissing.Database.Path = filepath.Join(tmp, "db-a", "memory.db") // reuse SQLite with curated a.md
+	cfgMissing.Curation.File = missingCur
+	cfgMissing.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	engMiss, err := engine.Open(ctx, cfgMissing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engMiss.Close()
+	presMiss, err := engMiss.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(missingParent); !os.IsNotExist(statErr) {
+		t.Fatalf("#158b: crawl must NOT create missing parent dir %q for explicit curation.file", missingParent)
+	}
+	if presMiss.Meta["warnings"] == nil {
+		t.Fatalf("#158b: expected warning when explicit curation.file parent dir is missing, got meta=%+v", presMiss.Meta)
+	}
+	catMiss, err := engMiss.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missA *memory.TargetSummary
+	for i := range catMiss.Targets {
+		if catMiss.Targets[i].RelPath == "a.md" {
+			missA = &catMiss.Targets[i]
+		}
+	}
+	if missA == nil || missA.Role != "domain" || missA.Title != "Router handbook" || missA.KnowledgeKind != "fact_sheet" || missA.Volatility != "stateful" {
+		t.Fatalf("#158b: SQLite curation should be preserved when explicit curation.file parent dir is missing: %+v", missA)
+	}
+}
+
+func TestRound5_159_ExcludedRowsMarkedMissingAndStaleRuntimeRootClearsMarker(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "archive"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "live.md"), []byte("# Live Guide\nActive reference.\n"), 0o644)
+	for i := 1; i <= 5; i++ {
+		_ = os.WriteFile(filepath.Join(wsDir, "archive", fmt.Sprintf("old-%d.md", i)), []byte(fmt.Sprintf("# Archived %d\nOld archive payload.\n", i)), 0o644)
+	}
+
+	// (a) Index 6 files (1 live + 5 archive), then add exclude_paths: ["archive/**"] (>50%!).
+	dbPath := filepath.Join(tmp, "memory.db")
+	cfg1 := config.Default()
+	cfg1.Database.Path = dbPath
+	cfg1.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only"}}
+	eng1, err := engine.Open(ctx, cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	// Also register an ad-hoc runtime root whose directory will later disappear (#159b).
+	goneDir := filepath.Join(tmp, "gone-runtime")
+	_ = os.MkdirAll(goneDir, 0o755)
+	_ = os.WriteFile(filepath.Join(goneDir, "temp.md"), []byte("# Temp\n"), 0o644)
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", RootPaths: []string{goneDir}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng1.Close()
+
+	// Remove runtime root dir and simulate needs_presaturate = 1 (like post-v4 upgrade).
+	_ = os.RemoveAll(goneDir)
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES ('needs_presaturate', '1')`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	cfg2 := config.Default()
+	cfg2.Database.Path = dbPath
+	cfg2.ScanRoots = []config.RootConfig{{
+		ID:           "ws",
+		Path:         wsDir,
+		AccessMode:   "scan_only",
+		ExcludePaths: []string{"archive/**"},
+	}}
+	eng2, err := engine.Open(ctx, cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	pres, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pres.Meta["missing_marked"] != 5 {
+		t.Fatalf("#159a: expected all 5 newly-excluded archive rows marked missing despite >50%%, got meta=%+v", pres.Meta)
+	}
+	// Recall must NOT return excluded archive docs and needs_presaturate must be cleared!
+	rec, err := eng2.Recall(ctx, memory.RecallRequest{Query: "Old archive payload", Limit: 5, Actor: "worker-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Targets) != 0 {
+		t.Fatalf("#159a: recall still returned excluded archive files: %+v", rec.Targets)
+	}
+	if rec.Meta != nil && rec.Meta["hint"] != nil {
+		t.Fatalf("#159b: needs_presaturate should have cleared despite stale non-config root, got hint=%v", rec.Meta["hint"])
+	}
+	// Verify recall telemetry is active again (zero-hit recorded for "Old archive payload").
+	diag, err := eng2.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diag.SearchTelemetry == nil || len(diag.SearchTelemetry.ZeroHitQueries) == 0 {
+		t.Fatalf("#159b: expected recall telemetry to resume after needs_presaturate cleared, got %+v", diag.SearchTelemetry)
+	}
+	// #159b: Warning for unavailable non-config root must mention --retire-root.
+	warns, _ := pres.Meta["warnings"].([]string)
+	foundRetireHint := false
+	for _, w := range warns {
+		if strings.Contains(w, "--retire-root") {
+			foundRetireHint = true
+		}
+	}
+	if !foundRetireHint {
+		t.Fatalf("#159b: expected warning mentioning --retire-root for gone runtime root, got warnings=%v", warns)
 	}
 }
