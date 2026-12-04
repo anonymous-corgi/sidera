@@ -298,6 +298,10 @@ write_roots:
 		if code := cli.ExitCodeForError(err); code != cli.ExitForbidden {
 			t.Fatalf("#134: expected ExitForbidden (4) for SIDERA_ACTOR=alice-op on %v, got %d (%v)", args, code, err)
 		}
+		// #154: Refusal must NEVER echo the human handle or tell an agent to pass --actor <handle>!
+		if strings.Contains(err.Error(), "alice-op") {
+			t.Fatalf("#154: SIDERA_ACTOR refusal leaked human handle in error message: %v", err)
+		}
 	}
 
 	// Explicit --actor alice-op bypasses SIDERA_ACTOR check and succeeds!

@@ -89,9 +89,10 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 	actor := strings.TrimSpace(req.Actor)
 	nowStr := e.nowRFC3339()
 
-	// Opus B3 + #97: Code-enforced Tier 2 wall — non-human / guardian actors can
-	// never pass allow_protected.
-	if decision == "approve" && req.AllowProtected && (isGuardianActor(actor) || isAdapterDefaultActor(actor) || (len(e.cfg.Governance.HumanActors) > 0 && !e.isHumanActor(actor))) {
+	// Opus B3 + #97 + #161: Code-enforced Tier 2 wall — non-human / guardian actors can
+	// never pass allow_protected; configured governance.human_actors takes precedence
+	// over guardian substring checks (e.g. a human named "maintenance-lead").
+	if decision == "approve" && req.AllowProtected && !e.isHumanActor(actor) && (isGuardianActor(actor) || isAdapterDefaultActor(actor) || len(e.cfg.Governance.HumanActors) > 0) {
 		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
 			map[string]any{"status": prop.Status, "target_ref": prop.TargetRef},
 			map[string]any{"reason": "non-human actor forbidden from allow_protected"},
@@ -106,8 +107,8 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 					if root.PromotionPolicy == "guardian" && isAdapterDefaultActor(actor) {
 						return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to reject proposals on guardian root %q", memory.ErrForbidden, root.RootID)
 					}
-					if root.PromotionPolicy == "human_review" && (isGuardianActor(actor) || isAdapterDefaultActor(actor) || (len(e.cfg.Governance.HumanActors) > 0 && !e.isHumanActor(actor))) {
-						return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a human actor (got %q)", memory.ErrForbidden, root.RootID, actor)
+					if root.PromotionPolicy == "human_review" && !e.isHumanActor(actor) {
+						return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 					}
 				}
 			}
@@ -221,16 +222,9 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing allow_protected for actor %q on guardian root %q: configure governance.human_actors for human approvals", memory.ErrForbidden, actor, root.RootID)
 		}
 	case "human_review":
-		if isGuardianActor(actor) || isAdapterDefaultActor(actor) {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires an explicit human actor (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
-		}
-		if len(e.cfg.Governance.HumanActors) > 0 {
-			if !e.isHumanActor(actor) {
-				return memory.ResolveResponse{}, fmt.Errorf("%w: actor %q is not in governance.human_actors for human_review root %q", memory.ErrForbidden, actor, root.RootID)
-			}
-		} else if !strings.EqualFold(actor, "human") {
-			// #97d: Without governance.human_actors, invert default on human_review
-			// too (only explicit "human" is allowed until governance.human_actors is configured).
+		// #155b + #161: Require an explicit governance.human_actors identity
+		// (drop legacy "human" special case and check human_actors before guardian substrings).
+		if !e.isHumanActor(actor) {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
 		isHuman = true
@@ -352,7 +346,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 				return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has unattributed adapter-default author %q; explicit approval by a configured governance.human_actors identity is required on guardian root %q (workers should pass an explicit --actor or run sidera mcp --actor <worker-name>)",
 					memory.ErrForbidden, prop.ProposalID, auth, root.RootID)
 			}
-			if strings.EqualFold(auth, actor) || isGuardianActor(auth) {
+			if strings.EqualFold(auth, actor) || (!e.isHumanActor(auth) && isGuardianActor(auth)) {
 				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_self_approval", "proposal", prop.ProposalID, actor,
 					map[string]any{"authors": authors, "target_ref": prop.TargetRef},
 					map[string]any{"reason": "self-approval forbidden on guardian root"},
@@ -1109,6 +1103,22 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		}
 		isHuman = e.isHumanActor(actor)
 		if !isHuman {
+			if !e.isCurationAuthorized(actor) {
+				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
+					map[string]any{"target_ref": prop.TargetRef},
+					map[string]any{"reason": "non-guardian actor cannot revert on guardian root"},
+				)
+				return memory.ResolveResponse{}, fmt.Errorf("%w: non-human revert on guardian root %q requires a guardian/maintenance actor (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
+			}
+			for _, auth := range collectProposalAuthors(prop) {
+				if strings.EqualFold(auth, actor) {
+					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
+						map[string]any{"authors": collectProposalAuthors(prop), "target_ref": prop.TargetRef},
+						map[string]any{"reason": "proposal author cannot revert on guardian root"},
+					)
+					return memory.ResolveResponse{}, fmt.Errorf("%w: proposal author %q cannot revert proposal %q on guardian root %q", memory.ErrForbidden, actor, prop.ProposalID, root.RootID)
+				}
+			}
 			if !e.cfg.Lifecycle.GuardianLiveApply && !req.DryRun {
 				return memory.ResolveResponse{}, fmt.Errorf("%w: guardian_live_apply is disabled in config; ask the operator to enable lifecycle.guardian_live_apply: true or revert as a configured governance.human_actors identity", memory.ErrForbidden)
 			}
@@ -1127,14 +1137,8 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			}
 		}
 	case "human_review":
-		if isGuardianActor(actor) || isAdapterDefaultActor(actor) {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires an explicit human actor to revert (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
-		}
-		if len(e.cfg.Governance.HumanActors) > 0 {
-			if !e.isHumanActor(actor) {
-				return memory.ResolveResponse{}, fmt.Errorf("%w: actor %q is not in governance.human_actors for human_review root %q", memory.ErrForbidden, actor, root.RootID)
-			}
-		} else if !strings.EqualFold(actor, "human") {
+		// #155b + #161: Require a configured governance.human_actors identity (check before guardian substrings).
+		if !e.isHumanActor(actor) {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity to revert (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
 		isHuman = true

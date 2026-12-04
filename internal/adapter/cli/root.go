@@ -159,6 +159,7 @@ func NewRootCmd() *cobra.Command {
 				EnableResolve:  enableResolve && !disableResolve,
 				DisableResolve: !enableResolve || disableResolve,
 				DefaultActor:   defaultActor,
+				IsHumanActor:   cfg.IsHumanActor,
 			})
 		},
 	}
@@ -1149,7 +1150,7 @@ func resolveCLIActorChecked(cfg config.Config, flagVal, fallback string, require
 	}
 	if env := strings.TrimSpace(os.Getenv("SIDERA_ACTOR")); env != "" {
 		if cfg.IsHumanActor(env) || strings.EqualFold(env, "human") {
-			return "", fmt.Errorf("%w: SIDERA_ACTOR=%q matches a human operator identity; set SIDERA_ACTOR only to agent identities and pass explicit --actor %s for human actions", memory.ErrForbidden, env, env)
+			return "", fmt.Errorf("%w: SIDERA_ACTOR is set to a human operator identity; agents must pass their own --actor (for example --actor guardian-agent or --actor worker-1)", memory.ErrForbidden)
 		}
 		return env, nil
 	}

@@ -340,14 +340,25 @@ func TestDiscoverPathConfinementAndDrift(t *testing.T) {
 
 func TestReflectReadOnlyWorklistAndResolveWriteRootGate(t *testing.T) {
 	ctx := context.Background()
-	eng, baseTime := openTestEngine(t)
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
+	cfg.Search.EnableTrigram = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
+
+	baseTime := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("open test engine: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
 	cur := baseTime
 	eng.SetClock(func() time.Time { return cur })
 
 	scanDir := t.TempDir()
 	writeDir := t.TempDir()
 
-	_, err := eng.Discover(ctx, memory.DiscoverRequest{
+	_, err = eng.Discover(ctx, memory.DiscoverRequest{
 		Mode: "register_root",
 		Root: &memory.RootSpec{RootID: "scan-repo", Path: scanDir, AccessMode: "scan_only"},
 	})
@@ -464,7 +475,7 @@ func TestReflectReadOnlyWorklistAndResolveWriteRootGate(t *testing.T) {
 		ProposalID: goodProp.Proposal.ProposalID,
 		Decision:   "approve",
 		ApplyWrite: true,
-		Actor:      "human",
+		Actor:      "alice-op",
 	})
 	if err != nil {
 		t.Fatalf("resolve good proposal: %v", err)

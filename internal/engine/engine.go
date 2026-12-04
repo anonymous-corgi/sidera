@@ -138,20 +138,31 @@ func (e *CoreEngine) ValidateRootPolicies(ctx context.Context) []string {
 func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
 	var warnings []string
 	hasGuardian := false
+	hasHumanReview := false
 	for _, r := range e.cfg.WriteRoots {
-		if strings.EqualFold(strings.TrimSpace(r.PromotionPolicy), "guardian") {
+		switch strings.ToLower(strings.TrimSpace(r.PromotionPolicy)) {
+		case "guardian":
 			hasGuardian = true
-			break
+		case "human_review":
+			hasHumanReview = true
 		}
 	}
-	if !hasGuardian && e.handles != nil {
-		var cnt int
-		if e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'guardian'`).Scan(&cnt) == nil && cnt > 0 {
-			hasGuardian = true
+	if (!hasGuardian || !hasHumanReview) && e.handles != nil {
+		if !hasGuardian {
+			var cnt int
+			if e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'guardian'`).Scan(&cnt) == nil && cnt > 0 {
+				hasGuardian = true
+			}
+		}
+		if !hasHumanReview {
+			var cnt int
+			if e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'human_review'`).Scan(&cnt) == nil && cnt > 0 {
+				hasHumanReview = true
+			}
 		}
 	}
-	if hasGuardian && len(e.cfg.Governance.HumanActors) == 0 {
-		warnings = append(warnings, "guardian root configured without governance.human_actors; Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
+	if (hasGuardian || hasHumanReview) && len(e.cfg.Governance.HumanActors) == 0 {
+		warnings = append(warnings, "guardian or human_review root configured without governance.human_actors; human_review approvals, Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
 	}
 	if curPath := e.CurationFilePath(); curPath != "" {
 		if _, _, err := e.loadCurationOverlayWithAnomalies(); err != nil {

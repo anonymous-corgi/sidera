@@ -804,17 +804,17 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 	if err != nil || root.Status != "active" {
 		return
 	}
+	noHumanNote := ""
+	if len(e.cfg.Governance.HumanActors) == 0 {
+		noHumanNote = " (note: governance.human_actors is empty in memory.yaml)"
+	}
 	if root.PromotionPolicy == "human_review" {
 		p.AwaitingHuman = true
-		p.AwaitingHumanReason = "human_review root requires human approval"
+		p.AwaitingHumanReason = "human_review root requires human approval" + noHumanNote
 		return
 	}
 	if root.PromotionPolicy != "guardian" {
 		return
-	}
-	noHumanNote := ""
-	if len(e.cfg.Governance.HumanActors) == 0 {
-		noHumanNote = " (note: governance.human_actors is empty in memory.yaml)"
 	}
 
 	// #138: Check guardian policy FIRST so if a path matches no path_rule or uses
@@ -863,7 +863,7 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 			p.AwaitingHumanReason = fmt.Sprintf("adapter-default author %q; human approval required%s", auth, noHumanNote)
 			return
 		}
-		if isGuardianActor(auth) {
+		if !e.isHumanActor(auth) && isGuardianActor(auth) {
 			p.AwaitingHuman = true
 			p.AwaitingHumanReason = fmt.Sprintf("authored/revised by guardian actor %q (anti-self-approval)%s", auth, noHumanNote)
 			return

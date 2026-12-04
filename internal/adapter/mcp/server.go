@@ -32,6 +32,10 @@ type Options struct {
 	// omit actor (#136; e.g. "worker-1" via `sidera mcp --actor worker-1`).
 	// Defaults to "mcp" if omitted.
 	DefaultActor string
+	// IsHumanActor reports whether a per-call actor matches a configured
+	// governance.human_actors identity (#155a). If nil and eng is *engine.CoreEngine,
+	// NewServer falls back to eng.IsHumanActor automatically.
+	IsHumanActor func(string) bool
 }
 
 func isRestrictedTargetMutation(in memory.DiscoverRequest) bool {
@@ -57,6 +61,24 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		sessionActor = "mcp"
 	}
 	resolveEnabled := opts.EnableResolve && !opts.DisableResolve
+	isHumanFn := opts.IsHumanActor
+	if isHumanFn == nil {
+		if ce, ok := eng.(*engine.CoreEngine); ok {
+			isHumanFn = ce.IsHumanActor
+		}
+	}
+	// #155a: Humans do not type MCP JSON-RPC calls; refuse any per-call actor
+	// matching governance.human_actors (or legacy "human") across all MCP tools.
+	rejectHumanActor := func(actor string) error {
+		a := strings.TrimSpace(actor)
+		if a == "" {
+			return nil
+		}
+		if strings.EqualFold(a, "human") || (isHumanFn != nil && isHumanFn(a)) {
+			return fmt.Errorf("%w: MCP requests cannot use a human operator identity; pass an agent identity such as worker-1 or guardian-agent", memory.ErrForbidden)
+		}
+		return nil
+	}
 
 	s := mcp.NewServer(
 		&mcp.Implementation{
@@ -80,6 +102,9 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Name:        "sidera_recall",
 		Description: "Search and retrieve ranked memories (with weighted FTS5/CJK trigram, decay, bi-temporal as_of, L2 payload fetch), matching indexed host skills/rules/domains/knowledge targets (with version-family & skill grouping, explain), and registered external/task sources.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.RecallRequest) (*mcp.CallToolResult, memory.RecallResponse, error) {
+		if err := rejectHumanActor(in.Actor); err != nil {
+			return nil, memory.RecallResponse{}, err
+		}
 		if strings.TrimSpace(in.Actor) == "" {
 			in.Actor = sessionActor
 		}
@@ -91,6 +116,14 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Name:        "sidera_record",
 		Description: "Store or evolve memories via 4-way admission (auto_check -> ADD/REINFORCE/SUPERSEDE/NOOP), record override feedback, pin/unpin, archive/restore, or batch writes.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.RecordRequest) (*mcp.CallToolResult, memory.RecordResponse, error) {
+		if err := rejectHumanActor(in.Actor); err != nil {
+			return nil, memory.RecordResponse{}, err
+		}
+		for _, item := range in.Batch {
+			if err := rejectHumanActor(item.Actor); err != nil {
+				return nil, memory.RecordResponse{}, err
+			}
+		}
 		if strings.TrimSpace(in.Actor) == "" {
 			in.Actor = sessionActor
 		}
@@ -102,6 +135,9 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Name:        "sidera_discover",
 		Description: "Map the host environment: register scan/write roots, presaturate directories, upsert targets, recompute links/families, check drift (with untracked files & manifest.json), sync Markdown proposals/evidence, or register external/self-managed tables.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.DiscoverRequest) (*mcp.CallToolResult, memory.DiscoverResponse, error) {
+		if err := rejectHumanActor(in.Actor); err != nil {
+			return nil, memory.DiscoverResponse{}, err
+		}
 		// Opus B1 + #132: restricted worker MCP sessions block privileged target
 		// metadata mutations (including role/title/summary/scope/tags/mark_missing/retire_root).
 		if !resolveEnabled && isRestrictedTargetMutation(in) {
@@ -118,6 +154,9 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Name:        "sidera_reflect",
 		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), independent typed session evidence (mode=evidence), or target usage/accuracy feedback (mode=feedback: adopted|verified|misleading).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ReflectRequest) (*mcp.CallToolResult, memory.ReflectResponse, error) {
+		if err := rejectHumanActor(in.Actor); err != nil {
+			return nil, memory.ReflectResponse{}, err
+		}
 		if strings.TrimSpace(in.Actor) == "" {
 			in.Actor = sessionActor
 		}
@@ -130,6 +169,9 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 			Name:        "sidera_resolve",
 			Description: "Governance execution gate for Human operators, Guardian maintenance agent sessions (promotion_policy=guardian), or deterministic quorum settlement (mode=settle_quorum, dry_run). Supports approve, reject, and one-step snapshot revert.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ResolveRequest) (*mcp.CallToolResult, memory.ResolveResponse, error) {
+			if err := rejectHumanActor(in.Actor); err != nil {
+				return nil, memory.ResolveResponse{}, err
+			}
 			// #97b: Never default resolve actor to a privileged name.
 			if strings.TrimSpace(in.Actor) == "" {
 				in.Actor = sessionActor

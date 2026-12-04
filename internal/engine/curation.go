@@ -109,6 +109,12 @@ func isAdapterDefaultActor(actor string) bool {
 	}
 }
 
+// IsHumanActor reports whether actor explicitly matches a configured
+// governance.human_actors entry (#97 inverted default, #155a MCP check).
+func (e *CoreEngine) IsHumanActor(actor string) bool {
+	return e.isHumanActor(actor)
+}
+
 // isHumanActor reports whether actor explicitly matches a configured
 // governance.human_actors entry (#97 inverted default).
 func (e *CoreEngine) isHumanActor(actor string) bool {

@@ -219,3 +219,64 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("#136: expected proposal created_by='worker-mcp-1', got %+v", catProps.Proposals)
 	}
 }
+
+func TestRound5_155a_MCPRejectsPerCallHumanActors(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "mcp.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{{
+		ID:              "ws",
+		Path:            wsDir,
+		AccessMode:      "read_write",
+		PromotionPolicy: "human_review",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Even with EnableResolve=true and without passing IsHumanActor explicitly in Options,
+	// NewServer automatically enforces CoreEngine's human_actors check on every per-call actor.
+	srv := mcpadapter.NewServer(eng, mcpadapter.Options{
+		Version:       "0.3.0-test",
+		EnableResolve: true,
+		DefaultActor:  "guardian-agent",
+	})
+	srvT, cliT := mcp.NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, srvT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cliSession, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil).Connect(ctx, cliT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliSession.Close()
+
+	for _, actor := range []string{"alice-op", "ALICE-OP", "human"} {
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"sidera_recall", map[string]any{"query": "test", "actor": actor}},
+			{"sidera_record", map[string]any{"scope": "docs", "title": "t", "summary": "s", "actor": actor}},
+			{"sidera_record", map[string]any{"batch": []map[string]any{{"scope": "docs", "title": "t", "summary": "s", "actor": actor}}}},
+			{"sidera_discover", map[string]any{"mode": "presaturate", "actor": actor}},
+			{"sidera_reflect", map[string]any{"mode": "diagnose", "actor": actor}},
+			{"sidera_resolve", map[string]any{"proposal_id": "P-1", "decision": "approve", "allow_protected": true, "actor": actor}},
+		} {
+			res, callErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
+				Name:      tc.tool,
+				Arguments: tc.args,
+			})
+			if callErr == nil && (res == nil || !res.IsError) {
+				t.Fatalf("#155a: expected %s with actor=%q to be refused over MCP, got res=%+v", tc.tool, actor, res)
+			}
+		}
+	}
+}

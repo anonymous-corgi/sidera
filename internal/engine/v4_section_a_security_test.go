@@ -611,17 +611,15 @@ func TestRound4_97d_HumanReviewWithoutGovernanceRefusesAgentNames(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{"Guardian Agent", "sidera-guardian", "worker-1", "cli", "mcp", ""} {
+	for _, bad := range []string{"Guardian Agent", "sidera-guardian", "worker-1", "cli", "mcp", "", "human"} {
 		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 			ProposalID: p.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: bad,
-		}); err == nil {
-			t.Fatalf("#97d: human_review without governance block accepted non-human actor %q", bad)
+		}); err == nil || !strings.Contains(err.Error(), "governance.human_actors") {
+			t.Fatalf("#97d/#155b: human_review without governance block should refuse actor %q and name governance.human_actors, got err=%v", bad, err)
 		}
 	}
-	// Explicit legacy "human" still succeeds.
-	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: p.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "human",
-	}); err != nil || res.Status != "applied" {
-		t.Fatalf("#97d: explicit 'human' should succeed on unconfigured human_review root: err=%v res=%+v", err, res)
+	// #155b: Startup/ConfigWarnings must warn for human_review root without governance.human_actors too.
+	if warns := eng.ConfigWarnings(ctx); len(warns) == 0 || !strings.Contains(warns[0], "governance.human_actors") {
+		t.Fatalf("#155b: expected ConfigWarnings to mention governance.human_actors for human_review root, got %v", warns)
 	}
 }
