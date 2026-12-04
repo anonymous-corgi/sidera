@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,6 +63,7 @@ type evidenceFrontmatter struct {
 type fileSnapshotDisk struct {
 	SnapshotID    string `json:"snapshot_id"`
 	ProposalID    string `json:"proposal_id"`
+	PatchRev      int    `json:"patch_rev,omitempty"`
 	RootID        string `json:"root_id"`
 	RelPath       string `json:"rel_path"`
 	Existed       bool   `json:"existed"`
@@ -382,6 +384,14 @@ func (e *CoreEngine) writeEvidenceMarkdown(ev memory.ProposalEvidence, counterPa
 	return dest, nil
 }
 
+// ErrSnapshotMirrorExists indicates a pre-apply snapshot mirror already exists
+// on disk at the target (proposal_id, patch_rev) slot (#107).
+var ErrSnapshotMirrorExists = errors.New("snapshot mirror already exists")
+
+func snapshotMirrorFileName(proposalID string, patchRev int) string {
+	return fmt.Sprintf("%s--rev%d.json", sanitizeFilePart(proposalID), max(patchRev, 1))
+}
+
 func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) {
 	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
@@ -390,7 +400,9 @@ func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) 
 	if err := fsutil.EnsureDir(snapDir, 0o755); err != nil {
 		return "", fmt.Errorf("create snapshots dir: %w", err)
 	}
-	dest := filepath.Join(snapDir, sanitizeFilePart(snap.ProposalID)+".json")
+	// #107: Key snapshot mirrors by both proposal_id and patch_rev so SUPERSEDE
+	// revisions never collide on an older leftover mirror.
+	dest := filepath.Join(snapDir, snapshotMirrorFileName(snap.ProposalID, snap.PatchRev))
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return "", err
@@ -400,7 +412,7 @@ func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) 
 	f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return dest, fmt.Errorf("snapshot mirror %q already exists; refusing to overwrite pre-apply snapshot", dest)
+			return dest, fmt.Errorf("%w: %q; refusing to overwrite pre-apply snapshot", ErrSnapshotMirrorExists, dest)
 		}
 		return "", fmt.Errorf("create snapshot mirror %q: %w", dest, err)
 	}
@@ -441,12 +453,7 @@ func (e *CoreEngine) writePreRevertSnapshotMirror(snap fileSnapshotDisk) (string
 	return dest, nil
 }
 
-func (e *CoreEngine) loadSnapshotMirror(proposalID string) (*fileSnapshotDisk, error) {
-	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
-	if err != nil || !enabled {
-		return nil, nil
-	}
-	p := filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json")
+func (e *CoreEngine) loadSnapshotMirrorAtPath(p string) (*fileSnapshotDisk, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -459,6 +466,99 @@ func (e *CoreEngine) loadSnapshotMirror(proposalID string) (*fileSnapshotDisk, e
 		return nil, err
 	}
 	return &snap, nil
+}
+
+func parseMirrorRev(name, prefix string) int {
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".json") {
+		return 0
+	}
+	raw := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".json")
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// loadSnapshotMirrorExactRev loads only the mirror matching (proposalID, patchRev),
+// plus legacy <id>.json when patchRev <= 1. Used during apply/reconciliation so
+// a SUPERSEDE rev N never collides with an older rev's leftover mirror (#107).
+func (e *CoreEngine) loadSnapshotMirrorExactRev(proposalID string, patchRev int) (*fileSnapshotDisk, error) {
+	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return nil, nil
+	}
+	rev := max(patchRev, 1)
+	if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, snapshotMirrorFileName(proposalID, rev))); err != nil || snap != nil {
+		return snap, err
+	}
+	if rev <= 1 {
+		return e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json"))
+	}
+	return nil, nil
+}
+
+func (e *CoreEngine) loadSnapshotMirrorForRev(proposalID string, patchRev int) (*fileSnapshotDisk, error) {
+	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return nil, nil
+	}
+	if patchRev > 0 {
+		if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, snapshotMirrorFileName(proposalID, patchRev))); err != nil || snap != nil {
+			return snap, err
+		}
+	}
+	// Fall back to any <id>--rev*.json (highest numeric rev first), then legacy <id>.json.
+	prefix := sanitizeFilePart(proposalID) + "--rev"
+	if entries, rerr := os.ReadDir(snapDir); rerr == nil {
+		type revFile struct {
+			name string
+			rev  int
+		}
+		var revMatches []revFile
+		for _, ent := range entries {
+			name := ent.Name()
+			if !ent.IsDir() {
+				if r := parseMirrorRev(name, prefix); r > 0 {
+					revMatches = append(revMatches, revFile{name: name, rev: r})
+				}
+			}
+		}
+		sort.Slice(revMatches, func(i, j int) bool { return revMatches[i].rev > revMatches[j].rev })
+		for _, rf := range revMatches {
+			if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, rf.name)); err == nil && snap != nil {
+				return snap, nil
+			}
+		}
+	}
+	return e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json"))
+}
+
+func (e *CoreEngine) loadSnapshotMirror(proposalID string) (*fileSnapshotDisk, error) {
+	return e.loadSnapshotMirrorForRev(proposalID, 0)
+}
+
+// retryPendingWriteBacks repairs terminal proposal statuses whose Markdown
+// mirror lagged behind local SQLite (#106), independent of quorum_live_apply.
+func (e *CoreEngine) retryPendingWriteBacks(ctx context.Context, proposalIDs []string) (repaired int, warnings []string) {
+	seen := make(map[string]bool)
+	for _, pid := range proposalIDs {
+		if pid == "" || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		p, err := e.getProposalByID(ctx, pid)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("retry markdown write-back load %q failed: %v", pid, err))
+			continue
+		}
+		if _, werr := e.writeProposalMarkdown(p); werr != nil {
+			warnings = append(warnings, fmt.Sprintf("retry markdown write-back for %q failed: %v", pid, werr))
+			continue
+		}
+		repaired++
+	}
+	return repaired, warnings
 }
 
 func isTerminalProposalStatus(status string) bool {
@@ -1107,16 +1207,27 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	) == nil
 	incomingRev := max(p.PatchRev, 1)
 
+	// #106: Track when local DB terminal status is ahead of disk Markdown so
+	// Resolve can immediately retry write-back without needing curator run.
+	needsWriteBack := false
 	if !(hasExisting && incomingRev < existingPatchRev) {
+		diskStatus := p.Status
 		if p.Status == "" {
 			if existingStatus != "" {
 				p.Status = existingStatus
 			} else {
 				p.Status = "pending"
 			}
+			if hasExisting && incomingRev <= existingPatchRev && isTerminalProposalStatus(existingStatus) {
+				needsWriteBack = true
+			}
 		} else if hasExisting && incomingRev <= existingPatchRev && proposalStatusRank(existingStatus) > proposalStatusRank(p.Status) {
 			p.Status = existingStatus
+			if isTerminalProposalStatus(existingStatus) {
+				needsWriteBack = true
+			}
 		}
+		_ = diskStatus
 		if p.SnapshotID == "" {
 			p.SnapshotID = existingSnap
 		}
@@ -1227,7 +1338,13 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 		)
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if needsWriteBack {
+		_, _ = e.retryPendingWriteBacks(ctx, []string{proposalID})
+	}
+	return nil
 }
 
 func (e *CoreEngine) defaultQuorumRootID(ctx context.Context) string {

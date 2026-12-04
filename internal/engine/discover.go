@@ -76,9 +76,23 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		if err != nil {
 			return memory.DiscoverResponse{}, err
 		}
+		// #106: Retry lagging Markdown write-backs for already-committed terminal
+		// proposals automatically without requiring curator run / quorum_live_apply.
+		repaired := 0
+		if len(rep.NeedsWriteBack) > 0 {
+			var wbWarn []string
+			repaired, wbWarn = e.retryPendingWriteBacks(ctx, rep.NeedsWriteBack)
+			rep.Warnings = append(rep.Warnings, wbWarn...)
+		}
 		var meta map[string]any
-		if len(rep.Warnings) > 0 {
-			meta = map[string]any{"warnings": rep.Warnings}
+		if len(rep.Warnings) > 0 || repaired > 0 {
+			meta = map[string]any{}
+			if len(rep.Warnings) > 0 {
+				meta["warnings"] = rep.Warnings
+			}
+			if repaired > 0 {
+				meta["writebacks_repaired"] = repaired
+			}
 		}
 		return memory.DiscoverResponse{
 			Status:          "ok",

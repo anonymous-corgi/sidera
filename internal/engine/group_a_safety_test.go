@@ -423,7 +423,7 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 	snaps, _ := os.ReadDir(filepath.Join(evoDir, "snapshots"))
 	foundPreApply, foundPreRevert := false, false
 	for _, s := range snaps {
-		if s.Name() == "P-rev-safe.json" {
+		if s.Name() == "P-rev-safe--rev1.json" || s.Name() == "P-rev-safe.json" {
 			foundPreApply = true
 		}
 		if strings.HasPrefix(s.Name(), "P-rev-safe--pre-revert-") {

@@ -359,10 +359,10 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		curBytes = b
 	}
 
-	// #56: Reconcile a pending/contested/approved proposal whose pre-apply
-	// snapshot mirror <id>.json already exists (e.g. crash between mirror write
-	// and DB commit, or lagging write-back) instead of looping as skipped forever.
-	if mirror, merr := e.loadSnapshotMirror(prop.ProposalID); merr == nil && mirror != nil {
+	// #56 + #107: Reconcile a pending/contested/approved proposal whose pre-apply
+	// snapshot mirror for (proposal_id, patch_rev) already exists (e.g. crash between
+	// mirror write and DB commit, or lagging write-back) instead of looping as skipped forever.
+	if mirror, merr := e.loadSnapshotMirrorExactRev(prop.ProposalID, prop.PatchRev); merr == nil && mirror != nil {
 		curSHA := ""
 		if existed {
 			curSHA = sha256Hex(curBytes)
@@ -724,24 +724,48 @@ func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?
+		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
-		mirror.SnapshotID, nowStr, actor, prop.ProposalID, prop.PatchRev,
+		mirror.SnapshotID, nowStr, actor, actor, prop.ProposalID, prop.PatchRev,
 	)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("proposal %q (rev %d) is no longer open", prop.ProposalID, prop.PatchRev)
+		return fmt.Errorf("%w: proposal %q (rev %d) is no longer open", memory.ErrConflict, prop.ProposalID, prop.PatchRev)
+	}
+	for _, memID := range prop.EvidenceIDs {
+		if _, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'promoted', updated_at = ? WHERE id = ?`, nowStr, memID); err != nil {
+			return err
+		}
 	}
 	if err := e.logAudit(ctx, tx, "proposal.reconcile_apply", "proposal", prop.ProposalID, actor,
 		map[string]any{"status": prop.Status},
-		map[string]any{"status": "applied", "snapshot_id": mirror.SnapshotID, "post_sha": mirror.PostSHA},
+		map[string]any{"status": "applied", "snapshot_id": mirror.SnapshotID, "post_sha": mirror.PostSHA, "applied_by": actor},
 	); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+
+	// Refresh target index for the reconciled write (best-effort, matching applyPatchWithSnapshot).
+	if root, rerr := e.getRootByID(ctx, mirror.RootID); rerr == nil {
+		relPath := cleanRelPath(mirror.RelPath)
+		if mirror.PostSHA == "" {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, relPath)
+		} else if confined, _, _, cerr := confinedPathWithRel(root.AbsPath, relPath, true); cerr == nil {
+			if meta, hashHex, merr := extractFileMetadata(confined, relPath, root); merr == nil {
+				ov, oerr := e.loadCurationOverlay()
+				var ovEntry CurationEntry
+				if oerr == nil {
+					ovEntry = ov.Targets[makeTargetKey(root.RootID, relPath)]
+				}
+				rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
+				_, _ = e.upsertTargetRow(ctx, root, rowInput)
+				_, _ = e.recomputeLinksAndFamilies(ctx)
+			}
+		}
 	}
 
 	updated, err := e.getProposalByID(ctx, prop.ProposalID)

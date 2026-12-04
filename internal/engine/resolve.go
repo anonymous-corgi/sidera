@@ -356,6 +356,17 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}
 	}
 
+	shouldWrite := req.ApplyWrite || root.PromotionPolicy == "auto"
+	var reconcileMirror *fileSnapshotDisk
+	if shouldWrite {
+		if m, merr := e.loadSnapshotMirrorExactRev(prop.ProposalID, prop.PatchRev); merr == nil && m != nil {
+			isDelMirror := (pd != nil && pd.IsDelete) || strings.EqualFold(effectiveKind, "delete")
+			if (!isDelMirror && existed && curSHA == m.PostSHA) || (isDelMirror && !existed && m.PostSHA == "") {
+				reconcileMirror = m
+			}
+		}
+	}
+
 	// On quorum and guardian roots (or any root declaring a policy_file), enforce
 	// declarative path_rules on BOTH lexical and symlink-resolved rel paths
 	// (default-deny on guardian roots, P0-b), protected/human_only guard, lint, and base_sha.
@@ -398,8 +409,9 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			return memory.ResolveResponse{}, fmt.Errorf("%w: missing_base_sha: modifying existing file %q on guardian root requires base_sha", memory.ErrInvalidInput, relPath)
 		}
 		// #102: On guardian roots, enforce base_sha == current file SHA unless
-		// caller explicitly opts into fuzzy context apply via AllowFuzzy (--allow-fuzzy).
-		if root.PromotionPolicy == "guardian" && existed && !req.AllowFuzzy && !strings.EqualFold(strings.TrimSpace(prop.BaseSHA), curSHA) {
+		// caller explicitly opts into fuzzy context apply via AllowFuzzy (--allow-fuzzy)
+		// or we are reconciling a crash where the target already matches mirror.PostSHA (#107).
+		if root.PromotionPolicy == "guardian" && existed && !req.AllowFuzzy && reconcileMirror == nil && !strings.EqualFold(strings.TrimSpace(prop.BaseSHA), curSHA) {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: %w: target file %q diverged from base_sha (base_sha=%q, current_sha=%q); rebase proposal or pass --allow-fuzzy",
 				memory.ErrConflict, ErrNeedsRebase, relPath, prop.BaseSHA, curSHA)
 		}
@@ -420,7 +432,6 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}
 	}
 
-	shouldWrite := req.ApplyWrite || root.PromotionPolicy == "auto"
 	// #97a + #105: Gate live writes on guardian roots for ALL non-human actors
 	// (inverted default), and give an actionable hint instead of a dead-end.
 	if shouldWrite && root.PromotionPolicy == "guardian" && !isHuman && !e.cfg.Lifecycle.GuardianLiveApply {
@@ -483,6 +494,59 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			Meta: e.attachConfigMeta(map[string]any{
 				"base_sha":    prop.BaseSHA,
 				"current_sha": curSHA,
+			}),
+		}, nil
+	}
+
+	// #107: If a crash happened after the target write landed on disk (matching
+	// mirror.PostSHA) and before DB commit, reconcile directly from the mirror
+	// instead of trying to re-apply the diff against the already-patched target.
+	if reconcileMirror != nil {
+		if req.DryRun {
+			return memory.ResolveResponse{
+				Status:      "dry_run",
+				DryRun:      true,
+				Proposal:    &prop,
+				WrittenPath: confined,
+				SnapshotID:  reconcileMirror.SnapshotID,
+				Meta: e.attachConfigMeta(map[string]any{
+					"would_status":          "applied",
+					"reconcile_from_mirror": true,
+					"base_sha":              prop.BaseSHA,
+					"current_sha":           curSHA,
+				}),
+			}, nil
+		}
+		if recErr := e.reconcileAppliedFromMirror(ctx, prop, *reconcileMirror, defaultActor(actor)); recErr != nil {
+			if errors.Is(recErr, ErrMarkdownWriteBack) {
+				updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+				return memory.ResolveResponse{
+					Status:      "applied_unsynced",
+					Proposal:    &updated,
+					WrittenPath: confined,
+					SnapshotID:  reconcileMirror.SnapshotID,
+					AffectedIDs: prop.EvidenceIDs,
+					Meta: e.attachConfigMeta(map[string]any{
+						"reconciled_from_mirror": true,
+						"writeback_error":        recErr.Error(),
+						"base_sha":               prop.BaseSHA,
+						"current_sha":            curSHA,
+					}),
+				}, nil
+			}
+			return memory.ResolveResponse{}, recErr
+		}
+		updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+		return memory.ResolveResponse{
+			Status:      "applied",
+			Proposal:    &updated,
+			WrittenPath: confined,
+			SnapshotID:  reconcileMirror.SnapshotID,
+			AffectedIDs: prop.EvidenceIDs,
+			Meta: e.attachConfigMeta(map[string]any{
+				"reconciled_from_mirror": true,
+				"base_sha":               prop.BaseSHA,
+				"current_sha":            curSHA,
 			}),
 		}, nil
 	}
@@ -612,10 +676,16 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		}
 	}
 
-	// 1. Write immutable pre-apply snapshot mirror first (O_EXCL; never overwrites an existing mirror).
-	mirrorPath, merr := e.writeSnapshotMirror(fileSnapshotDisk{
+	// 1. Write immutable pre-apply snapshot mirror first (O_EXCL; keyed by proposal_id + patch_rev).
+	// #107: If a leftover mirror from a killed run already exists at this slot:
+	//   - If target still equals mirror.PreSHA (crash happened before disk write),
+	//     safely archive the stale mirror aside and proceed.
+	//   - If target already equals mirror.PostSHA (crash happened after disk write
+	//     and before DB commit), reconcile DB+Markdown from the mirror.
+	snapDisk := fileSnapshotDisk{
 		SnapshotID:    snapID,
 		ProposalID:    prop.ProposalID,
+		PatchRev:      max(prop.PatchRev, 1),
 		RootID:        root.RootID,
 		RelPath:       relPath,
 		Existed:       existed,
@@ -623,9 +693,27 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		PostSHA:       postSHA,
 		PreContentB64: base64.StdEncoding.EncodeToString(preBytes),
 		CreatedAt:     nowStr,
-	})
+	}
+	mirrorPath, merr := e.writeSnapshotMirror(snapDisk)
 	if merr != nil {
-		return "", fmt.Errorf("write snapshot mirror: %w", merr)
+		if errors.Is(merr, ErrSnapshotMirrorExists) && mirrorPath != "" {
+			if existing, lerr := e.loadSnapshotMirrorAtPath(mirrorPath); lerr == nil && existing != nil {
+				if existing.Existed == existed && existing.PreSHA == preSHA {
+					staleDest := fmt.Sprintf("%s.stale-%s", mirrorPath, e.now().Format("20060102T150405.000000Z"))
+					if rerr := os.Rename(mirrorPath, staleDest); rerr == nil {
+						mirrorPath, merr = e.writeSnapshotMirror(snapDisk)
+					}
+				} else if (!isDelete && existed && preSHA == existing.PostSHA) || (isDelete && !existed && existing.PostSHA == "") {
+					if recErr := e.reconcileAppliedFromMirror(ctx, prop, *existing, actor); recErr != nil {
+						return existing.SnapshotID, recErr
+					}
+					return existing.SnapshotID, nil
+				}
+			}
+		}
+		if merr != nil {
+			return "", fmt.Errorf("%w: write snapshot mirror: %v", memory.ErrConflict, merr)
+		}
 	}
 
 	// #55: Preserve original file mode on rollback and ONLY remove mirrorPath
@@ -809,10 +897,14 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	defer func() { _ = unlock() }()
 
 	// Sync Markdown proposal store first so reverting after a DB rebuild still
-	// finds the proposal row and writes status='reverted' back to Markdown.
+	// finds the proposal row and repairs any lagging write-backs (#106).
 	if !req.SkipSync {
-		if _, err := e.syncProposalsFromMarkdown(ctx, ""); err != nil {
+		rep, err := e.syncProposalsFromMarkdown(ctx, "")
+		if err != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals before revert: %w", err)
+		}
+		if len(rep.NeedsWriteBack) > 0 {
+			_, _ = e.retryPendingWriteBacks(ctx, rep.NeedsWriteBack)
 		}
 	}
 
@@ -857,8 +949,8 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	if err == nil {
 		existed = existedInt == 1
 	} else if errors.Is(err, sql.ErrNoRows) {
-		// Fall back to proposal_store/snapshots/<proposal_id>.json if DB was rebuilt.
-		mirror, merr := e.loadSnapshotMirror(req.ProposalID)
+		// Fall back to proposal_store/snapshots/<proposal_id>--rev<N>.json (or legacy <id>.json) if DB was rebuilt.
+		mirror, merr := e.loadSnapshotMirrorForRev(req.ProposalID, prop.PatchRev)
 		if merr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("load snapshot mirror: %w", merr)
 		}

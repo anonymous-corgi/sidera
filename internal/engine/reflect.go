@@ -106,11 +106,19 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 	}
 
 	if want("pending_proposals") {
-		pending, err := e.findPendingProposals(ctx, req.Scope)
+		pending, total, truncated, err := e.findPendingProposalsDetailed(ctx, req.Scope)
 		if err != nil {
 			return resp, err
 		}
 		resp.PendingProposals = pending
+		if resp.Meta == nil {
+			resp.Meta = make(map[string]any)
+		}
+		resp.Meta["pending_proposals_total"] = total
+		resp.Meta["pending_proposals_truncated"] = truncated
+		if unsynced := e.findUnsyncedProposalWriteBacks(ctx); len(unsynced) > 0 {
+			resp.Meta["unsynced_writebacks"] = unsynced
+		}
 	}
 
 	if want("unenriched_targets") {
@@ -277,6 +285,24 @@ func (e *CoreEngine) findPromotionClusters(ctx context.Context, scopePrefix stri
 	}
 	defer rows.Close()
 
+	// #98e: Exclude memories already referenced in an open proposal so guardian-drafted
+	// promotion proposals do not return as unproposed promotion_candidates every run.
+	coveredMemIDs := make(map[string]bool)
+	if pRows, perr := e.handles.RO.QueryContext(ctx, `
+		SELECT evidence_ids_json FROM proposals
+		WHERE status IN ('pending', 'contested', 'approved')
+		  AND kind IN ('promote_to_target', 'file_patch')`); perr == nil {
+		for pRows.Next() {
+			var evJSON string
+			if pRows.Scan(&evJSON) == nil {
+				for _, id := range unmarshalStringSlice(evJSON) {
+					coveredMemIDs[id] = true
+				}
+			}
+		}
+		pRows.Close()
+	}
+
 	grouped := make(map[string][]memory.MemoryCard)
 	var scopeOrder []string
 	for rows.Next() {
@@ -284,7 +310,7 @@ func (e *CoreEngine) findPromotionClusters(ctx context.Context, scopePrefix stri
 		if err != nil {
 			return nil, err
 		}
-		if !scopePrefixMatch(m.Scope, scopePrefix) {
+		if !scopePrefixMatch(m.Scope, scopePrefix) || coveredMemIDs[m.ID] {
 			continue
 		}
 		if _, exists := grouped[m.Scope]; !exists {
@@ -343,24 +369,164 @@ func (e *CoreEngine) listWritableTargets(ctx context.Context) ([]memory.TargetSu
 	return out, rows.Err()
 }
 
-func (e *CoreEngine) findPendingProposals(ctx context.Context, scopePrefix string) ([]memory.Proposal, error) {
+func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memory.Proposal) {
+	if p.Kind != "file_patch" && p.Kind != "promote_to_target" {
+		return
+	}
+	rootID, relPath, ok := splitTargetRef(*p)
+	if !ok {
+		return
+	}
+	root, err := e.getRootByID(ctx, rootID)
+	if err != nil || root.Status != "active" {
+		return
+	}
+	if root.PromotionPolicy == "human_review" {
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = "human_review root requires human approval"
+		return
+	}
+	if root.PromotionPolicy != "guardian" {
+		return
+	}
+	// Check guardian self-authorship / unattributed author (#98e).
+	authors := collectProposalAuthors(*p)
+	if len(authors) == 0 {
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = "unattributed proposal author; human approval required"
+		return
+	}
+	for _, auth := range authors {
+		if isAdapterDefaultActor(auth) {
+			p.AwaitingHuman = true
+			p.AwaitingHumanReason = fmt.Sprintf("adapter-default author %q; human approval required", auth)
+			return
+		}
+		if isGuardianActor(auth) {
+			p.AwaitingHuman = true
+			p.AwaitingHumanReason = fmt.Sprintf("authored/revised by guardian actor %q (anti-self-approval)", auth)
+			return
+		}
+	}
+	// Check Tier-2 protected/human_only/delete policy rule.
+	if pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile); perr == nil {
+		effKind := strings.ToLower(strings.TrimSpace(p.ChangeKind))
+		if rawPatch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(rawPatch) != "" {
+			if pd, derr := ParseUnifiedDiff(rawPatch); derr == nil {
+				if ek, kerr := EffectiveChangeKind(pd, p.ChangeKind); kerr == nil {
+					effKind = ek
+				}
+			}
+		}
+		rule, rerr := pol.ResolveRuleForChangeStrict(relPath, p.RiskClass, effKind, true)
+		if rerr != nil {
+			p.AwaitingHuman = true
+			p.AwaitingHumanReason = "blocked by guardian policy: " + rerr.Error()
+			return
+		}
+		if rule.Protected || rule.HumanOnly {
+			p.AwaitingHuman = true
+			if rule.Protected {
+				p.AwaitingHumanReason = fmt.Sprintf("Tier 2 protected path %q", relPath)
+			} else {
+				p.AwaitingHumanReason = fmt.Sprintf("Tier 2 human_only (%s)", rule.RiskClass)
+			}
+			return
+		}
+	}
+	if p.Status == "approved" && !e.cfg.Lifecycle.GuardianLiveApply {
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = "approved-but-unapplied while lifecycle.guardian_live_apply is false"
+	}
+}
+
+func (e *CoreEngine) findPendingProposalsDetailed(ctx context.Context, scopePrefix string) ([]memory.Proposal, int, bool, error) {
+	// #105 + #123: Include approved-but-unapplied file proposals, filter scope in
+	// SQL BEFORE capping, order actionable Tier-1 items BEFORE awaiting_human,
+	// and report exact total & truncated counts.
+	where := `(status IN ('pending', 'contested') OR (status = 'approved' AND kind IN ('file_patch', 'promote_to_target')))`
+	var args []any
+	if scopePrefix != "" {
+		esc := escapeSQLLike(scopePrefix)
+		where += ` AND (scope = ? OR scope LIKE ? ESCAPE '\' OR scope LIKE ? ESCAPE '\')`
+		args = append(args, scopePrefix, esc+":%", esc+"/%")
+	}
+
 	rows, err := e.handles.RO.QueryContext(ctx,
-		`SELECT `+proposalSelectCols+` FROM proposals WHERE status IN ('pending', 'contested') ORDER BY created_at ASC LIMIT 100`)
+		`SELECT `+proposalSelectCols+` FROM proposals WHERE `+where+` ORDER BY created_at ASC`, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	defer rows.Close()
-	var out []memory.Proposal
+	var actionable, awaiting []memory.Proposal
 	for rows.Next() {
 		p, err := scanProposal(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
-		if scopePrefixMatch(p.Scope, scopePrefix) {
-			out = append(out, p)
+		if !scopePrefixMatch(p.Scope, scopePrefix) {
+			continue
+		}
+		e.classifyProposalAwaitingHuman(ctx, &p)
+		if p.AwaitingHuman {
+			awaiting = append(awaiting, p)
+		} else {
+			actionable = append(actionable, p)
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	all := append(actionable, awaiting...)
+	total := len(all)
+	const maxItems = 100
+	truncated := total > maxItems
+	if truncated {
+		all = all[:maxItems]
+	}
+	return all, total, truncated, nil
+}
+
+// findUnsyncedProposalWriteBacks inspects terminal DB proposals against their
+// Markdown mirror read-only (#106, #126) so diagnose surfaces lagging write-backs
+// without mutating disk.
+func (e *CoreEngine) findUnsyncedProposalWriteBacks(ctx context.Context) []string {
+	_, propDir, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return nil
+	}
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT proposal_id, status, patch_rev FROM proposals WHERE status IN ('applied', 'reverted', 'rejected')`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var unsynced []string
+	for rows.Next() {
+		var pid, status string
+		var rev int
+		if rows.Scan(&pid, &status, &rev) != nil {
+			continue
+		}
+		dest := filepath.Join(propDir, sanitizeFilePart(pid)+".md")
+		raw, rerr := os.ReadFile(dest)
+		if rerr != nil {
+			continue
+		}
+		fmRaw, _ := splitMarkdownFrontmatter(string(raw))
+		if fmRaw == "" {
+			continue
+		}
+		diskProp, perr := parseProposalMarkdown(dest, "", e.nowRFC3339())
+		if perr != nil {
+			continue
+		}
+		diskRev := max(diskProp.PatchRev, 1)
+		if diskRev <= rev && proposalStatusRank(status) > proposalStatusRank(diskProp.Status) {
+			unsynced = append(unsynced, pid)
+		}
+	}
+	sort.Strings(unsynced)
+	return unsynced
 }
 
 func (e *CoreEngine) findUnenrichedTargets(ctx context.Context, scopePrefix string) ([]memory.TargetSummary, error) {
@@ -1015,10 +1181,16 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		payload[k] = v
 	}
 	patchSHA := ""
-	if strings.TrimSpace(d.Patch) != "" {
-		pd, err := ParseUnifiedDiff(d.Patch)
+	rawPatchInput := d.Patch
+	if strings.TrimSpace(rawPatchInput) == "" {
+		if pp, ok := stringField(payload, "patch"); ok && strings.TrimSpace(pp) != "" {
+			rawPatchInput = pp
+		}
+	}
+	if strings.TrimSpace(rawPatchInput) != "" {
+		pd, err := ParseUnifiedDiff(rawPatchInput)
 		if err != nil {
-			return memory.ReflectResponse{}, fmt.Errorf("invalid unified diff patch: %w", err)
+			return memory.ReflectResponse{}, fmt.Errorf("%w: invalid unified diff patch: %v", memory.ErrInvalidInput, err)
 		}
 		effKind, kerr := EffectiveChangeKind(pd, d.ChangeKind)
 		if kerr != nil {
@@ -1235,7 +1407,16 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		return memory.ReflectResponse{}, err
 	}
 	if oldProp.Status != "pending" && oldProp.Status != "contested" {
-		return memory.ReflectResponse{}, fmt.Errorf("cannot SUPERSEDE proposal %q in status %q (expected pending or contested)", targetID, oldProp.Status)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: cannot SUPERSEDE proposal %q in status %q (expected pending or contested)", memory.ErrConflict, targetID, oldProp.Status)
+	}
+	// #108: SUPERSEDE revises an existing proposal for the same target; refuse
+	// attempts to pivot target_ref/target_path to a different file.
+	oldRef, oldPath := canonicalTargetRefAndPath(oldProp.TargetRef, oldProp.TargetPath)
+	if d.TargetRef != "" && oldRef != "" && d.TargetRef != oldRef {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: SUPERSEDE cannot change target_ref from %q to %q", memory.ErrInvalidInput, oldRef, d.TargetRef)
+	}
+	if d.TargetPath != "" && oldPath != "" && cleanRelPath(d.TargetPath) != cleanRelPath(oldPath) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: SUPERSEDE cannot change target_path from %q to %q", memory.ErrInvalidInput, oldPath, d.TargetPath)
 	}
 
 	newRev := oldProp.PatchRev + 1
@@ -1250,20 +1431,23 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 
 	changeKind := d.ChangeKind
 	patchSHA := oldProp.PatchSHA
-	if strings.TrimSpace(d.Patch) != "" {
-		pd, err := ParseUnifiedDiff(d.Patch)
+	rawSuperPatch := d.Patch
+	if strings.TrimSpace(rawSuperPatch) == "" && d.Payload != nil {
+		if pp, ok := stringField(d.Payload, "patch"); ok && strings.TrimSpace(pp) != "" {
+			rawSuperPatch = pp
+		}
+	}
+	if strings.TrimSpace(rawSuperPatch) != "" {
+		pd, err := ParseUnifiedDiff(rawSuperPatch)
 		if err != nil {
-			return memory.ReflectResponse{}, fmt.Errorf("invalid unified diff patch: %w", err)
+			return memory.ReflectResponse{}, fmt.Errorf("%w: invalid unified diff patch: %v", memory.ErrInvalidInput, err)
 		}
 		effKind, kerr := EffectiveChangeKind(pd, changeKind)
 		if kerr != nil {
 			return memory.ReflectResponse{}, kerr
 		}
 		changeKind = effKind
-		targetPath := d.TargetPath
-		if targetPath == "" {
-			targetPath = oldProp.TargetPath
-		}
+		targetPath := oldProp.TargetPath
 		if targetPath == "" {
 			if _, rel, ok := splitTargetRef(oldProp); ok {
 				targetPath = rel
