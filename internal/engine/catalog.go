@@ -15,6 +15,7 @@ const proposalSelectCols = `
 	proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 	base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
 	evidence_ids_json, discussion_json, snapshot_id, status, created_by,
+	revised_by, authors_json, approved_patch_rev, approved_patch_sha, approved_by, applied_by,
 	created_at, COALESCE(last_evidence_at, ''), COALESCE(resolved_at, ''),
 	COALESCE(resolved_by, ''), COALESCE(resolution_note, '')`
 
@@ -453,11 +454,12 @@ func scanProposal(scanner interface {
 	Scan(dest ...any) error
 }) (memory.Proposal, error) {
 	var p memory.Proposal
-	var payloadJSON, evidenceJSON, discussionJSON string
+	var payloadJSON, evidenceJSON, discussionJSON, authorsJSON string
 	err := scanner.Scan(
 		&p.ProposalID, &p.Kind, &p.ChangeKind, &p.RiskClass, &p.Scope, &p.TargetRef, &p.TargetPath,
 		&p.BaseSHA, &p.PatchRev, &p.PatchSHA, &p.Signature, &p.Summary, &p.Rationale, &payloadJSON,
 		&evidenceJSON, &discussionJSON, &p.SnapshotID, &p.Status, &p.CreatedBy,
+		&p.RevisedBy, &authorsJSON, &p.ApprovedPatchRev, &p.ApprovedPatchSHA, &p.ApprovedBy, &p.AppliedBy,
 		&p.CreatedAt, &p.LastEvidenceAt, &p.ResolvedAt, &p.ResolvedBy, &p.ResolutionNote,
 	)
 	if err != nil {
@@ -466,6 +468,7 @@ func scanProposal(scanner interface {
 	p.Payload = unmarshalMap(payloadJSON)
 	p.EvidenceIDs = unmarshalStringSlice(evidenceJSON)
 	p.Discussion = unmarshalDiscussion(discussionJSON)
+	p.Authors = unmarshalStringSlice(authorsJSON)
 	return p, nil
 }
 

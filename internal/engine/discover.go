@@ -171,11 +171,44 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 
 	if hasByPath && reqID != "" && byPath.RootID != reqID {
 		if hasByID {
-			return memory.RootEntry{}, fmt.Errorf("root conflict: path %q is already registered under root_id %q while %q points to %q",
-				absPath, byPath.RootID, byID.RootID, byID.AbsPath)
+			return memory.RootEntry{}, fmt.Errorf("%w: root conflict: path %q is already registered under root_id %q while %q points to %q",
+				memory.ErrConflict, absPath, byPath.RootID, byID.RootID, byID.AbsPath)
 		}
-		return memory.RootEntry{}, fmt.Errorf("root_id conflict: path %q is already registered under root_id %q (cannot silently rename to %q)",
-			absPath, byPath.RootID, reqID)
+		return memory.RootEntry{}, fmt.Errorf("%w: root_id conflict: path %q is already registered under root_id %q (cannot silently rename to %q)",
+			memory.ErrConflict, absPath, byPath.RootID, reqID)
+	}
+
+	// #104a: Reject overlapping active writable roots so an outer root can never
+	// bypass an inner guardian root's path rules, Tier 2 protection, or exclusions.
+	if accessMode != "scan_only" {
+		selfID := reqID
+		if hasByPath {
+			selfID = byPath.RootID
+		} else if selfID == "" {
+			selfID = deriveRootID(absPath)
+		}
+		if oRows, oerr := e.handles.RO.QueryContext(ctx, `
+			SELECT root_id, abs_path FROM knowledge_roots
+			WHERE status = 'active' AND access_mode IN ('write_target', 'read_write')`); oerr == nil {
+			var overlapErr error
+			for oRows.Next() {
+				var otherID, otherAbs string
+				if oRows.Scan(&otherID, &otherAbs) == nil {
+					if otherID == selfID || filepath.Clean(otherAbs) == filepath.Clean(absPath) {
+						continue
+					}
+					if isUnderDir(otherAbs, absPath) || isUnderDir(absPath, otherAbs) {
+						overlapErr = fmt.Errorf("%w: overlapping writable roots rejected: %q (%s) overlaps active writable root %q (%s)",
+							memory.ErrConflict, selfID, absPath, otherID, otherAbs)
+						break
+					}
+				}
+			}
+			oRows.Close()
+			if overlapErr != nil {
+				return memory.RootEntry{}, overlapErr
+			}
+		}
 	}
 
 	// Skip no-op DB writes and redundant root.register audit rows when nothing changed.
@@ -297,11 +330,58 @@ func (e *CoreEngine) getRootByID(ctx context.Context, rootID string) (memory.Roo
 		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &roleRulesJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return r, fmt.Errorf("%w: root %q not found", memory.ErrNotFound, rootID)
+		}
 		return r, fmt.Errorf("load root %q: %w", rootID, err)
 	}
 	r.ExcludePaths = unmarshalStringSlice(excludeJSON)
 	r.RoleRules = unmarshalRoleRules(roleRulesJSON)
 	return r, nil
+}
+
+func (e *CoreEngine) getRootByAbsPath(ctx context.Context, absPath string) (memory.RootEntry, bool) {
+	var r memory.RootEntry
+	var excludeJSON, roleRulesJSON string
+	err := e.handles.RO.QueryRowContext(ctx, `
+		SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
+		FROM knowledge_roots WHERE abs_path = ?`, filepath.Clean(absPath)).Scan(
+		&r.RootID, &r.AbsPath, &r.AccessMode, &r.DefaultRole, &r.PromotionPolicy, &r.PolicyFile, &excludeJSON, &roleRulesJSON, &r.Origin, &r.Status, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if err != nil {
+		return r, false
+	}
+	r.ExcludePaths = unmarshalStringSlice(excludeJSON)
+	r.RoleRules = unmarshalRoleRules(roleRulesJSON)
+	return r, true
+}
+
+// checkMostSpecificRoot enforces #104a defense-in-depth: if a strictly more
+// specific active root owns confinedAbs, refuse addressing the file through an
+// enclosing outer root.
+func (e *CoreEngine) checkMostSpecificRoot(ctx context.Context, root memory.RootEntry, confinedAbs string) error {
+	cleanConfined := filepath.Clean(confinedAbs)
+	cleanRoot := filepath.Clean(root.AbsPath)
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT root_id, abs_path FROM knowledge_roots WHERE status = 'active'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var otherID, otherAbs string
+		if rows.Scan(&otherID, &otherAbs) != nil {
+			continue
+		}
+		otherClean := filepath.Clean(otherAbs)
+		if otherID == root.RootID || otherClean == cleanRoot {
+			continue
+		}
+		if len(otherClean) > len(cleanRoot) && isUnderDir(otherClean, cleanConfined) {
+			return fmt.Errorf("%w: path %q belongs to more specific root %q (%s); address it through %q instead of %q",
+				memory.ErrForbidden, cleanConfined, otherID, otherClean, otherID, root.RootID)
+		}
+	}
+	return rows.Err()
 }
 
 func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
@@ -312,6 +392,16 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			mode = "scan_only"
 		}
 		for _, p := range req.RootPaths {
+			// #104c / #82: Never let presaturate overwrite an existing root's
+			// access_mode, promotion_policy, policy_file, or exclusions!
+			if absP, aerr := resolveRootPath(p); aerr == nil {
+				if existing, ok := e.getRootByAbsPath(ctx, absP); ok {
+					if existing.Status == "active" {
+						roots = append(roots, existing)
+						continue
+					}
+				}
+			}
 			r, err := e.registerRoot(ctx, memory.RootSpec{
 				Path:        p,
 				AccessMode:  mode,
@@ -436,8 +526,8 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	}
 
 	hasCuration := HasCurationFields(req)
-	if hasCuration && !isCurationAuthorizedActor(req.Actor) {
-		return memory.DiscoverResponse{}, fmt.Errorf("curation metadata writes require guardian/admin actor (got %q); submit a proposal or feedback instead", req.Actor)
+	if hasCuration && !e.isCurationAuthorized(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation metadata writes require guardian/admin/human actor (got %q); submit a proposal or feedback instead", memory.ErrForbidden, req.Actor)
 	}
 
 	if req.KnowledgeKind != "" && !validKnowledgeKinds[strings.ToLower(strings.TrimSpace(req.KnowledgeKind))] {
@@ -1063,19 +1153,37 @@ func isPathExcluded(fullPath, relSlash string, isDir bool, patterns []string, sk
 		}
 	}
 	cleanRel := cleanRelPath(relSlash)
-	for _, pat := range patterns {
-		if pat == "" {
-			continue
+	matchPatterns := func(rel string, dir bool) bool {
+		bn := filepath.Base(rel)
+		for _, pat := range patterns {
+			if pat == "" {
+				continue
+			}
+			if rel == pat || strings.HasPrefix(rel, pat+"/") {
+				return true
+			}
+			if matchGlob(pat, rel) || matchGlob(pat, bn) {
+				return true
+			}
+			if dir && strings.HasSuffix(pat, "/**") {
+				dirPat := strings.TrimSuffix(pat, "/**")
+				if dirPat != "" && (rel == dirPat || matchGlob(dirPat, rel)) {
+					return true
+				}
+			}
 		}
-		if cleanRel == pat || strings.HasPrefix(cleanRel, pat+"/") {
-			return true
-		}
-		if matchGlob(pat, cleanRel) || matchGlob(pat, baseName) {
-			return true
-		}
-		if isDir && strings.HasSuffix(pat, "/**") {
-			dirPat := strings.TrimSuffix(pat, "/**")
-			if dirPat != "" && (cleanRel == dirPat || matchGlob(dirPat, cleanRel)) {
+		return false
+	}
+	if matchPatterns(cleanRel, isDir) {
+		return true
+	}
+	// #104d: Test every ancestor directory prefix so patterns like "projects/*"
+	// wall writes to files nested below excluded subdirectories (e.g. projects/x/a.md).
+	if strings.Contains(cleanRel, "/") {
+		parts := strings.Split(cleanRel, "/")
+		for i := 1; i < len(parts); i++ {
+			anc := strings.Join(parts[:i], "/")
+			if matchPatterns(anc, true) {
 				return true
 			}
 		}

@@ -340,6 +340,7 @@ func TestV3GuardianPolicyAndHardTier2Enforcement(t *testing.T) {
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "guardian.db")
 	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.Governance.HumanActors = []string{"human"}
 	cfg.WriteRoots = []config.RootConfig{
 		{
 			ID:              "ws",
@@ -387,12 +388,14 @@ func TestV3GuardianPolicyAndHardTier2Enforcement(t *testing.T) {
 		t.Fatalf("expected guardian-agent to be refused on rules/**")
 	}
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID:     ruleProp.Proposal.ProposalID,
-		Decision:       "approve",
-		ApplyWrite:     true,
-		AllowProtected: true, // Opus B3: MUST STILL BE REFUSED for guardian*!
-		Actor:          "guardian-agent",
-	}); err == nil || !strings.Contains(err.Error(), "refusing allow_protected for guardian actor") {
+		ProposalID:       ruleProp.Proposal.ProposalID,
+		Decision:         "approve",
+		ExpectedPatchRev: ruleProp.Proposal.PatchRev,
+		ExpectedPatchSHA: ruleProp.Proposal.PatchSHA,
+		ApplyWrite:       true,
+		AllowProtected:   true, // Opus B3: MUST STILL BE REFUSED for guardian*!
+		Actor:            "guardian-agent",
+	}); err == nil || !strings.Contains(err.Error(), "refusing allow_protected") {
 		t.Fatalf("expected hard B3 block on guardian + allow_protected, got err=%v", err)
 	}
 
@@ -424,11 +427,13 @@ func TestV3GuardianPolicyAndHardTier2Enforcement(t *testing.T) {
 
 	// Human actor WITH AllowProtected=true CAN still approve Tier 2 when needed.
 	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID:     ruleProp.Proposal.ProposalID,
-		Decision:       "approve",
-		ApplyWrite:     true,
-		AllowProtected: true,
-		Actor:          "human",
+		ProposalID:       ruleProp.Proposal.ProposalID,
+		Decision:         "approve",
+		ExpectedPatchRev: ruleProp.Proposal.PatchRev,
+		ExpectedPatchSHA: ruleProp.Proposal.PatchSHA,
+		ApplyWrite:       true,
+		AllowProtected:   true,
+		Actor:            "human",
 	}); err != nil || res.Status != "applied" {
 		t.Fatalf("expected human with allow_protected to succeed on Tier 2, got err=%v res=%+v", err, res)
 	}
@@ -477,10 +482,12 @@ func TestV3GuardianPolicyAndHardTier2Enforcement(t *testing.T) {
 		t.Fatalf("propose self patch: %v", err)
 	}
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: selfProp.Proposal.ProposalID,
-		Decision:   "approve",
-		ApplyWrite: true,
-		Actor:      "guardian-agent",
+		ProposalID:       selfProp.Proposal.ProposalID,
+		Decision:         "approve",
+		ExpectedPatchRev: selfProp.Proposal.PatchRev,
+		ExpectedPatchSHA: selfProp.Proposal.PatchSHA,
+		ApplyWrite:       true,
+		Actor:            "guardian-agent",
 	}); err == nil || !strings.Contains(err.Error(), "self-approval") {
 		t.Fatalf("expected self-approval rejection, got err=%v", err)
 	}
@@ -504,10 +511,12 @@ func TestV3GuardianPolicyAndHardTier2Enforcement(t *testing.T) {
 		t.Fatalf("propose skill patch: %v", err)
 	}
 	res, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: skillProp.Proposal.ProposalID,
-		Decision:   "approve",
-		ApplyWrite: true,
-		Actor:      "guardian-agent",
+		ProposalID:       skillProp.Proposal.ProposalID,
+		Decision:         "approve",
+		ExpectedPatchRev: skillProp.Proposal.PatchRev,
+		ExpectedPatchSHA: skillProp.Proposal.PatchSHA,
+		ApplyWrite:       true,
+		Actor:            "guardian-agent",
 	})
 	if err != nil || res.Status != "applied" || res.SnapshotID == "" {
 		t.Fatalf("expected guardian-agent to apply Tier 1 skill upgrade with snapshot, got err=%v res=%+v", err, res)
@@ -723,10 +732,12 @@ func TestV3OpusProbeUnprotectedPathsRefused(t *testing.T) {
 		t.Fatalf("expected legitimate local skill propose to succeed: %v", err)
 	}
 	okRes, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: okProp.Proposal.ProposalID,
-		Decision:   "approve",
-		ApplyWrite: true,
-		Actor:      "guardian-agent",
+		ProposalID:       okProp.Proposal.ProposalID,
+		Decision:         "approve",
+		ExpectedPatchRev: okProp.Proposal.PatchRev,
+		ExpectedPatchSHA: okProp.Proposal.PatchSHA,
+		ApplyWrite:       true,
+		Actor:            "guardian-agent",
 	})
 	if err != nil || okRes.Status != "applied" {
 		t.Fatalf("expected legitimate local skill apply to succeed, got err=%v res=%+v", err, okRes)
@@ -753,10 +764,12 @@ func TestV3OpusProbeUnprotectedPathsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: bProp.Proposal.ProposalID,
-		Decision:   "approve",
-		ApplyWrite: true,
-		Actor:      "guardian-agent",
+		ProposalID:       bProp.Proposal.ProposalID,
+		Decision:         "approve",
+		ExpectedPatchRev: bProp.Proposal.PatchRev,
+		ExpectedPatchSHA: bProp.Proposal.PatchSHA,
+		ApplyWrite:       true,
+		Actor:            "guardian-agent",
 	}); err == nil || !strings.Contains(err.Error(), "guardian_live_apply is disabled") {
 		t.Fatalf("expected guardian_live_apply=false to block live write, got err=%v", err)
 	}
@@ -930,7 +943,9 @@ func TestV3OpusProbeSymlinkEscapeRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: p.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "guardian-agent",
+		ProposalID: p.Proposal.ProposalID, Decision: "approve",
+		ExpectedPatchRev: p.Proposal.PatchRev, ExpectedPatchSHA: p.Proposal.PatchSHA,
+		ApplyWrite: true, Actor: "guardian-agent",
 	})
 	if err != nil || res.Status != "applied" {
 		t.Fatalf("expected clean apply to succeed, got err=%v res=%+v", err, res)

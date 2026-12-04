@@ -19,6 +19,7 @@ type QuorumPolicy struct {
 	RollingWindowDays    int                 `yaml:"rolling_window_days"`
 	ObjectionTimeoutDays int                 `yaml:"objection_timeout_days"`
 	MaxDiffLinesDefault  int                 `yaml:"max_diff_lines_default"`
+	AllowGuardianDelete  bool                `yaml:"allow_guardian_delete,omitempty"`
 	RiskClasses          map[string]RiskRule `yaml:"risk_classes"`
 	PathRules            []PathRule          `yaml:"path_rules"`
 	ChangeKindFloors     map[string]string   `yaml:"change_kind_floors,omitempty"`
@@ -406,6 +407,14 @@ func (p QuorumPolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeK
 		merged.MaxDiffLines = p.MaxDiffLinesDefault
 	}
 	merged.RiskClass = primaryClass
+	// #103: On guardian (default-deny) roots, file deletions are hard-blocked
+	// as human-only in code unless the policy file explicitly sets allow_guardian_delete: true.
+	if defaultDeny && ck == "delete" && !p.AllowGuardianDelete {
+		merged.HumanOnly = true
+		if merged.RiskClass == "" {
+			merged.RiskClass = "delete"
+		}
+	}
 	return merged, nil
 }
 

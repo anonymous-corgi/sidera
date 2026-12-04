@@ -20,12 +20,30 @@ Follow progressive disclosure:
 
 // Options configures the thin MCP server adapter.
 type Options struct {
-	Version        string
+	Version string
+	// EnableResolve opts into exposing sidera_resolve and privileged curation
+	// writes over MCP (#97b). Default is false (safe for worker sessions).
+	EnableResolve bool
+	// DisableResolve explicitly disables sidera_resolve (backwards compatible;
+	// takes precedence over EnableResolve).
 	DisableResolve bool
 }
 
-func hasPrivilegedCurationFields(in memory.DiscoverRequest) bool {
-	return strings.TrimSpace(in.KnowledgeKind) != "" ||
+func isRestrictedTargetMutation(in memory.DiscoverRequest) bool {
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode == "mark_missing" || mode == "remove_curation" {
+		return true
+	}
+	if mode != "upsert_target" {
+		return false
+	}
+	return strings.TrimSpace(in.Role) != "" ||
+		strings.TrimSpace(in.Scope) != "" ||
+		strings.TrimSpace(in.Title) != "" ||
+		strings.TrimSpace(in.Summary) != "" ||
+		len(in.Tags) > 0 ||
+		strings.TrimSpace(in.PromotionPolicy) != "" ||
+		strings.TrimSpace(in.KnowledgeKind) != "" ||
 		strings.TrimSpace(in.Volatility) != "" ||
 		strings.TrimSpace(in.CanonicalStatus) != "" ||
 		strings.TrimSpace(in.SupersededBy) != "" ||
@@ -43,6 +61,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	if ver == "" {
 		ver = "0.3.0"
 	}
+	resolveEnabled := opts.EnableResolve && !opts.DisableResolve
 
 	s := mcp.NewServer(
 		&mcp.Implementation{
@@ -88,11 +107,10 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		Name:        "sidera_discover",
 		Description: "Map the host environment: register scan/write roots, presaturate directories, upsert targets, recompute links/families, check drift (with untracked files & manifest.json), sync Markdown proposals/evidence, or register external/self-managed tables.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.DiscoverRequest) (*mcp.CallToolResult, memory.DiscoverResponse, error) {
-		// Opus B1: mirror --disable-resolve on worker MCP sessions by blocking
-		// privileged Tier-0 curation overlay mutations (canonical_status, aliases,
-		// authority_weight, superseded_by, etc.).
-		if opts.DisableResolve && hasPrivilegedCurationFields(in) {
-			return nil, memory.DiscoverResponse{}, fmt.Errorf("curation metadata writes require guardian/admin privilege; submit a proposal or feedback instead")
+		// Opus B1 + #132: restricted worker MCP sessions block privileged target
+		// metadata mutations (including role/title/summary/scope/tags/mark_missing).
+		if !resolveEnabled && isRestrictedTargetMutation(in) {
+			return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and metadata mutations require guardian/admin privilege; submit a proposal or feedback instead", memory.ErrForbidden)
 		}
 		if strings.TrimSpace(in.Actor) == "" {
 			in.Actor = "mcp"
@@ -112,11 +130,15 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		return nil, out, err
 	})
 
-	if !opts.DisableResolve {
+	if resolveEnabled {
 		mcp.AddTool(s, &mcp.Tool{
 			Name:        "sidera_resolve",
 			Description: "Governance execution gate for Human operators, Guardian maintenance agent sessions (promotion_policy=guardian), or deterministic quorum settlement (mode=settle_quorum, dry_run). Supports approve, reject, and one-step snapshot revert.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ResolveRequest) (*mcp.CallToolResult, memory.ResolveResponse, error) {
+			// #97b: Never default resolve actor to a privileged name.
+			if strings.TrimSpace(in.Actor) == "" {
+				in.Actor = "mcp"
+			}
 			out, err := eng.Resolve(ctx, in)
 			return nil, out, err
 		})

@@ -170,14 +170,22 @@ type Proposal struct {
 	Payload        map[string]any   `json:"payload,omitempty"`
 	EvidenceIDs    []string         `json:"evidence_ids,omitempty"`
 	Discussion     []DiscussionNote `json:"discussion,omitempty"`
-	SnapshotID     string           `json:"snapshot_id,omitempty"`
-	Status         string           `json:"status"` // pending | approved | rejected | applied | contested | reverted
-	CreatedBy      string           `json:"created_by,omitempty"`
-	CreatedAt      string           `json:"created_at"`
-	LastEvidenceAt string           `json:"last_evidence_at,omitempty"`
-	ResolvedAt     string           `json:"resolved_at,omitempty"`
-	ResolvedBy     string           `json:"resolved_by,omitempty"`
-	ResolutionNote string           `json:"resolution_note,omitempty"`
+	SnapshotID          string           `json:"snapshot_id,omitempty"`
+	Status              string           `json:"status"` // pending | approved | rejected | applied | contested | reverted
+	CreatedBy           string           `json:"created_by,omitempty"`
+	RevisedBy           string           `json:"revised_by,omitempty"`
+	Authors             []string         `json:"authors,omitempty"`
+	ApprovedPatchRev    int              `json:"approved_patch_rev,omitempty"`
+	ApprovedPatchSHA    string           `json:"approved_patch_sha,omitempty"`
+	ApprovedBy          string           `json:"approved_by,omitempty"`
+	AppliedBy           string           `json:"applied_by,omitempty"`
+	AwaitingHuman       bool             `json:"awaiting_human,omitempty"`
+	AwaitingHumanReason string           `json:"awaiting_human_reason,omitempty"`
+	CreatedAt           string           `json:"created_at"`
+	LastEvidenceAt      string           `json:"last_evidence_at,omitempty"`
+	ResolvedAt          string           `json:"resolved_at,omitempty"`
+	ResolvedBy          string           `json:"resolved_by,omitempty"`
+	ResolutionNote      string           `json:"resolution_note,omitempty"`
 }
 
 // ProposalEvidence is an independent per-session typed vote/signal on a proposal.
@@ -600,19 +608,22 @@ type CuratorOutcome struct {
 }
 
 type ResolveRequest struct {
-	Mode       string         `json:"mode,omitempty" jsonschema:"single (default) or settle_quorum"`
-	ProposalID string         `json:"proposal_id,omitempty" jsonschema:"ID of the proposal to approve, reject, or revert"`
-	Decision   string         `json:"decision,omitempty" jsonschema:"For mode=single: approve, reject, or revert"`
-	Scope      string         `json:"scope,omitempty" jsonschema:"Optional scope filter for mode=settle_quorum"`
-	RootID     string         `json:"root_id,omitempty" jsonschema:"Optional root_id filter for mode=settle_quorum"`
-	DryRun         bool           `json:"dry_run,omitempty" jsonschema:"For mode=settle_quorum: evaluate and report outcomes without writing files"`
-	SkipSync       bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before settle_quorum or revert"`
-	Force          bool           `json:"force,omitempty" jsonschema:"For decision=revert: bypass status=applied and post_sha divergence checks"`
-	AllowProtected bool           `json:"allow_protected,omitempty" jsonschema:"For decision=approve with apply_write on quorum roots: explicitly authorize modifying protected or human_only paths"`
-	ApplyWrite     bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
-	Reason     string         `json:"reason,omitempty" jsonschema:"Optional resolution or revert note"`
-	Actor      string         `json:"actor,omitempty" jsonschema:"Resolver identity (e.g. human, guardian-agent, curator)"`
-	Options    map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+	Mode             string         `json:"mode,omitempty" jsonschema:"single (default) or settle_quorum"`
+	ProposalID       string         `json:"proposal_id,omitempty" jsonschema:"ID of the proposal to approve, reject, or revert"`
+	Decision         string         `json:"decision,omitempty" jsonschema:"For mode=single: approve, reject, or revert"`
+	ExpectedPatchRev int            `json:"expected_patch_rev,omitempty" jsonschema:"Pin approve/apply to the reviewed patch_rev (required on guardian roots)"`
+	ExpectedPatchSHA string         `json:"expected_patch_sha,omitempty" jsonschema:"Pin approve/apply to the reviewed patch_sha (required on guardian roots when a patch exists)"`
+	AllowFuzzy       bool           `json:"allow_fuzzy,omitempty" jsonschema:"Explicitly allow 3-way fuzzy apply when base_sha differs from current target file on guardian roots"`
+	Scope            string         `json:"scope,omitempty" jsonschema:"Optional scope filter for mode=settle_quorum"`
+	RootID           string         `json:"root_id,omitempty" jsonschema:"Optional root_id filter for mode=settle_quorum"`
+	DryRun           bool           `json:"dry_run,omitempty" jsonschema:"Evaluate all checks and report outcome without mutating files, DB, or Markdown"`
+	SkipSync         bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before resolve/settle_quorum/revert"`
+	Force            bool           `json:"force,omitempty" jsonschema:"For decision=revert (human only on guardian roots): bypass status=applied and post_sha divergence checks"`
+	AllowProtected   bool           `json:"allow_protected,omitempty" jsonschema:"For decision=approve by configured human actor: explicitly authorize modifying protected or human_only paths"`
+	ApplyWrite       bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
+	Reason           string         `json:"reason,omitempty" jsonschema:"Optional resolution or revert note"`
+	Actor            string         `json:"actor,omitempty" jsonschema:"Resolver identity (required on guardian roots; only governance.human_actors count as human)"`
+	Options          map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 
 type ResolveResponse struct {

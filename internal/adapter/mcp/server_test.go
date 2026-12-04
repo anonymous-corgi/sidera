@@ -23,7 +23,30 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	}
 	defer eng.Close()
 
-	srv := mcpadapter.NewServer(eng, mcpadapter.Options{Version: "0.1.0-test"})
+	// #97b: Default MCP server (EnableResolve=false) exposes only 5 tools (no sidera_resolve)
+	// and blocks target metadata mutations.
+	defaultSrv := mcpadapter.NewServer(eng, mcpadapter.Options{Version: "0.3.0-test"})
+	dSrvT, dCliT := mcp.NewInMemoryTransports()
+	ds, err := defaultSrv.Connect(ctx, dSrvT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	dc, err := mcp.NewClient(&mcp.Implementation{Name: "default-client", Version: "0.3.0"}, nil).Connect(ctx, dCliT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dc.Close()
+	dListed, err := dc.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dListed.Tools) != 5 {
+		t.Fatalf("expected 5 MCP tools by default (opt-in resolve), got %d", len(dListed.Tools))
+	}
+
+	// Opt-in EnableResolve=true exposes all 6 tools.
+	srv := mcpadapter.NewServer(eng, mcpadapter.Options{Version: "0.3.0-test", EnableResolve: true})
 	srvT, cliT := mcp.NewInMemoryTransports()
 
 	srvSession, err := srv.Connect(ctx, srvT, nil)
@@ -140,18 +163,18 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("expected 5 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
 
-	// Opus B1: DisableResolve=true MUST block privileged curation field writes on sidera_discover.
-	curateAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
-		Name: "sidera_discover",
-		Arguments: map[string]any{
-			"mode":             "upsert_target",
-			"root_id":          "docs",
-			"rel_path":         "foo.md",
-			"canonical_status": "canonical",
-			"authority_weight": 2.0,
-		},
-	})
-	if err == nil && (curateAttempt == nil || !curateAttempt.IsError) {
-		t.Fatalf("expected DisableResolve MCP to reject curation metadata writes on sidera_discover, got %+v", curateAttempt)
+	// Opus B1 + #132: restricted MCP MUST block both curation metadata and role/title/mark_missing mutations.
+	for _, args := range []map[string]any{
+		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "canonical_status": "canonical", "authority_weight": 2.0},
+		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "role": "rule"},
+		{"mode": "mark_missing", "root_id": "docs", "rel_path": "foo.md"},
+	} {
+		curateAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "sidera_discover",
+			Arguments: args,
+		})
+		if err == nil && (curateAttempt == nil || !curateAttempt.IsError) {
+			t.Fatalf("expected restricted MCP to reject %v on sidera_discover, got %+v", args, curateAttempt)
+		}
 	}
 }

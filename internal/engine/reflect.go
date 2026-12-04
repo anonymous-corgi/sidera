@@ -987,19 +987,24 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		validatedEv = &v
 	}
 
-	// #43 & #44: Reject unknown root_id at propose time for file proposals so
-	// misconfigured/missing memory.yaml fails loudly instead of silently writing
-	// into an unconfigured local default DB.
+	if strings.TrimSpace(d.BaseSHA) != "" && !isValidSHA256Hex(d.BaseSHA) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid base_sha %q (expected 64-char hex SHA-256)", memory.ErrInvalidInput, d.BaseSHA)
+	}
+
+	// #43 & #44 & #104b: Reject unknown or disabled root_id at propose time for file proposals.
 	var targetRoot *memory.RootEntry
 	var targetRelPath string
 	if d.Kind == "file_patch" || d.Kind == "promote_to_target" {
 		rootID, rel, hasRoot := splitTargetRef(memory.Proposal{TargetRef: d.TargetRef})
 		if !hasRoot {
-			return memory.ReflectResponse{}, fmt.Errorf("target_ref for %q must be '<root_id>:<rel_path>' (got %q); register a root or specify -c memory.yaml", d.Kind, d.TargetRef)
+			return memory.ReflectResponse{}, fmt.Errorf("%w: target_ref for %q must be '<root_id>:<rel_path>' (got %q); register a root or specify -c memory.yaml", memory.ErrInvalidInput, d.Kind, d.TargetRef)
 		}
 		r, rerr := e.getRootByID(ctx, rootID)
 		if rerr != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("unknown root_id %q in target_ref %q (check memory.yaml roots or pass -c): %w", rootID, d.TargetRef, rerr)
+		}
+		if r.Status != "active" {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q is disabled (removed from config)", memory.ErrForbidden, r.RootID)
 		}
 		targetRoot = &r
 		targetRelPath = rel
@@ -1030,18 +1035,18 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		patchSHA = canonicalPatchSHA(formatted)
 	}
 
-	// #58 & P0-a/b + symlink defense: Validate confinement, symlink resolution,
-	// exclusions, and dual-path policy rules at propose time so excluded/internal
-	// paths, intra-root symlink escapes, or unmatched default-deny guardian paths
-	// fail loudly instead of entering pending state.
+	// #58 & P0-a/b + symlink defense + #104a overlapping root defense.
 	if targetRoot != nil {
 		confined, resolvedRel, hasSymlink, cerr := confinedPathWithRel(targetRoot.AbsPath, targetRelPath, true)
 		if cerr != nil {
 			return memory.ReflectResponse{}, cerr
 		}
+		if oerr := e.checkMostSpecificRoot(ctx, *targetRoot, confined); oerr != nil {
+			return memory.ReflectResponse{}, oerr
+		}
 		rejectSymlink := targetRoot.PromotionPolicy == "guardian"
 		if xerr := e.checkRootWriteExclusion(*targetRoot, targetRelPath, resolvedRel, confined, hasSymlink, targetRoot.PromotionPolicy == "guardian", rejectSymlink); xerr != nil {
-			return memory.ReflectResponse{}, xerr
+			return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 		}
 		if targetRoot.PromotionPolicy == "quorum" || targetRoot.PromotionPolicy == "guardian" || targetRoot.PolicyFile != "" {
 			pol, perr := LoadQuorumPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
@@ -1050,7 +1055,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 			}
 			defaultDeny := targetRoot.PromotionPolicy == "guardian"
 			if _, rerr := pol.ResolveRuleForDualPaths(targetRelPath, resolvedRel, d.RiskClass, d.ChangeKind, defaultDeny); rerr != nil {
-				return memory.ReflectResponse{}, rerr
+				return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, rerr)
 			}
 		}
 	}
@@ -1070,22 +1075,29 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		if _, propDir, _, _, enabled, perr := e.resolveProposalStoreDirs(""); perr == nil && enabled {
 			dest := filepath.Join(propDir, sanitizeFilePart(id)+".md")
 			if _, serr := os.Stat(dest); serr == nil {
-				return memory.ReflectResponse{}, fmt.Errorf("proposal %q already exists on disk (%s); use REINFORCE or SUPERSEDE", id, dest)
+				return memory.ReflectResponse{}, fmt.Errorf("%w: proposal %q already exists on disk (%s); use REINFORCE or SUPERSEDE", memory.ErrConflict, id, dest)
 			}
 		}
 	}
 	nowStr := e.nowRFC3339()
-	createdBy := defaultActor(actor)
+	// #98: Preserve raw trimmed actor (do not synthesize an unattributed default)
+	// and populate authors_json so anti-self-approval tracks every author faithfully.
+	createdBy := strings.TrimSpace(actor)
+	var authors []string
+	if createdBy != "" {
+		authors = []string{createdBy}
+	}
 
 	_, err = e.handles.RW.ExecContext(ctx, `
 		INSERT INTO proposals (
 			proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 			base_sha, patch_rev, patch_sha, signature, summary, rationale,
-			payload_json, evidence_ids_json, discussion_json, status, created_by, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?, ?)`,
+			payload_json, evidence_ids_json, discussion_json, status, created_by, revised_by, authors_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?, '', ?, ?)`,
 		id, d.Kind, d.ChangeKind, d.RiskClass, d.Scope, d.TargetRef, d.TargetPath,
 		d.BaseSHA, patchSHA, d.Signature, d.Summary, d.Rationale,
-		marshalJSONString(payload, "{}"), marshalJSONString(d.EvidenceIDs, "[]"), createdBy, nowStr,
+		marshalJSONString(payload, "{}"), marshalJSONString(d.EvidenceIDs, "[]"),
+		createdBy, marshalJSONString(authors, "[]"), nowStr,
 	)
 	if err != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("insert proposal: %w", err)
@@ -1273,6 +1285,8 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	baseSHA := d.BaseSHA
 	if baseSHA == "" {
 		baseSHA = oldProp.BaseSHA
+	} else if !isValidSHA256Hex(baseSHA) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid base_sha %q (expected 64-char hex SHA-256)", memory.ErrInvalidInput, baseSHA)
 	}
 	summary := d.Summary
 	if summary == "" {
@@ -1290,20 +1304,42 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	if riskClass == "" {
 		riskClass = oldProp.RiskClass
 	}
-	// #58: Validate risk_class on quorum roots during SUPERSEDE too.
+	// #58 & #108 & #104a/b: Run full confinement, symlink, exclusion, overlapping-root,
+	// and policy checks on BOTH guardian and quorum roots during SUPERSEDE!
 	if rootID, rel, ok := splitTargetRef(oldProp); ok && (oldProp.Kind == "file_patch" || oldProp.Kind == "promote_to_target") {
-		if r, rerr := e.getRootByID(ctx, rootID); rerr == nil && r.PromotionPolicy == "quorum" {
+		r, rerr := e.getRootByID(ctx, rootID)
+		if rerr != nil {
+			return memory.ReflectResponse{}, rerr
+		}
+		if r.Status != "active" {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q is disabled (removed from config)", memory.ErrForbidden, r.RootID)
+		}
+		confined, resolvedRel, hasSymlink, cerr := confinedPathWithRel(r.AbsPath, rel, true)
+		if cerr != nil {
+			return memory.ReflectResponse{}, cerr
+		}
+		if oerr := e.checkMostSpecificRoot(ctx, r, confined); oerr != nil {
+			return memory.ReflectResponse{}, oerr
+		}
+		rejectSymlink := r.PromotionPolicy == "guardian"
+		if xerr := e.checkRootWriteExclusion(r, rel, resolvedRel, confined, hasSymlink, r.PromotionPolicy == "guardian", rejectSymlink); xerr != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
+		}
+		if r.PromotionPolicy == "quorum" || r.PromotionPolicy == "guardian" || r.PolicyFile != "" {
 			pol, perr := LoadQuorumPolicy(r.AbsPath, r.PolicyFile)
 			if perr != nil {
-				return memory.ReflectResponse{}, fmt.Errorf("load quorum policy for root %q: %w", r.RootID, perr)
+				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", r.RootID, perr)
 			}
-			if _, rrErr := pol.ResolveRuleForChange(rel, riskClass, changeKind); rrErr != nil {
-				return memory.ReflectResponse{}, rrErr
+			defaultDeny := r.PromotionPolicy == "guardian"
+			if _, rrErr := pol.ResolveRuleForDualPaths(rel, resolvedRel, riskClass, changeKind, defaultDeny); rrErr != nil {
+				return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, rrErr)
 			}
 		}
 	}
 
 	nowStr := e.nowRFC3339()
+	revisedBy := strings.TrimSpace(actor)
+	authors := appendUniqueAuthor(collectProposalAuthors(oldProp), revisedBy)
 	disc := append([]memory.DiscussionNote{}, oldProp.Discussion...)
 	disc = append(disc, memory.DiscussionNote{
 		Timestamp: nowStr,
@@ -1312,38 +1348,56 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		Body:      fmt.Sprintf("Superseded to patch_rev %d: %s", newRev, summary),
 	})
 
+	// #78 / #106: Write updated Markdown proposal FIRST (atomic + disk CAS check)
+	// before committing SQLite UPDATE so a failed Markdown write never leaves DB ahead.
+	nextProp := oldProp
+	nextProp.ChangeKind = changeKind
+	nextProp.RiskClass = riskClass
+	nextProp.BaseSHA = baseSHA
+	nextProp.PatchRev = newRev
+	nextProp.PatchSHA = patchSHA
+	nextProp.Signature = signature
+	nextProp.Summary = summary
+	nextProp.Rationale = rationale
+	nextProp.Payload = payload
+	nextProp.Discussion = disc
+	nextProp.Status = "pending"
+	nextProp.RevisedBy = revisedBy
+	nextProp.Authors = authors
+	nextProp.ApprovedPatchRev = 0
+	nextProp.ApprovedPatchSHA = ""
+	nextProp.ApprovedBy = ""
+	if mdPath, merr := e.writeProposalMarkdown(nextProp); merr != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("update proposal markdown: %w", merr)
+	} else if mdPath != "" {
+		payload["source_file"] = mdPath
+	}
+
 	res, err := e.handles.RW.ExecContext(ctx, `
 		UPDATE proposals
 		SET change_kind = ?, risk_class = ?, base_sha = ?, patch_rev = ?, patch_sha = ?, signature = ?,
-		    summary = ?, rationale = ?, payload_json = ?, discussion_json = ?, status = 'pending'
+		    summary = ?, rationale = ?, payload_json = ?, discussion_json = ?, status = 'pending',
+		    revised_by = ?, authors_json = ?, approved_patch_rev = 0, approved_patch_sha = '', approved_by = ''
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
 		changeKind, riskClass, baseSHA, newRev, patchSHA, signature,
-		summary, rationale, marshalJSONString(payload, "{}"), marshalJSONString(disc, "[]"), targetID, oldProp.PatchRev,
+		summary, rationale, marshalJSONString(payload, "{}"), marshalJSONString(disc, "[]"),
+		revisedBy, marshalJSONString(authors, "[]"), targetID, oldProp.PatchRev,
 	)
 	if err != nil {
 		return memory.ReflectResponse{}, fmt.Errorf("supersede proposal: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return memory.ReflectResponse{}, fmt.Errorf("cannot SUPERSEDE proposal %q: concurrent status or patch_rev change", targetID)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: cannot SUPERSEDE proposal %q: concurrent status or patch_rev change", memory.ErrConflict, targetID)
 	}
 
 	_ = e.logAudit(ctx, e.handles.RW, "proposal.supersede", "proposal", targetID, actor,
 		map[string]any{"patch_rev": oldProp.PatchRev, "patch_sha": oldProp.PatchSHA, "status": oldProp.Status},
-		map[string]any{"patch_rev": newRev, "patch_sha": patchSHA, "status": "pending"},
+		map[string]any{"patch_rev": newRev, "patch_sha": patchSHA, "revised_by": revisedBy, "status": "pending"},
 	)
 
 	updated, err := e.getProposalByID(ctx, targetID)
 	if err != nil {
 		return memory.ReflectResponse{}, err
-	}
-	if mdPath, merr := e.writeProposalMarkdown(updated); merr != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("update proposal markdown: %w", merr)
-	} else if mdPath != "" {
-		if updated.Payload == nil {
-			updated.Payload = make(map[string]any)
-		}
-		updated.Payload["source_file"] = mdPath
-		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(updated.Payload, "{}"), targetID)
 	}
 
 	resp := memory.ReflectResponse{

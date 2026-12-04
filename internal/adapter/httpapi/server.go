@@ -68,16 +68,42 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 	})
 
 	mountVerb(mux, "POST /v1/catalog", opts.AuthToken, eng.Catalog)
-	mountVerb(mux, "POST /v1/recall", opts.AuthToken, eng.Recall)
-	mountVerb(mux, "POST /v1/record", opts.AuthToken, eng.Record)
-	mountVerb(mux, "POST /v1/discover", opts.AuthToken, eng.Discover)
-	mountVerb(mux, "POST /v1/reflect", opts.AuthToken, eng.Reflect)
+	mountVerb(mux, "POST /v1/recall", opts.AuthToken, func(ctx context.Context, req memory.RecallRequest) (memory.RecallResponse, error) {
+		if strings.TrimSpace(req.Actor) == "" {
+			req.Actor = "http"
+		}
+		return eng.Recall(ctx, req)
+	})
+	mountVerb(mux, "POST /v1/record", opts.AuthToken, func(ctx context.Context, req memory.RecordRequest) (memory.RecordResponse, error) {
+		if strings.TrimSpace(req.Actor) == "" {
+			req.Actor = "http"
+		}
+		return eng.Record(ctx, req)
+	})
+	mountVerb(mux, "POST /v1/discover", opts.AuthToken, func(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+		if strings.TrimSpace(req.Actor) == "" {
+			req.Actor = "http"
+		}
+		return eng.Discover(ctx, req)
+	})
+	mountVerb(mux, "POST /v1/reflect", opts.AuthToken, func(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
+		if strings.TrimSpace(req.Actor) == "" {
+			req.Actor = "http"
+		}
+		return eng.Reflect(ctx, req)
+	})
 
 	resolveToken := opts.AuthToken
 	if strings.TrimSpace(opts.AdminToken) != "" {
 		resolveToken = opts.AdminToken
 	}
-	mountVerb(mux, "POST /v1/resolve", resolveToken, eng.Resolve)
+	mountVerb(mux, "POST /v1/resolve", resolveToken, func(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+		// #97b: Never default HTTP resolve actor to a privileged name.
+		if strings.TrimSpace(req.Actor) == "" {
+			req.Actor = "http"
+		}
+		return eng.Resolve(ctx, req)
+	})
 
 	return mux
 }
@@ -128,9 +154,8 @@ func mountVerb[Req, Resp any](
 	})
 }
 
-// statusForEngineError maps engine errors to semantic HTTP status codes (#68):
-// 404 Not Found, 409 Conflict (concurrent CAS / lock / duplicate), 500 Internal
-// Server Error (storage/I/O/SQLite), or 400 Bad Request (validation).
+// statusForEngineError maps typed engine errors to semantic HTTP status codes (#68, #88):
+// 403 Forbidden, 404 Not Found, 409 Conflict, 400 Bad Request, or 500 Internal Server Error.
 func statusForEngineError(err error) int {
 	if err == nil {
 		return http.StatusOK
@@ -138,8 +163,17 @@ func statusForEngineError(err error) int {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, memory.ErrForbidden) {
+		return http.StatusForbidden
+	}
+	if errors.Is(err, memory.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 		return http.StatusNotFound
+	}
+	if errors.Is(err, memory.ErrConflict) {
+		return http.StatusConflict
+	}
+	if errors.Is(err, memory.ErrInvalidInput) {
+		return http.StatusBadRequest
 	}
 	msg := strings.ToLower(err.Error())
 	switch {

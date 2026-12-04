@@ -129,12 +129,13 @@ func convertRoleRules(in []config.RoleRuleConfig) []memory.RoleRule {
 }
 
 func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
+	configuredIDs := make(map[string]bool)
 	for _, r := range e.cfg.ScanRoots {
 		mode := r.AccessMode
 		if mode == "" {
 			mode = "scan_only"
 		}
-		if _, err := e.registerRoot(ctx, memory.RootSpec{
+		entry, err := e.registerRoot(ctx, memory.RootSpec{
 			RootID:          r.ID,
 			Path:            r.Path,
 			AccessMode:      mode,
@@ -143,9 +144,11 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			PolicyFile:      r.PolicyFile,
 			ExcludePaths:    r.ExcludePaths,
 			RoleRules:       convertRoleRules(r.RoleRules),
-		}, "config", "config"); err != nil {
+		}, "config", "config")
+		if err != nil {
 			return fmt.Errorf("register scan_root %q: %w", r.Path, err)
 		}
+		configuredIDs[entry.RootID] = true
 	}
 
 	for _, r := range e.cfg.WriteRoots {
@@ -153,7 +156,7 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 		if mode == "" {
 			mode = "read_write"
 		}
-		if _, err := e.registerRoot(ctx, memory.RootSpec{
+		entry, err := e.registerRoot(ctx, memory.RootSpec{
 			RootID:          r.ID,
 			Path:            r.Path,
 			AccessMode:      mode,
@@ -162,8 +165,32 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			PolicyFile:      r.PolicyFile,
 			ExcludePaths:    r.ExcludePaths,
 			RoleRules:       convertRoleRules(r.RoleRules),
-		}, "config", "config"); err != nil {
+		}, "config", "config")
+		if err != nil {
 			return fmt.Errorf("register write_root %q: %w", r.Path, err)
+		}
+		configuredIDs[entry.RootID] = true
+	}
+
+	// #104b / #80: Disable config-origin roots removed from memory.yaml so stale
+	// roots cannot remain writable. Check RO first so steady-state read-only opens
+	// never acquire a write lock (#119).
+	if e.cfg.LoadedFrom != "" || len(configuredIDs) > 0 {
+		if rows, err := e.handles.RO.QueryContext(ctx, `SELECT root_id FROM knowledge_roots WHERE origin = 'config' AND status = 'active'`); err == nil {
+			var toDisable []string
+			for rows.Next() {
+				var rid string
+				if rows.Scan(&rid) == nil && !configuredIDs[rid] {
+					toDisable = append(toDisable, rid)
+				}
+			}
+			rows.Close()
+			if len(toDisable) > 0 {
+				nowStr := e.nowRFC3339()
+				for _, rid := range toDisable {
+					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_roots SET status = 'disabled', updated_at = ? WHERE root_id = ?`, nowStr, rid)
+				}
+			}
 		}
 	}
 

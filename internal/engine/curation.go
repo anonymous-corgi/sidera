@@ -89,21 +89,101 @@ func isGuardianActor(actor string) bool {
 	return a == "guardian" || strings.HasPrefix(a, "guardian-") || strings.HasPrefix(a, "guardian_") || strings.HasPrefix(a, "maintenance")
 }
 
-// isCurationAuthorizedActor enforces Opus B1: direct writes to privileged
-// curation overlay fields require a guardian/admin/human/operator/cli actor.
-func isCurationAuthorizedActor(actor string) bool {
-	a := strings.ToLower(strings.TrimSpace(actor))
-	if a == "" {
+// isAdapterDefaultActor reports whether actor is missing or a generic adapter
+// default (never trusted as a human identity or attributed author on guardian roots, #97/#98).
+func isAdapterDefaultActor(actor string) bool {
+	switch strings.ToLower(strings.TrimSpace(actor)) {
+	case "", "cli", "mcp", "http", "agent", "default":
+		return true
+	default:
 		return false
 	}
-	if isGuardianActor(a) {
+}
+
+// isHumanActor reports whether actor explicitly matches a configured
+// governance.human_actors entry (#97 inverted default).
+func (e *CoreEngine) isHumanActor(actor string) bool {
+	a := strings.TrimSpace(actor)
+	if a == "" || isAdapterDefaultActor(a) {
+		return false
+	}
+	for _, h := range e.cfg.Governance.HumanActors {
+		if strings.TrimSpace(h) != "" && strings.EqualFold(strings.TrimSpace(h), a) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCurationAuthorized enforces Tier-0 curation authorization (#97c, #114b):
+// requires an explicit guardian/maintenance actor, a configured human_actors
+// identity, or an explicit admin/curator identity — NEVER accepts empty, cli,
+// mcp, http, or unprivileged worker actors.
+func (e *CoreEngine) isCurationAuthorized(actor string) bool {
+	a := strings.ToLower(strings.TrimSpace(actor))
+	if a == "" || isAdapterDefaultActor(a) {
+		return false
+	}
+	if isGuardianActor(a) || e.isHumanActor(actor) {
 		return true
 	}
 	switch a {
-	case "admin", "human", "operator", "cli", "curator":
+	case "admin", "operator", "curator":
 		return true
 	}
-	return strings.HasPrefix(a, "admin-") || strings.HasPrefix(a, "human-")
+	return strings.HasPrefix(a, "admin-")
+}
+
+// collectProposalAuthors returns the deduplicated set of all authors associated
+// with a proposal (created_by, revised_by, and authors_json) for anti-self-approval (#98).
+func collectProposalAuthors(prop memory.Proposal) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return
+		}
+		k := strings.ToLower(t)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, t)
+	}
+	add(prop.CreatedBy)
+	add(prop.RevisedBy)
+	for _, a := range prop.Authors {
+		add(a)
+	}
+	return out
+}
+
+func appendUniqueAuthor(authors []string, actor string) []string {
+	t := strings.TrimSpace(actor)
+	if t == "" {
+		return authors
+	}
+	for _, a := range authors {
+		if strings.EqualFold(strings.TrimSpace(a), t) {
+			return authors
+		}
+	}
+	return append(append([]string{}, authors...), t)
+}
+
+func isValidSHA256Hex(s string) bool {
+	t := strings.TrimSpace(s)
+	if len(t) != 64 {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // HasCurationFields reports whether a DiscoverRequest attempts to mutate

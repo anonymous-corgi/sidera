@@ -126,10 +126,10 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// mcp
 	// -----------------------------------------------------------------------
-	var disableResolve bool
+	var enableResolve, disableResolve bool
 	mcpCmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Run Sidera MCP server over stdio",
+		Short: "Run Sidera MCP server over stdio (sidera_resolve is opt-in via --enable-resolve)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -142,11 +142,13 @@ func NewRootCmd() *cobra.Command {
 
 			return mcpadapter.RunStdio(ctx, eng, mcpadapter.Options{
 				Version:        Version,
-				DisableResolve: disableResolve,
+				EnableResolve:  enableResolve && !disableResolve,
+				DisableResolve: !enableResolve || disableResolve,
 			})
 		},
 	}
-	mcpCmd.Flags().BoolVar(&disableResolve, "disable-resolve", false, "Do not expose sidera_resolve over MCP (restrict approval to guardian/CLI/admin)")
+	mcpCmd.Flags().BoolVar(&enableResolve, "enable-resolve", false, "Opt into exposing sidera_resolve and privileged curation over MCP (off by default for worker safety)")
+	mcpCmd.Flags().BoolVar(&disableResolve, "disable-resolve", false, "Explicitly disable sidera_resolve over MCP (default behavior; kept for backwards compatibility)")
 	rootCmd.AddCommand(mcpCmd)
 
 	// -----------------------------------------------------------------------
@@ -240,10 +242,7 @@ func NewRootCmd() *cobra.Command {
 			}
 			defer eng.Close()
 
-			actor := recActor
-			if actor == "" {
-				actor = "cli"
-			}
+			actor := resolveCLIActor(recActor, "cli")
 			resp, err := eng.Recall(cmd.Context(), memory.RecallRequest{
 				Scope:             recScope,
 				SourceID:          recSourceID,
@@ -278,7 +277,7 @@ func NewRootCmd() *cobra.Command {
 	recallCmd.Flags().BoolVar(&recSuperseded, "include-superseded", false, "Include superseded targets without hiding them")
 	recallCmd.Flags().BoolVar(&recExplain, "explain", false, "Attach deterministic score_breakdown to returned results")
 	recallCmd.Flags().BoolVar(&recSkipTelemetry, "skip-telemetry", false, "Skip recording recall_logs and impression stats")
-	recallCmd.Flags().StringVar(&recActor, "actor", "cli", "Caller identity for recall telemetry")
+	recallCmd.Flags().StringVar(&recActor, "actor", "", "Caller identity for recall telemetry (defaults to $SIDERA_ACTOR or cli)")
 	recallCmd.Flags().StringVar(&recAsOf, "as-of", "", "RFC3339 bi-temporal timestamp")
 	recallCmd.Flags().IntVar(&recLimit, "limit", 0, "Result limit per layer")
 	rootCmd.AddCommand(recallCmd)
@@ -286,7 +285,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// record
 	// -----------------------------------------------------------------------
-	var wrScope, wrType, wrTitle, wrSummary, wrDecision, wrTargetID, wrOverrideID, wrOp, wrMode, wrSourceRef, wrPayloadJSON, wrReason string
+	var wrScope, wrType, wrTitle, wrSummary, wrDecision, wrTargetID, wrOverrideID, wrOp, wrMode, wrSourceRef, wrPayloadJSON, wrReason, wrActor string
 	var wrTags, wrEntities []string
 	var wrPin bool
 	recordCmd := &cobra.Command{
@@ -302,7 +301,7 @@ func NewRootCmd() *cobra.Command {
 			var payload map[string]any
 			if wrPayloadJSON != "" {
 				if err := json.Unmarshal([]byte(wrPayloadJSON), &payload); err != nil {
-					return fmt.Errorf("parse --payload JSON: %w", err)
+					return fmt.Errorf("%w: parse --payload JSON: %v", memory.ErrInvalidInput, err)
 				}
 			}
 			var pinPtr *bool
@@ -327,7 +326,7 @@ func NewRootCmd() *cobra.Command {
 					Pinned:           pinPtr,
 					SourceRef:        wrSourceRef,
 					Reason:           wrReason,
-					Actor:            "cli",
+					Actor:            resolveCLIActor(wrActor, "cli"),
 				},
 			})
 			if err != nil {
@@ -351,13 +350,14 @@ func NewRootCmd() *cobra.Command {
 	recordCmd.Flags().StringVar(&wrSourceRef, "source-ref", "", "Provenance reference")
 	recordCmd.Flags().StringVar(&wrReason, "reason", "", "Reason")
 	recordCmd.Flags().BoolVar(&wrPin, "pin", false, "Pin memory")
+	recordCmd.Flags().StringVar(&wrActor, "actor", "", "Caller identity for audit trail (defaults to $SIDERA_ACTOR or cli)")
 	rootCmd.AddCommand(recordCmd)
 
 	// -----------------------------------------------------------------------
 	// discover
 	// -----------------------------------------------------------------------
 	var discPresat, discExcludes []string
-	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discPromoPolicy, discPolicyFile string
+	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discPromoPolicy, discPolicyFile, discActor string
 	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks bool
 	var discMaxDepth int
 	discoverCmd := &cobra.Command{
@@ -398,7 +398,7 @@ func NewRootCmd() *cobra.Command {
 			defer eng.Close()
 
 			var req memory.DiscoverRequest
-			req.Actor = "cli"
+			req.Actor = resolveCLIActor(discActor, "cli")
 			switch {
 			case discRecomputeRanks:
 				req.Mode = "recompute_ranks"
@@ -457,8 +457,9 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "exclude", nil, "Relative path prefixes or /** globs to exclude (for presaturate, check-drift, or register-root)")
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "ignore", nil, "Alias for --exclude")
 	discoverCmd.Flags().IntVar(&discMaxDepth, "max-depth", 5, "Max recursion depth")
+	discoverCmd.Flags().StringVar(&discActor, "actor", "", "Caller identity for audit trail (defaults to $SIDERA_ACTOR or cli)")
 
-	// discover curate — Tier-0 curation overlay mutation for Guardian/admin sessions
+	// discover curate — Tier-0 curation overlay mutation for Guardian/admin/human sessions
 	var curateRootID, curateRelPath, curateRole, curateScope, curateTitle, curateSummary, curateEnrichedSummary string
 	var curateKind, curateVol, curateCanonical, curateSupersededBy, curateVerifiedAt, curateActor string
 	var curateTags, curateAliases []string
@@ -466,8 +467,13 @@ func NewRootCmd() *cobra.Command {
 	var curateMarkEnriched bool
 	discoverCurateCmd := &cobra.Command{
 		Use:   "curate",
-		Short: "Enrich or curate a target's Tier-0 metadata in curation.yaml and SQLite (guardian/admin)",
+		Short: "Enrich or curate a target's Tier-0 metadata in curation.yaml and SQLite (requires --actor or SIDERA_ACTOR)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// #97c: Never default curate actor to guardian-agent.
+			actor := resolveCLIActor(curateActor, "")
+			if actor == "" {
+				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for discover curate", memory.ErrInvalidInput)
+			}
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
@@ -496,7 +502,7 @@ func NewRootCmd() *cobra.Command {
 				Aliases:         curateAliases,
 				VerifiedAt:      curateVerifiedAt,
 				MarkEnriched:    curateMarkEnriched,
-				Actor:           curateActor,
+				Actor:           actor,
 			})
 			if err != nil {
 				return err
@@ -520,14 +526,14 @@ func NewRootCmd() *cobra.Command {
 	discoverCurateCmd.Flags().Float64Var(&curateAuthWeight, "authority-weight", 1.0, "Authority multiplier clamped to [0.5, 2.0]")
 	discoverCurateCmd.Flags().StringVar(&curateVerifiedAt, "verified-at", "", "RFC3339 accuracy verification timestamp")
 	discoverCurateCmd.Flags().BoolVar(&curateMarkEnriched, "mark-enriched", false, "Stamp enriched_hash = current content_hash")
-	discoverCurateCmd.Flags().StringVar(&curateActor, "actor", "guardian-agent", "Curation actor (guardian-agent, admin, human)")
+	discoverCurateCmd.Flags().StringVar(&curateActor, "actor", "", "Curation actor (required unless $SIDERA_ACTOR is set; e.g. guardian-agent or a configured human_actors identity)")
 	discoverCmd.AddCommand(discoverCurateCmd)
 	rootCmd.AddCommand(discoverCmd)
 
 	// -----------------------------------------------------------------------
 	// reflect (+ subcommands: propose, evidence)
 	// -----------------------------------------------------------------------
-	var refScope string
+	var refScope, refActor string
 	var refTasks []string
 	reflectCmd := &cobra.Command{
 		Use:   "reflect",
@@ -543,7 +549,7 @@ func NewRootCmd() *cobra.Command {
 				Mode:  "diagnose",
 				Scope: refScope,
 				Tasks: refTasks,
-				Actor: "cli",
+				Actor: resolveCLIActor(refActor, "cli"),
 			})
 			if err != nil {
 				return err
@@ -553,8 +559,9 @@ func NewRootCmd() *cobra.Command {
 	}
 	reflectCmd.Flags().StringVar(&refScope, "scope", "", "Scope prefix filter")
 	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies")
+	reflectCmd.Flags().StringVar(&refActor, "actor", "", "Caller identity (defaults to $SIDERA_ACTOR or cli)")
 
-	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode string
+	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode, propActor string
 	var propEvKind, propEvRootConv, propEvTaskID, propEvTaskType, propEvIdentity, propEvNote string
 	var propEvPatchRev int
 	var propEvidenceIDs []string
@@ -593,7 +600,7 @@ func NewRootCmd() *cobra.Command {
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "propose",
-				Actor: "cli",
+				Actor: resolveCLIActor(propActor, "cli"),
 				Proposal: &memory.ProposalDraft{
 					ProposalID:       propID,
 					Mode:             propMode,
@@ -626,7 +633,7 @@ func NewRootCmd() *cobra.Command {
 	reflectProposeCmd.Flags().StringVar(&propTargetPropID, "target-proposal-id", "", "Existing proposal ID for REINFORCE/SUPERSEDE")
 	reflectProposeCmd.Flags().StringVar(&propKind, "kind", "", "Proposal kind: file_patch, promote_to_target, merge_memories, retire_source, flag_suspect, custom")
 	reflectProposeCmd.Flags().StringVar(&propChangeKind, "change-kind", "", "File change kind: add, modify, delete")
-	reflectProposeCmd.Flags().StringVar(&propRisk, "risk-class", "", "Quorum risk class (from policy_file)")
+	reflectProposeCmd.Flags().StringVar(&propRisk, "risk-class", "", "Policy risk class (from policy_file)")
 	reflectProposeCmd.Flags().StringVar(&propScope, "scope", "", "Logical scope")
 	reflectProposeCmd.Flags().StringVar(&propTargetRef, "target-ref", "", "Target ref (<root_id>:<rel_path> or entity ID)")
 	reflectProposeCmd.Flags().StringVar(&propTargetPath, "target-path", "", "Relative target file path")
@@ -643,9 +650,10 @@ func NewRootCmd() *cobra.Command {
 	reflectProposeCmd.Flags().StringVar(&propEvTaskType, "ev-task-type", "", "Optional attached evidence task_type")
 	reflectProposeCmd.Flags().StringVar(&propEvIdentity, "ev-identity", "", "Optional attached evidence identity")
 	reflectProposeCmd.Flags().StringVar(&propEvNote, "ev-note", "", "Optional attached evidence note")
+	reflectProposeCmd.Flags().StringVar(&propActor, "actor", "", "Proposal author/reviser identity (defaults to $SIDERA_ACTOR or cli)")
 	reflectCmd.AddCommand(reflectProposeCmd)
 
-	var evPropID, evKind, evRootConv, evTaskID, evTaskType, evIdentity, evObjType, evNote, evCounterPatchFile string
+	var evPropID, evKind, evRootConv, evTaskID, evTaskType, evIdentity, evObjType, evNote, evCounterPatchFile, evActor string
 	var evPatchRev int
 	reflectEvidenceCmd := &cobra.Command{
 		Use:   "evidence",
@@ -668,7 +676,7 @@ func NewRootCmd() *cobra.Command {
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "evidence",
-				Actor: "cli",
+				Actor: resolveCLIActor(evActor, "cli"),
 				Evidence: &memory.EvidenceInput{
 					ProposalID:    evPropID,
 					Kind:          evKind,
@@ -698,6 +706,7 @@ func NewRootCmd() *cobra.Command {
 	reflectEvidenceCmd.Flags().StringVar(&evObjType, "objection-type", "", "Objection type: wrong, narrower, conflicts, outdated")
 	reflectEvidenceCmd.Flags().StringVar(&evNote, "note", "", "Free-text reasoning or links")
 	reflectEvidenceCmd.Flags().StringVar(&evCounterPatchFile, "counter-patch-file", "", "Optional path to counter unified diff")
+	reflectEvidenceCmd.Flags().StringVar(&evActor, "actor", "", "Caller identity for audit trail (defaults to $SIDERA_ACTOR or cli)")
 	reflectCmd.AddCommand(reflectEvidenceCmd)
 
 	var fbTargetKey, fbTargetID, fbSignal, fbNote, fbActor string
@@ -713,7 +722,7 @@ func NewRootCmd() *cobra.Command {
 
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "feedback",
-				Actor: fbActor,
+				Actor: resolveCLIActor(fbActor, "cli"),
 				Feedback: &memory.TargetFeedbackInput{
 					TargetKey: fbTargetKey,
 					TargetID:  fbTargetID,
@@ -731,7 +740,7 @@ func NewRootCmd() *cobra.Command {
 	reflectFeedbackCmd.Flags().StringVar(&fbTargetID, "target-id", "", "Target ID fallback")
 	reflectFeedbackCmd.Flags().StringVar(&fbSignal, "signal", "", "Signal: adopted, verified, or misleading")
 	reflectFeedbackCmd.Flags().StringVar(&fbNote, "note", "", "Optional feedback note")
-	reflectFeedbackCmd.Flags().StringVar(&fbActor, "actor", "cli", "Actor identity")
+	reflectFeedbackCmd.Flags().StringVar(&fbActor, "actor", "", "Actor identity (defaults to $SIDERA_ACTOR or cli)")
 	reflectCmd.AddCommand(reflectFeedbackCmd)
 
 	rootCmd.AddCommand(reflectCmd)
@@ -739,11 +748,12 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// resolve
 	// -----------------------------------------------------------------------
-	var resApprove, resReject, resRevert, resApplyWrite, resForce, resAllowProtected bool
-	var resReason, resActor string
+	var resApprove, resReject, resRevert, resApplyWrite, resForce, resAllowProtected, resAllowFuzzy, resDryRun bool
+	var resReason, resActor, resPatchSHA string
+	var resRev int
 	resolveCmd := &cobra.Command{
 		Use:   "resolve <proposal-id>",
-		Short: "Approve, reject, or revert a governance proposal",
+		Short: "Approve, reject, or revert a governance proposal (requires --actor or SIDERA_ACTOR)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			selected := 0
@@ -761,17 +771,25 @@ func NewRootCmd() *cobra.Command {
 				decision = "revert"
 			}
 			if selected != 1 {
-				return fmt.Errorf("specify exactly one of --approve, --reject, or --revert")
+				return fmt.Errorf("%w: specify exactly one of --approve, --reject, or --revert", memory.ErrInvalidInput)
 			}
 			// #67: Reject no-op / mismatched flag combinations.
 			if resForce && !resRevert {
-				return fmt.Errorf("--force is only valid with --revert")
+				return fmt.Errorf("%w: --force is only valid with --revert", memory.ErrInvalidInput)
 			}
 			if resApplyWrite && !resApprove {
-				return fmt.Errorf("--apply-write is only valid with --approve")
+				return fmt.Errorf("%w: --apply-write is only valid with --approve", memory.ErrInvalidInput)
 			}
 			if resAllowProtected && !resApprove {
-				return fmt.Errorf("--allow-protected is only valid with --approve")
+				return fmt.Errorf("%w: --allow-protected is only valid with --approve", memory.ErrInvalidInput)
+			}
+			if resAllowFuzzy && !resApprove {
+				return fmt.Errorf("%w: --allow-fuzzy is only valid with --approve", memory.ErrInvalidInput)
+			}
+			// #97: Never default resolve actor to "cli" or a privileged identity.
+			actor := resolveCLIActor(resActor, "")
+			if actor == "" {
+				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for resolve", memory.ErrInvalidInput)
 			}
 
 			eng, _, err := openEngine(cmd.Context())
@@ -781,14 +799,18 @@ func NewRootCmd() *cobra.Command {
 			defer eng.Close()
 
 			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
-				Mode:           "single",
-				ProposalID:     args[0],
-				Decision:       decision,
-				ApplyWrite:     resApplyWrite,
-				Force:          resForce,
-				AllowProtected: resAllowProtected,
-				Reason:         resReason,
-				Actor:          resActor,
+				Mode:             "single",
+				ProposalID:       args[0],
+				Decision:         decision,
+				ExpectedPatchRev: resRev,
+				ExpectedPatchSHA: resPatchSHA,
+				AllowFuzzy:       resAllowFuzzy,
+				DryRun:           resDryRun,
+				ApplyWrite:       resApplyWrite,
+				Force:            resForce,
+				AllowProtected:   resAllowProtected,
+				Reason:           resReason,
+				Actor:            actor,
 			})
 			if err != nil {
 				return err
@@ -799,11 +821,15 @@ func NewRootCmd() *cobra.Command {
 	resolveCmd.Flags().BoolVar(&resApprove, "approve", false, "Approve the proposal")
 	resolveCmd.Flags().BoolVar(&resReject, "reject", false, "Reject the proposal")
 	resolveCmd.Flags().BoolVar(&resRevert, "revert", false, "Revert an applied proposal using its pre-write snapshot")
+	resolveCmd.Flags().IntVar(&resRev, "rev", 0, "Expected patch_rev reviewed (required on guardian roots)")
+	resolveCmd.Flags().StringVar(&resPatchSHA, "patch-sha", "", "Expected body patch_sha reviewed (required on guardian roots)")
+	resolveCmd.Flags().BoolVar(&resAllowFuzzy, "allow-fuzzy", false, "Explicitly allow 3-way fuzzy apply when target diverged from base_sha")
+	resolveCmd.Flags().BoolVar(&resDryRun, "dry-run", false, "Run all policy/diff/lint checks without mutating disk, DB, or Markdown")
 	resolveCmd.Flags().BoolVar(&resApplyWrite, "apply-write", false, "Write approved promote_to_target/file_patch content directly to the confined write_root file")
-	resolveCmd.Flags().BoolVar(&resForce, "force", false, "Bypass revert safety checks (status=applied and post_sha match)")
-	resolveCmd.Flags().BoolVar(&resAllowProtected, "allow-protected", false, "Explicitly authorize --approve --apply-write on protected or human_only quorum paths")
+	resolveCmd.Flags().BoolVar(&resForce, "force", false, "Bypass revert safety checks (status=applied and post_sha match; human-only on guardian roots)")
+	resolveCmd.Flags().BoolVar(&resAllowProtected, "allow-protected", false, "Explicitly authorize --approve on protected or human_only paths (configured human_actors only)")
 	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution or revert note")
-	resolveCmd.Flags().StringVar(&resActor, "actor", "cli", "Resolver identity")
+	resolveCmd.Flags().StringVar(&resActor, "actor", "", "Resolver identity (required unless $SIDERA_ACTOR is set)")
 	rootCmd.AddCommand(resolveCmd)
 
 	// -----------------------------------------------------------------------
@@ -814,7 +840,7 @@ func NewRootCmd() *cobra.Command {
 		Short: "Deterministic quorum settlement commands (thin wrapper over Resolve)",
 	}
 	var curDryRun, curSkipSync bool
-	var curScope, curRootID string
+	var curScope, curRootID, curActor string
 	curatorRunCmd := &cobra.Command{
 		Use:   "run",
 		Short: "Evaluate and settle open proposals for quorum roots (use --dry-run for shadow mode)",
@@ -831,7 +857,7 @@ func NewRootCmd() *cobra.Command {
 				RootID:   curRootID,
 				DryRun:   curDryRun,
 				SkipSync: curSkipSync,
-				Actor:    "curator-cli",
+				Actor:    resolveCLIActor(curActor, "curator-cli"),
 			})
 			if err != nil {
 				return err
@@ -843,19 +869,25 @@ func NewRootCmd() *cobra.Command {
 	curatorRunCmd.Flags().StringVar(&curScope, "scope", "", "Filter proposals by scope prefix")
 	curatorRunCmd.Flags().StringVar(&curRootID, "root-id", "", "Filter to a specific quorum root_id")
 	curatorRunCmd.Flags().BoolVar(&curSkipSync, "skip-sync", false, "Skip automatic Markdown proposal_store sync before settlement")
+	curatorRunCmd.Flags().StringVar(&curActor, "actor", "", "Curator actor identity (defaults to $SIDERA_ACTOR or curator-cli)")
 	curatorCmd.AddCommand(curatorRunCmd)
 	rootCmd.AddCommand(curatorCmd)
 
 	// -----------------------------------------------------------------------
 	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))
 	// -----------------------------------------------------------------------
-	var revReason string
-	var revForce bool
+	var revReason, revActor string
+	var revForce, revDryRun bool
 	revertCmd := &cobra.Command{
 		Use:   "revert <proposal-id>",
-		Short: "One-step rollback of an applied proposal using its pre-write snapshot",
+		Short: "One-step rollback of an applied proposal using its pre-write snapshot (requires --actor or SIDERA_ACTOR)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// #97 & #100: Require explicit actor (or $SIDERA_ACTOR) on revert.
+			actor := resolveCLIActor(revActor, "")
+			if actor == "" {
+				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for revert", memory.ErrInvalidInput)
+			}
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
 				return err
@@ -866,9 +898,10 @@ func NewRootCmd() *cobra.Command {
 				Mode:       "single",
 				ProposalID: args[0],
 				Decision:   "revert",
+				DryRun:     revDryRun,
 				Force:      revForce,
 				Reason:     revReason,
-				Actor:      "cli",
+				Actor:      actor,
 			})
 			if err != nil {
 				return err
@@ -877,7 +910,9 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	revertCmd.Flags().StringVar(&revReason, "reason", "", "Reason for reverting")
-	revertCmd.Flags().BoolVar(&revForce, "force", false, "Force revert even if target file changed after apply or proposal status is not applied")
+	revertCmd.Flags().BoolVar(&revForce, "force", false, "Force revert even if target file changed after apply or proposal status is not applied (human-only on guardian roots)")
+	revertCmd.Flags().BoolVar(&revDryRun, "dry-run", false, "Validate revert checks without modifying disk or DB")
+	revertCmd.Flags().StringVar(&revActor, "actor", "", "Actor identity performing revert (required unless $SIDERA_ACTOR is set)")
 	rootCmd.AddCommand(revertCmd)
 
 	// -----------------------------------------------------------------------
@@ -929,6 +964,16 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.AddCommand(doctorCmd)
 
 	return rootCmd
+}
+
+func resolveCLIActor(flagVal, fallback string) string {
+	if s := strings.TrimSpace(flagVal); s != "" {
+		return s
+	}
+	if env := strings.TrimSpace(os.Getenv("SIDERA_ACTOR")); env != "" {
+		return env
+	}
+	return fallback
 }
 
 func printJSON(cmd *cobra.Command, v any) error {

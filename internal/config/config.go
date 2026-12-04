@@ -21,12 +21,20 @@ type Config struct {
 	Server          ServerConfig         `yaml:"server"`
 	Search          SearchConfig         `yaml:"search"`
 	Lifecycle       LifecycleConfig      `yaml:"lifecycle"`
+	Governance      GovernanceConfig     `yaml:"governance,omitempty"`
 	Curation        CurationConfig       `yaml:"curation,omitempty"`
 	ProposalStore   ProposalStoreConfig  `yaml:"proposal_store"`
 	ScanRoots       []RootConfig         `yaml:"scan_roots"`
 	WriteRoots      []RootConfig         `yaml:"write_roots"`
 	ExternalSources []ExternalSourceConf `yaml:"external_sources"`
 	LoadedFrom      string               `yaml:"-"`
+}
+
+// GovernanceConfig defines explicit human operator identities so guardian roots
+// invert the actor privilege default (#97): only listed human_actors count as
+// human; every other actor (including empty, cli, mcp, http) gets guardian rules.
+type GovernanceConfig struct {
+	HumanActors []string `yaml:"human_actors,omitempty"`
 }
 
 // CurationConfig configures the durable YAML overlay file that serves as the

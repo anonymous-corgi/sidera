@@ -257,6 +257,12 @@ func (e *CoreEngine) evaluateQuorumProposal(
 		out.Reason = err.Error()
 		return out, ""
 	}
+	if oerr := e.checkMostSpecificRoot(ctx, root, confined); oerr != nil {
+		out.Status = "lint_failed"
+		out.LintIssues = []string{fmt.Sprintf("overlapping_root: %v", oerr)}
+		out.Reason = oerr.Error()
+		return out, ""
+	}
 	if xerr := e.checkRootWriteExclusion(root, relPath, resolvedRel, confined, hasSymlink, false, root.PromotionPolicy == "guardian"); xerr != nil {
 		out.Status = "lint_failed"
 		out.LintIssues = []string{fmt.Sprintf("excluded_path: %v", xerr)}
@@ -276,7 +282,15 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	out.RequiredQuorum = rule.Quorum
 	out.RequiredVerified = rule.RequireVerified
 
-	humanApproved := prop.Status == "approved"
+	actualPatchSHA := ""
+	if strings.TrimSpace(rawPatch) != "" {
+		actualPatchSHA = canonicalPatchSHA(rawPatch)
+	}
+	// #99b: Honor prior human approval ONLY while approved_patch_rev and
+	// approved_patch_sha still match the synced proposal body.
+	humanApproved := prop.Status == "approved" &&
+		prop.ApprovedPatchRev == prop.PatchRev &&
+		(actualPatchSHA == "" || strings.EqualFold(prop.ApprovedPatchSHA, actualPatchSHA))
 	if !humanApproved && (rule.Protected || rule.HumanOnly) {
 		out.Status = "human_required"
 		out.Hints = []string{"needs_human"}
@@ -648,7 +662,7 @@ func (e *CoreEngine) evaluateQuorumProposal(
 	}
 
 	// 7. Live apply with pre-write snapshot + atomic write + target re-index + audit.
-	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, actor)
+	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, actor, humanApproved, humanApproved)
 	if err != nil {
 		// #36: Distinguish committed apply whose Markdown write-back failed from a failed apply.
 		if errors.Is(err, ErrMarkdownWriteBack) {

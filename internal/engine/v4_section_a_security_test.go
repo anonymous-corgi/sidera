@@ -1,0 +1,511 @@
+package engine_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/engine"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
+)
+
+func testSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestSectionA97_InvertedActorDefaultAndHumanReviewGate(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "ws")
+	hrDir := filepath.Join(tmp, "hr")
+	_ = os.MkdirAll(filepath.Join(rootDir, "skills/demo"), 0o755)
+	_ = os.MkdirAll(filepath.Join(rootDir, "rules"), 0o755)
+	_ = os.MkdirAll(hrDir, 0o755)
+
+	skillContent := "# Demo\nline1\n"
+	ruleContent := "# Rule\nline1\n"
+	hrContent := "# HR\nline1\n"
+	_ = os.WriteFile(filepath.Join(rootDir, "skills/demo/SKILL.md"), []byte(skillContent), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "rules/core.md"), []byte(ruleContent), 0o644)
+	_ = os.WriteFile(filepath.Join(hrDir, "note.md"), []byte(hrContent), 0o644)
+
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	_ = os.WriteFile(policyPath, []byte(`
+risk_classes:
+  tier1:
+    quorum: 1
+path_rules:
+  - glob: "skills/**"
+    risk_class: tier1
+  - glob: "rules/**"
+    protected: true
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.Lifecycle.GuardianLiveApply = false
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{
+		{ID: "ws", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: policyPath},
+		{ID: "hr", Path: hrDir, AccessMode: "read_write", PromotionPolicy: "human_review"},
+	}
+
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Propose a Tier-1 skill edit and a Tier-2 rule edit as worker-1.
+	pSkill, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:skills/demo/SKILL.md",
+			BaseSHA: testSHA256(skillContent), Summary: "edit skill", Rationale: "r",
+			Patch: "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1,2 +1,2 @@\n # Demo\n-line1\n+line2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRule, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:rules/core.md",
+			BaseSHA: testSHA256(ruleContent), Summary: "edit rule", Rationale: "r",
+			Patch: "--- a/rules/core.md\n+++ b/rules/core.md\n@@ -1,2 +1,2 @@\n # Rule\n-line1\n+line2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// #97a: Empty actor, "cli", "Guardian Agent", "sidera-guardian" MUST ALL get guardian rules (blocked by live_apply=false & Tier 2, no --allow-protected hint!).
+	for _, actor := range []string{"", "cli", "mcp", "Guardian Agent", "sidera-guardian"} {
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: pSkill.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: pSkill.Proposal.PatchRev, ExpectedPatchSHA: pSkill.Proposal.PatchSHA,
+			Actor: actor,
+		}); err == nil {
+			t.Fatalf("#97a: expected actor %q to be blocked when guardian_live_apply=false", actor)
+		}
+		errRule := func() error {
+			_, e := eng.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: pRule.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+				ExpectedPatchRev: pRule.Proposal.PatchRev, ExpectedPatchSHA: pRule.Proposal.PatchSHA,
+				AllowProtected: false, Actor: actor,
+			})
+			return e
+		}()
+		if errRule == nil || strings.Contains(errRule.Error(), "--allow-protected") {
+			t.Fatalf("#97a: expected non-human actor %q refused without --allow-protected hint, got %v", actor, errRule)
+		}
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: pRule.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: pRule.Proposal.PatchRev, ExpectedPatchSHA: pRule.Proposal.PatchSHA,
+			AllowProtected: true, Actor: actor,
+		}); err == nil {
+			t.Fatalf("#97a: expected non-human actor %q with AllowProtected=true refused on Tier 2", actor)
+		}
+	}
+
+	// #97c: Curation refuses "cli" and worker actors.
+	for _, bad := range []string{"", "cli", "mcp", "worker-1"} {
+		if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+			Mode: "upsert_target", RootID: "ws", RelPath: "skills/demo/SKILL.md",
+			CanonicalStatus: "archived", Actor: bad,
+		}); err == nil {
+			t.Fatalf("#97c: expected curate to refuse actor %q", bad)
+		}
+	}
+
+	// #97d: human_review root refuses guardian-agent and default actors; allows configured human alice-op.
+	pHR, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "hr:note.md",
+			BaseSHA: testSHA256(hrContent), Summary: "edit hr", Rationale: "r",
+			Patch: "--- a/note.md\n+++ b/note.md\n@@ -1,2 +1,2 @@\n # HR\n-line1\n+line2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "cli", "mcp", "guardian-agent", "other-user"} {
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: pHR.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: bad,
+		}); err == nil {
+			t.Fatalf("#97d: expected human_review root to refuse actor %q", bad)
+		}
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pHR.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "alice-op",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("#97d: expected configured human alice-op to apply on human_review root, got err=%v res=%+v", err, res)
+	}
+}
+
+func TestSectionA98_99_100_101_102_103_GuardianHardening(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(rootDir, "skills/demo"), 0o755)
+	_ = os.MkdirAll(filepath.Join(rootDir, "rules"), 0o755)
+
+	origSkill := "# Demo\nline1\nline2\nline3\n"
+	origRule := "# Rule\nline1\n"
+	_ = os.WriteFile(filepath.Join(rootDir, "skills/demo/SKILL.md"), []byte(origSkill), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "rules/core.md"), []byte(origRule), 0o644)
+
+	// Policy deliberately omits a "delete" risk_class to test #103!
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	_ = os.WriteFile(policyPath, []byte(`
+risk_classes:
+  tier1:
+    quorum: 1
+path_rules:
+  - glob: "skills/**"
+    risk_class: tier1
+  - glob: "rules/**"
+    protected: true
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ProposalStore.Dir = storeDir
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{
+		{ID: "ws", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: policyPath},
+	}
+
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// #102: Invalid base_sha format rejected at propose time.
+	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:skills/demo/SKILL.md",
+			BaseSHA: "not-a-valid-sha256", Summary: "bad sha", Rationale: "r",
+			Patch: "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1,2 +1,2 @@\n # Demo\n-line1\n+lineX\n",
+		},
+	}); err == nil {
+		t.Fatalf("#102: expected invalid base_sha format rejected at propose time")
+	}
+
+	// #98c: Empty / adapter-default author ("cli") refused for guardian approval.
+	pDefaultAuthor, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "cli",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:skills/demo/SKILL.md",
+			BaseSHA: testSHA256(origSkill), Summary: "default author", Rationale: "r",
+			Patch: "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1,2 +1,2 @@\n # Demo\n-line1\n+lineX\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pDefaultAuthor.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pDefaultAuthor.Proposal.PatchRev, ExpectedPatchSHA: pDefaultAuthor.Proposal.PatchSHA,
+		Actor: "guardian-agent",
+	}); err == nil || !strings.Contains(err.Error(), "adapter-default") {
+		t.Fatalf("#98c: expected guardian refused on adapter-default author 'cli', got %v", err)
+	}
+
+	// #98b: Guardian revises worker's patch with SUPERSEDE -> cannot approve its own revision!
+	pWorker, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Mode: "force", Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:skills/demo/SKILL.md",
+			BaseSHA: testSHA256(origSkill), Summary: "worker edit", Rationale: "r",
+			Patch: "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1,2 +1,2 @@\n # Demo\n-line1\n+line1-w\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pSup, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "guardian-agent",
+		Proposal: &memory.ProposalDraft{
+			Decision: "SUPERSEDE", TargetProposalID: pWorker.Proposal.ProposalID,
+			Summary: "guardian tweak",
+			Patch:   "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1,2 +1,2 @@\n # Demo\n-line1\n+line1-g\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pSup.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pSup.Proposal.PatchRev, ExpectedPatchSHA: pSup.Proposal.PatchSHA,
+		Actor: "guardian-agent",
+	}); err == nil || !strings.Contains(err.Error(), "self-approval") {
+		t.Fatalf("#98b: expected self-approval blocked after guardian SUPERSEDE, got %v", err)
+	}
+
+	// #99a & #99b & #99c: Rev/SHA pinning, Markdown body tampering invalidation, and reject from approved!
+	pPin, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-2",
+		Proposal: &memory.ProposalDraft{
+			Mode: "force", Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:skills/demo/SKILL.md",
+			BaseSHA: testSHA256(origSkill), Summary: "pin test", Rationale: "r",
+			Patch: "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1,2 +1,2 @@\n # Demo\n-line1\n+line1-pin\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev1 := pPin.Proposal.PatchRev
+	sha1 := pPin.Proposal.PatchSHA
+	// Worker supersedes to rev 2 after guardian read rev 1.
+	pPin2, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-2",
+		Proposal: &memory.ProposalDraft{
+			Decision: "SUPERSEDE", TargetProposalID: pPin.Proposal.ProposalID,
+			Summary: "pin rev2",
+			Patch:   "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -1,2 +1,2 @@\n # Demo\n-line1\n+line1-rev2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Approving with stale rev1/sha1 MUST fail!
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPin.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: rev1, ExpectedPatchSHA: sha1, Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("#99a: expected stale rev1/sha1 approval to fail after SUPERSEDE")
+	}
+
+	// #101: DryRun in single mode MUST NOT write file or mutate status!
+	dryRes, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPin2.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, DryRun: true,
+		ExpectedPatchRev: pPin2.Proposal.PatchRev, ExpectedPatchSHA: pPin2.Proposal.PatchSHA,
+		Actor: "guardian-agent",
+	})
+	if err != nil || dryRes.Status != "dry_run" || !dryRes.DryRun {
+		t.Fatalf("#101: expected dry_run status, got err=%v res=%+v", err, dryRes)
+	}
+	if b, _ := os.ReadFile(filepath.Join(rootDir, "skills/demo/SKILL.md")); string(b) != origSkill {
+		t.Fatalf("#101: dry_run modified target file!")
+	}
+
+	// Non-writing approve -> tamper Markdown body (same rev, keeping stale frontmatter patch_sha) -> apply MUST refuse!
+	appRes, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPin2.Proposal.ProposalID, Decision: "approve", ApplyWrite: false,
+		ExpectedPatchRev: pPin2.Proposal.PatchRev, ExpectedPatchSHA: pPin2.Proposal.PatchSHA,
+		Actor: "guardian-agent",
+	})
+	if err != nil || appRes.Status != "approved" {
+		t.Fatalf("non-writing approve failed: err=%v res=%+v", err, appRes)
+	}
+	mdPath := filepath.Join(storeDir, "proposals", pPin2.Proposal.ProposalID+".md")
+	mdRaw, _ := os.ReadFile(mdPath)
+	tampered := strings.Replace(string(mdRaw), "+line1-rev2", "+line1-TAMPERED", 1)
+	_ = os.WriteFile(mdPath, []byte(tampered), 0o644)
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPin2.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pPin2.Proposal.PatchRev, ExpectedPatchSHA: pPin2.Proposal.PatchSHA,
+		Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("#99b: expected tampered Markdown body to invalidate approval and fail sha pin")
+	}
+	// Restore clean Markdown (which carries valid approved_patch_rev & approved_patch_sha),
+	// and verify #99c: reject directly from approved works!
+	_ = os.WriteFile(mdPath, mdRaw, 0o644)
+	rejRes, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPin2.Proposal.ProposalID, Decision: "reject", Actor: "guardian-agent", Reason: "changed mind",
+	})
+	if err != nil || rejRes.Status != "rejected" {
+		t.Fatalf("#99c: expected reject from approved to succeed, got err=%v res=%+v", err, rejRes)
+	}
+
+	// #103: Delete on guardian root is human-only in code even when policy defines no "delete" risk_class!
+	pDel, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-3",
+		Proposal: &memory.ProposalDraft{
+			Mode: "force", Kind: "file_patch", ChangeKind: "delete", TargetRef: "ws:skills/demo/SKILL.md",
+			BaseSHA: testSHA256(origSkill), Summary: "delete skill", Rationale: "r",
+			Patch: "--- a/skills/demo/SKILL.md\n+++ /dev/null\n@@ -1,4 +0,0 @@\n-# Demo\n-line1\n-line2\n-line3\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pDel.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pDel.Proposal.PatchRev, ExpectedPatchSHA: pDel.Proposal.PatchSHA,
+		Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("#103: expected guardian delete to be hard-blocked even without delete risk_class in policy")
+	}
+
+	// #100: Human approves & applies Tier-2 rule change -> guardian MUST NOT be able to revert it!
+	pRule, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-4",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:rules/core.md",
+			BaseSHA: testSHA256(origRule), Summary: "human rule update", Rationale: "r",
+			Patch: "--- a/rules/core.md\n+++ b/rules/core.md\n@@ -1,2 +1,2 @@\n # Rule\n-line1\n+line2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pRule.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pRule.Proposal.PatchRev, ExpectedPatchSHA: pRule.Proposal.PatchSHA,
+		AllowProtected: true, Actor: "alice-op",
+	}); err != nil {
+		t.Fatalf("human apply rule: %v", err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pRule.Proposal.ProposalID, Decision: "revert", Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("#100: expected guardian revert of human-applied Tier-2 file to be refused")
+	}
+
+	// #102: Strict base_sha on guardian root blocks silent fuzzy apply unless AllowFuzzy=true.
+	pStaleBase, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-5",
+		Proposal: &memory.ProposalDraft{
+			Mode: "force", Kind: "file_patch", ChangeKind: "modify", TargetRef: "ws:skills/demo/SKILL.md",
+			BaseSHA: testSHA256(origSkill), Summary: "edit line3", Rationale: "r",
+			Patch: "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -2,3 +2,3 @@\n line1\n line2\n-line3\n+line3-new\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mutate top of file externally (context around line3 still matches -> fuzzy would have silently merged before!).
+	_ = os.WriteFile(filepath.Join(rootDir, "skills/demo/SKILL.md"), []byte("# Demo Updated\nline1\nline2\nline3\n"), 0o644)
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pStaleBase.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pStaleBase.Proposal.PatchRev, ExpectedPatchSHA: pStaleBase.Proposal.PatchSHA,
+		Actor: "guardian-agent",
+	}); err == nil || !strings.Contains(err.Error(), "needs rebase") {
+		t.Fatalf("#102: expected strict base_sha mismatch to return needs_rebase on guardian root, got %v", err)
+	}
+	// With explicit AllowFuzzy=true, it succeeds and reports fuzzy_applied=true in Meta.
+	fuzzyRes, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pStaleBase.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pStaleBase.Proposal.PatchRev, ExpectedPatchSHA: pStaleBase.Proposal.PatchSHA,
+		AllowFuzzy: true, Actor: "guardian-agent",
+	})
+	if err != nil || fuzzyRes.Status != "applied" || fuzzyRes.Meta["fuzzy_applied"] != true {
+		t.Fatalf("#102: expected explicit AllowFuzzy apply with fuzzy_applied=true, got err=%v res=%+v", err, fuzzyRes)
+	}
+}
+
+func TestSectionA104_RootBoundaryHoles(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	outerDir := filepath.Join(tmp, "outer")
+	innerDir := filepath.Join(outerDir, "inner")
+	_ = os.MkdirAll(filepath.Join(innerDir, "projects/sub"), 0o755)
+	_ = os.WriteFile(filepath.Join(innerDir, "projects/sub/code.md"), []byte("# Code\nline1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(innerDir, "ok.md"), []byte("# OK\nline1\n"), 0o644)
+
+	policyPath := filepath.Join(tmp, "policy.yaml")
+	_ = os.WriteFile(policyPath, []byte(`
+risk_classes:
+  tier1:
+    quorum: 1
+path_rules:
+  - glob: "**"
+    risk_class: tier1
+`), 0o644)
+
+	// #104a: Overlapping writable roots rejected at startup!
+	overlapCfg := config.Default()
+	overlapCfg.Database.Path = filepath.Join(tmp, "overlap.db")
+	overlapCfg.WriteRoots = []config.RootConfig{
+		{ID: "outer", Path: outerDir, AccessMode: "read_write", PromotionPolicy: "human_review"},
+		{ID: "inner", Path: innerDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: policyPath},
+	}
+	if eng, err := engine.Open(ctx, overlapCfg); err == nil {
+		_ = eng.Close()
+		t.Fatalf("#104a: expected overlapping writable roots to be rejected at startup")
+	}
+
+	// #104d: exclude_paths: ["projects/*"] walls writes below projects/sub/code.md!
+	cfgPath := filepath.Join(tmp, "memory.yaml")
+	dbPath := filepath.Join(tmp, "main.db")
+	cfg := config.Default()
+	cfg.Database.Path = dbPath
+	cfg.LoadedFrom = cfgPath
+	cfg.Lifecycle.GuardianLiveApply = false
+	cfg.WriteRoots = []config.RootConfig{
+		{
+			ID: "inner", Path: innerDir, AccessMode: "read_write",
+			PromotionPolicy: "guardian", PolicyFile: policyPath,
+			ExcludePaths: []string{"projects/*"},
+		},
+	}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "inner:projects/sub/code.md",
+			BaseSHA: testSHA256("# Code\nline1\n"), Summary: "bypass excl", Rationale: "r",
+			Patch: "--- a/projects/sub/code.md\n+++ b/projects/sub/code.md\n@@ -1,2 +1,2 @@\n # Code\n-line1\n+hacked\n",
+		},
+	}); err == nil {
+		t.Fatalf("#104d: expected exclude_paths ['projects/*'] to wall nested path projects/sub/code.md")
+	}
+
+	// #104c: Discover(presaturate) on existing guardian root MUST NOT downgrade its policy to human_review!
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode:       "presaturate",
+		RootPaths:  []string{innerDir},
+		AccessMode: "read_write",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "roots"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.WriteRoots) != 1 || cat.WriteRoots[0].PromotionPolicy != "guardian" {
+		t.Fatalf("#104c: presaturate clobbered guardian root policy: %+v", cat.WriteRoots)
+	}
+	_ = eng.Close()
+
+	// #104b: Removing root from memory.yaml disables it so it is no longer writable!
+	cfgRemoved := config.Default()
+	cfgRemoved.Database.Path = dbPath
+	cfgRemoved.LoadedFrom = cfgPath
+	cfgRemoved.WriteRoots = []config.RootConfig{}
+	eng2, err := engine.Open(ctx, cfgRemoved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	if _, err := eng2.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", TargetRef: "inner:ok.md",
+			BaseSHA: testSHA256("# OK\nline1\n"), Summary: "removed root", Rationale: "r",
+			Patch: "--- a/ok.md\n+++ b/ok.md\n@@ -1,2 +1,2 @@\n # OK\n-line1\n+hacked\n",
+		},
+	}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("#104b: expected removed config root to be disabled and reject proposals, got %v", err)
+	}
+}

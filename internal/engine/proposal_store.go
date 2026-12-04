@@ -21,20 +21,26 @@ import (
 
 // proposalFrontmatter matches the 1:1 Markdown source-of-truth contract.
 type proposalFrontmatter struct {
-	ID         string `yaml:"id"`
-	Kind       string `yaml:"kind"` // add | modify | delete (or classic proposal kind)
-	RiskClass  string `yaml:"risk_class,omitempty"`
-	TargetPath string `yaml:"target_path,omitempty"`
-	TargetRef  string `yaml:"target_ref,omitempty"`
-	RootID     string `yaml:"root_id,omitempty"`
-	Scope      string `yaml:"scope,omitempty"`
-	BaseSHA    string `yaml:"base_sha,omitempty"`
-	PatchRev   int    `yaml:"patch_rev,omitempty"`
-	PatchSHA   string `yaml:"patch_sha,omitempty"`
-	Signature  string `yaml:"signature,omitempty"`
-	Status     string `yaml:"status,omitempty"`
-	CreatedBy  string `yaml:"created_by,omitempty"`
-	Created    string `yaml:"created,omitempty"`
+	ID               string   `yaml:"id"`
+	Kind             string   `yaml:"kind"` // add | modify | delete (or classic proposal kind)
+	RiskClass        string   `yaml:"risk_class,omitempty"`
+	TargetPath       string   `yaml:"target_path,omitempty"`
+	TargetRef        string   `yaml:"target_ref,omitempty"`
+	RootID           string   `yaml:"root_id,omitempty"`
+	Scope            string   `yaml:"scope,omitempty"`
+	BaseSHA          string   `yaml:"base_sha,omitempty"`
+	PatchRev         int      `yaml:"patch_rev,omitempty"`
+	PatchSHA         string   `yaml:"patch_sha,omitempty"`
+	Signature        string   `yaml:"signature,omitempty"`
+	Status           string   `yaml:"status,omitempty"`
+	CreatedBy        string   `yaml:"created_by,omitempty"`
+	RevisedBy        string   `yaml:"revised_by,omitempty"`
+	Authors          []string `yaml:"authors,omitempty"`
+	ApprovedPatchRev int      `yaml:"approved_patch_rev,omitempty"`
+	ApprovedPatchSHA string   `yaml:"approved_patch_sha,omitempty"`
+	ApprovedBy       string   `yaml:"approved_by,omitempty"`
+	AppliedBy        string   `yaml:"applied_by,omitempty"`
+	Created          string   `yaml:"created,omitempty"`
 }
 
 // evidenceFrontmatter matches the 1:1 per-session immutable Markdown evidence file contract.
@@ -229,24 +235,30 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 	}
 	patchStr, _ := stringField(p.Payload, "patch")
 	patchSHA := strings.TrimSpace(p.PatchSHA)
-	if patchSHA == "" && strings.TrimSpace(patchStr) != "" {
+	if strings.TrimSpace(patchStr) != "" {
 		patchSHA = canonicalPatchSHA(patchStr)
 	}
 	fm := proposalFrontmatter{
-		ID:         p.ProposalID,
-		Kind:       fmKind,
-		RiskClass:  p.RiskClass,
-		TargetPath: p.TargetPath,
-		TargetRef:  p.TargetRef,
-		RootID:     rootID,
-		Scope:      p.Scope,
-		BaseSHA:    p.BaseSHA,
-		PatchRev:   localRev,
-		PatchSHA:   patchSHA,
-		Signature:  p.Signature,
-		Status:     p.Status,
-		CreatedBy:  p.CreatedBy,
-		Created:    p.CreatedAt,
+		ID:               p.ProposalID,
+		Kind:             fmKind,
+		RiskClass:        p.RiskClass,
+		TargetPath:       p.TargetPath,
+		TargetRef:        p.TargetRef,
+		RootID:           rootID,
+		Scope:            p.Scope,
+		BaseSHA:          p.BaseSHA,
+		PatchRev:         localRev,
+		PatchSHA:         patchSHA,
+		Signature:        p.Signature,
+		Status:           p.Status,
+		CreatedBy:        p.CreatedBy,
+		RevisedBy:        p.RevisedBy,
+		Authors:          collectProposalAuthors(p),
+		ApprovedPatchRev: p.ApprovedPatchRev,
+		ApprovedPatchSHA: p.ApprovedPatchSHA,
+		ApprovedBy:       p.ApprovedBy,
+		AppliedBy:        p.AppliedBy,
+		Created:          p.CreatedAt,
 	}
 	if fm.Signature == "" {
 		fm.Signature = p.Summary
@@ -686,11 +698,14 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	for _, item := range parsedProps {
 		p := item.prop
 		var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote, existingPayloadJSON string
-		var existingPatchRev int
+		var existingAppSHA, existingAppBy, existingAppliedBy, existingAuthorsJSON, existingCreatedBy, existingRevisedBy string
+		var existingPatchRev, existingAppRev int
 		hasExisting := tx.QueryRowContext(ctx, `
-			SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,''), payload_json
+			SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,''), payload_json,
+			       approved_patch_rev, approved_patch_sha, approved_by, applied_by, authors_json, created_by, revised_by
 			FROM proposals WHERE proposal_id = ?`, p.ProposalID).Scan(
 			&existingStatus, &existingPatchRev, &existingSnap, &existingResAt, &existingResBy, &existingResNote, &existingPayloadJSON,
+			&existingAppRev, &existingAppSHA, &existingAppBy, &existingAppliedBy, &existingAuthorsJSON, &existingCreatedBy, &existingRevisedBy,
 		) == nil
 		incomingRev := max(p.PatchRev, 1)
 
@@ -705,7 +720,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 
 		// #24: Same rev with divergent patch on an open proposal -> warn and do
 		// not settle in this run so a concurrent mid-flight edit isn't applied.
-		if hasExisting && incomingRev == existingPatchRev && (existingStatus == "pending" || existingStatus == "contested") {
+		if hasExisting && incomingRev == existingPatchRev && (existingStatus == "pending" || existingStatus == "contested" || existingStatus == "approved") {
 			existingPM := unmarshalMap(existingPayloadJSON)
 			existingPatch, _ := stringField(existingPM, "patch")
 			incomingPatch, _ := stringField(p.Payload, "patch")
@@ -738,6 +753,39 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			p.SnapshotID = existingSnap
 		}
 
+		// #99b: Carry forward approved_* pinning fields ONLY while rev & body patch_sha
+		// still match. If Markdown was edited (same rev or bumped rev), invalidate approval!
+		appRev := p.ApprovedPatchRev
+		appSHA := p.ApprovedPatchSHA
+		appBy := p.ApprovedBy
+		if hasExisting && appRev == 0 && existingAppRev > 0 {
+			appRev = existingAppRev
+			appSHA = existingAppSHA
+			appBy = existingAppBy
+		}
+		if p.Status == "approved" {
+			if appRev != incomingRev || (p.PatchSHA != "" && appSHA != p.PatchSHA) {
+				p.Status = "pending"
+				appRev = 0
+				appSHA = ""
+				appBy = ""
+			}
+		}
+		appliedBy := p.AppliedBy
+		if appliedBy == "" {
+			appliedBy = existingAppliedBy
+		}
+		mergedAuthors := collectProposalAuthors(p)
+		if len(mergedAuthors) == 0 && existingAuthorsJSON != "" {
+			mergedAuthors = unmarshalStringSlice(existingAuthorsJSON)
+		}
+		if p.CreatedBy == "" {
+			p.CreatedBy = existingCreatedBy
+		}
+		if p.RevisedBy == "" && incomingRev == existingPatchRev {
+			p.RevisedBy = existingRevisedBy
+		}
+
 		// #47: Preserve non-internal existing payload keys (e.g. keep_id, supersede_ids,
 		// content) when syncing legacy Markdown files that omit a ## Payload section.
 		if hasExisting && existingPayloadJSON != "" {
@@ -760,9 +808,10 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			INSERT INTO proposals (
 				proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 				base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
-				evidence_ids_json, discussion_json, snapshot_id, status, created_by, created_at,
-				resolved_at, resolved_by, resolution_note
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
+				evidence_ids_json, discussion_json, snapshot_id, status, created_by, revised_by,
+				authors_json, approved_patch_rev, approved_patch_sha, approved_by, applied_by,
+				created_at, resolved_at, resolved_by, resolution_note
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
 			ON CONFLICT(proposal_id) DO UPDATE SET
 				kind = excluded.kind,
 				change_kind = excluded.change_kind,
@@ -779,12 +828,19 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				payload_json = excluded.payload_json,
 				discussion_json = excluded.discussion_json,
 				status = excluded.status,
-				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END`,
+				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END,
+				revised_by = excluded.revised_by,
+				authors_json = excluded.authors_json,
+				approved_patch_rev = excluded.approved_patch_rev,
+				approved_patch_sha = excluded.approved_patch_sha,
+				approved_by = excluded.approved_by,
+				applied_by = CASE WHEN excluded.applied_by != '' THEN excluded.applied_by ELSE proposals.applied_by END`,
 			p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
 			p.BaseSHA, incomingRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
 			marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
-			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.CreatedAt,
-			existingResAt, existingResBy, existingResNote,
+			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.RevisedBy,
+			marshalJSONString(mergedAuthors, "[]"), appRev, appSHA, appBy, appliedBy,
+			p.CreatedAt, existingResAt, existingResBy, existingResNote,
 		)
 		if err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped proposal %q (%q) on upsert: %v", p.ProposalID, item.path, err))
@@ -1040,11 +1096,14 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	defer func() { _ = tx.Rollback() }()
 
 	var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote, existingPayloadJSON string
-	var existingPatchRev int
+	var existingAppSHA, existingAppBy, existingAppliedBy, existingAuthorsJSON, existingCreatedBy, existingRevisedBy string
+	var existingPatchRev, existingAppRev int
 	hasExisting := tx.QueryRowContext(ctx, `
-		SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,''), payload_json
+		SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,''), payload_json,
+		       approved_patch_rev, approved_patch_sha, approved_by, applied_by, authors_json, created_by, revised_by
 		FROM proposals WHERE proposal_id = ?`, p.ProposalID).Scan(
 		&existingStatus, &existingPatchRev, &existingSnap, &existingResAt, &existingResBy, &existingResNote, &existingPayloadJSON,
+		&existingAppRev, &existingAppSHA, &existingAppBy, &existingAppliedBy, &existingAuthorsJSON, &existingCreatedBy, &existingRevisedBy,
 	) == nil
 	incomingRev := max(p.PatchRev, 1)
 
@@ -1060,6 +1119,36 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 		}
 		if p.SnapshotID == "" {
 			p.SnapshotID = existingSnap
+		}
+		appRev := p.ApprovedPatchRev
+		appSHA := p.ApprovedPatchSHA
+		appBy := p.ApprovedBy
+		if hasExisting && appRev == 0 && existingAppRev > 0 {
+			appRev = existingAppRev
+			appSHA = existingAppSHA
+			appBy = existingAppBy
+		}
+		if p.Status == "approved" {
+			if appRev != incomingRev || (p.PatchSHA != "" && appSHA != p.PatchSHA) {
+				p.Status = "pending"
+				appRev = 0
+				appSHA = ""
+				appBy = ""
+			}
+		}
+		appliedBy := p.AppliedBy
+		if appliedBy == "" {
+			appliedBy = existingAppliedBy
+		}
+		mergedAuthors := collectProposalAuthors(p)
+		if len(mergedAuthors) == 0 && existingAuthorsJSON != "" {
+			mergedAuthors = unmarshalStringSlice(existingAuthorsJSON)
+		}
+		if p.CreatedBy == "" {
+			p.CreatedBy = existingCreatedBy
+		}
+		if p.RevisedBy == "" && incomingRev == existingPatchRev {
+			p.RevisedBy = existingRevisedBy
 		}
 		if hasExisting && existingPayloadJSON != "" {
 			if existingPM := unmarshalMap(existingPayloadJSON); len(existingPM) > 0 {
@@ -1080,9 +1169,10 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 			INSERT INTO proposals (
 				proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 				base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
-				evidence_ids_json, discussion_json, snapshot_id, status, created_by, created_at,
-				resolved_at, resolved_by, resolution_note
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
+				evidence_ids_json, discussion_json, snapshot_id, status, created_by, revised_by,
+				authors_json, approved_patch_rev, approved_patch_sha, approved_by, applied_by,
+				created_at, resolved_at, resolved_by, resolution_note
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))
 			ON CONFLICT(proposal_id) DO UPDATE SET
 				kind = excluded.kind,
 				change_kind = excluded.change_kind,
@@ -1099,12 +1189,19 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 				payload_json = excluded.payload_json,
 				discussion_json = excluded.discussion_json,
 				status = excluded.status,
-				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END`,
+				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END,
+				revised_by = excluded.revised_by,
+				authors_json = excluded.authors_json,
+				approved_patch_rev = excluded.approved_patch_rev,
+				approved_patch_sha = excluded.approved_patch_sha,
+				approved_by = excluded.approved_by,
+				applied_by = CASE WHEN excluded.applied_by != '' THEN excluded.applied_by ELSE proposals.applied_by END`,
 			p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
 			p.BaseSHA, incomingRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
 			marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
-			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.CreatedAt,
-			existingResAt, existingResBy, existingResNote,
+			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.RevisedBy,
+			marshalJSONString(mergedAuthors, "[]"), appRev, appSHA, appBy, appliedBy,
+			p.CreatedAt, existingResAt, existingResBy, existingResNote,
 		); err != nil {
 			return fmt.Errorf("sync single proposal %q: %w", proposalID, err)
 		}
@@ -1259,30 +1356,38 @@ func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Prop
 	if patchText != "" {
 		payload["patch"] = patchText
 	}
-	patchSHA := strings.TrimSpace(fm.PatchSHA)
-	if patchSHA == "" && patchText != "" {
+	// #99b / #75: Always recompute patch_sha from the actual patch body rather
+	// than trusting frontmatter patch_sha (prevents edited Markdown bypassing pin).
+	patchSHA := ""
+	if patchText != "" {
 		patchSHA = canonicalPatchSHA(patchText)
 	}
 
 	return memory.Proposal{
-		ProposalID: id,
-		Kind:       propKind,
-		ChangeKind: changeKind,
-		RiskClass:  strings.TrimSpace(fm.RiskClass),
-		Scope:      scope,
-		TargetRef:  targetRef,
-		TargetPath: targetPath,
-		BaseSHA:    strings.TrimSpace(fm.BaseSHA),
-		PatchRev:   patchRev,
-		PatchSHA:   patchSHA,
-		Signature:  strings.TrimSpace(fm.Signature),
-		Summary:    summary,
-		Rationale:  strings.TrimSpace(problemSec),
-		Payload:    payload,
-		Discussion: parseDiscussionLines(discSec),
-		Status:     status,
-		CreatedBy:  strings.TrimSpace(fm.CreatedBy),
-		CreatedAt:  created,
+		ProposalID:       id,
+		Kind:             propKind,
+		ChangeKind:       changeKind,
+		RiskClass:        strings.TrimSpace(fm.RiskClass),
+		Scope:            scope,
+		TargetRef:        targetRef,
+		TargetPath:       targetPath,
+		BaseSHA:          strings.TrimSpace(fm.BaseSHA),
+		PatchRev:         patchRev,
+		PatchSHA:         patchSHA,
+		Signature:        strings.TrimSpace(fm.Signature),
+		Summary:          summary,
+		Rationale:        strings.TrimSpace(problemSec),
+		Payload:          payload,
+		Discussion:       parseDiscussionLines(discSec),
+		Status:           status,
+		CreatedBy:        strings.TrimSpace(fm.CreatedBy),
+		RevisedBy:        strings.TrimSpace(fm.RevisedBy),
+		Authors:          fm.Authors,
+		ApprovedPatchRev: fm.ApprovedPatchRev,
+		ApprovedPatchSHA: strings.TrimSpace(fm.ApprovedPatchSHA),
+		ApprovedBy:       strings.TrimSpace(fm.ApprovedBy),
+		AppliedBy:        strings.TrimSpace(fm.AppliedBy),
+		CreatedAt:        created,
 	}, nil
 }
 

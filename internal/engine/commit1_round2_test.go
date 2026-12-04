@@ -893,6 +893,7 @@ path_rules:
 		ProposalID: pid,
 		Decision:   "approve",
 		ApplyWrite: true,
+		Actor:      "human",
 	}); err == nil || !strings.Contains(err.Error(), "allow-protected") {
 		t.Fatalf("expected protected guard error on approve --apply-write without AllowProtected, got %v", err)
 	}
@@ -900,6 +901,7 @@ path_rules:
 		ProposalID: pid,
 		Decision:   "approve",
 		ApplyWrite: false,
+		Actor:      "human",
 	}); err == nil || !strings.Contains(err.Error(), "allow-protected") {
 		t.Fatalf("expected protected guard error on non-writing approve without AllowProtected, got %v", err)
 	}
