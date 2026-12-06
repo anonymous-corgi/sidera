@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -335,6 +336,175 @@ func TestRound7_167_MultiRootAbsoluteNestedAndURLPaths(t *testing.T) {
 			}
 			if tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
 				t.Fatalf("#167 repro 3: %s falsely got exact-file boost %.2f for %q", tgt.TargetKey, tgt.ScoreBreakdown.Relevance, q)
+			}
+		}
+	}
+}
+
+func TestRound7_166_FrontmatterEditsAndPostCurationEditsBeforeOverlayLoss(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Part (a): Frontmatter fields on never-curated docs with NO curation.yaml on disk.
+	fmDir := filepath.Join(tmp, "fm-ws")
+	_ = os.MkdirAll(fmDir, 0o755)
+	fVer := filepath.Join(fmDir, "ver.md")
+	fAlias := filepath.Join(fmDir, "alias.md")
+	fArch := filepath.Join(fmDir, "arch.md")
+	fWeight := filepath.Join(fmDir, "weight.md")
+	_ = os.WriteFile(fVer, []byte("---\nverified_at: \"2026-01-01T00:00:00Z\"\n---\n# Ver Doc\nOld verified doc.\n"), 0o644)
+	_ = os.WriteFile(fAlias, []byte("---\naliases: [printer]\n---\n# Alias Doc\nPrinter guide.\n"), 0o644)
+	_ = os.WriteFile(fArch, []byte("---\ncanonical_status: archived\n---\n# Arch Doc\nArchived note.\n"), 0o644)
+	_ = os.WriteFile(fWeight, []byte("---\nauthority_weight: 1.5\n---\n# Weight Doc\nWeighted guide.\n"), 0o644)
+
+	fmDB := filepath.Join(tmp, "fm-db", "memory.db")
+	fmCur := filepath.Join(tmp, "fm-db", "curation.yaml")
+	cfgFM := config.Default()
+	cfgFM.Database.Path = fmDB
+	cfgFM.ScanRoots = []config.RootConfig{{ID: "fm", Path: fmDir, AccessMode: "scan_only"}}
+	engFM, err := engine.Open(ctx, cfgFM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engFM.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hand-edit all 4 frontmatter fields while no curation.yaml exists!
+	_ = os.WriteFile(fVer, []byte("---\nverified_at: \"2026-06-01T00:00:00Z\"\n---\n# Ver Doc\nUpdated verified doc.\n"), 0o644)
+	_ = os.WriteFile(fAlias, []byte("---\naliases: [scanner]\n---\n# Alias Doc\nScanner guide.\n"), 0o644)
+	_ = os.WriteFile(fArch, []byte("---\ncanonical_status: active\n---\n# Arch Doc\nUnarchived active note.\n"), 0o644)
+	_ = os.WriteFile(fWeight, []byte("---\nauthority_weight: 1.0\n---\n# Weight Doc\nNormal weight guide.\n"), 0o644)
+
+	presFM, err := engFM.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if presFM.Meta["curation_exported"] != nil {
+		t.Fatalf("#166a: frontmatter edits on never-curated docs must NOT trigger export, got meta=%+v", presFM.Meta)
+	}
+	if _, statErr := os.Stat(fmCur); !os.IsNotExist(statErr) {
+		t.Fatalf("#166a: frontmatter edits must NOT create curation.yaml")
+	}
+	catFM, err := engFM.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byRel := map[string]memory.TargetSummary{}
+	for _, tgt := range catFM.Targets {
+		byRel[tgt.RelPath] = tgt
+	}
+	if !strings.HasPrefix(byRel["ver.md"].VerifiedAt, "2026-06-01") {
+		t.Fatalf("#166a: ver.md verified_at pinned stale: %+v", byRel["ver.md"])
+	}
+	if len(byRel["alias.md"].Aliases) != 1 || byRel["alias.md"].Aliases[0] != "scanner" {
+		t.Fatalf("#166a: alias.md aliases pinned stale: %+v", byRel["alias.md"])
+	}
+	if byRel["arch.md"].CanonicalStatus != "active" {
+		t.Fatalf("#166a: arch.md stayed archived instead of active: %+v", byRel["arch.md"])
+	}
+	if byRel["weight.md"].AuthorityWeight != 1.0 {
+		t.Fatalf("#166a: weight.md authority_weight pinned stale: %+v", byRel["weight.md"])
+	}
+	// Verify arch.md is now returned by recall!
+	recArch, err := engFM.Recall(ctx, memory.RecallRequest{Query: "Unarchived active note", Limit: 5, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recArch.Targets) == 0 || recArch.Targets[0].RelPath != "arch.md" {
+		t.Fatalf("#166a: unarchived arch.md missing from recall: %+v", recArch.Targets)
+	}
+	_ = engFM.Close()
+
+	// Part (b): Real curation + hand edit + deleted overlay -> curated fields kept,
+	// edited titles/summaries picked up (NOT pinned to pre-edit values!).
+	edDir := filepath.Join(tmp, "ed-ws")
+	_ = os.MkdirAll(edDir, 0o755)
+	aPath := filepath.Join(edDir, "a.md")
+	bPath := filepath.Join(edDir, "b.md")
+	_ = os.WriteFile(aPath, []byte("# Old Title A\nOld summary A.\n"), 0o644)
+	_ = os.WriteFile(bPath, []byte("# Old Title B\nOld summary B.\n"), 0o644)
+
+	edDB := filepath.Join(tmp, "ed-db", "memory.db")
+	cfgEd := config.Default()
+	cfgEd.Database.Path = edDB
+	cfgEd.ScanRoots = []config.RootConfig{{ID: "ed", Path: edDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	engEd, err := engine.Open(ctx, cfgEd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engEd.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engEd.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ed", RelPath: "a.md", Actor: "guardian-agent", CanonicalStatus: "archived",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engEd.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ed", RelPath: "b.md", Actor: "guardian-agent", Role: "domain",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit both files by hand AND delete curation.yaml!
+	_ = os.WriteFile(aPath, []byte("# New Title A\nNew summary A.\n"), 0o644)
+	_ = os.WriteFile(bPath, []byte("# New Title B\nNew summary B.\n"), 0o644)
+	edCur := engEd.CurationFilePath()
+	if err := os.Remove(edCur); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engEd.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	catEd, err := engEd.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edByRel := map[string]memory.TargetSummary{}
+	for _, tgt := range catEd.Targets {
+		edByRel[tgt.RelPath] = tgt
+	}
+	if edByRel["a.md"].CanonicalStatus != "archived" || edByRel["a.md"].Title != "New Title A" || !strings.Contains(edByRel["a.md"].Summary, "New summary A") {
+		t.Fatalf("#166b: a.md should keep archived while picking up new title/summary, got %+v", edByRel["a.md"])
+	}
+	if edByRel["b.md"].Role != "domain" || edByRel["b.md"].Title != "New Title B" || !strings.Contains(edByRel["b.md"].Summary, "New summary B") {
+		t.Fatalf("#166b: b.md should keep role=domain while picking up new title/summary, got %+v", edByRel["b.md"])
+	}
+	_ = engEd.Close()
+
+	// Part (b-legacy): Simulate pre-Round-7 DB (audit_events has curation_write:true WITHOUT curation_entry),
+	// edit b.md again, delete overlay -> content_hash guard STILL omits pre-edit title/summary while keeping role=domain!
+	rawDB, err := sql.Open("sqlite", edDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `UPDATE audit_events SET after_json = '{"curation_write":true}' WHERE event_type = 'target.upsert'`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	_ = os.WriteFile(bPath, []byte("# Legacy V3 Title B\nLegacy V3 summary B.\n"), 0o644)
+	if err := os.Remove(edCur); err != nil {
+		t.Fatal(err)
+	}
+	engLeg, err := engine.Open(ctx, cfgEd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engLeg.Close()
+	if _, err := engLeg.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	catLeg, err := engLeg.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tgt := range catLeg.Targets {
+		if tgt.RelPath == "b.md" {
+			if tgt.Role != "domain" || tgt.Title != "Legacy V3 Title B" || !strings.Contains(tgt.Summary, "Legacy V3 summary B") {
+				t.Fatalf("#166b legacy fallback: expected role=domain with new V3 title/summary, got %+v", tgt)
 			}
 		}
 	}

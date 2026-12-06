@@ -1485,11 +1485,15 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 		}
 	}
 
-	_ = e.logAudit(ctx, e.handles.RW, "target.feedback", "target", targetKey, actor, nil, map[string]any{
+	fbAfter := map[string]any{
 		"signal":  sig,
 		"note":    fb.Note,
 		"deduped": deduped,
-	})
+	}
+	if sig == "verified" {
+		fbAfter["verified_at"] = nowStr
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "target.feedback", "target", targetKey, actor, nil, fbAfter)
 
 	refreshed, _ := e.getTargetByKey(ctx, targetKey)
 	if refreshed.TargetKey != "" {

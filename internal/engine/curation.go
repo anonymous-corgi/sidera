@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,22 +33,39 @@ type CurationOverlay struct {
 
 // CurationEntry stores Guardian/human-curated overrides for one target_key.
 type CurationEntry struct {
-	Role            string   `yaml:"role,omitempty"`
-	Scope           string   `yaml:"scope,omitempty"`
-	Title           string   `yaml:"title,omitempty"`
-	Summary         string   `yaml:"summary,omitempty"`
-	KnowledgeKind   string   `yaml:"knowledge_kind,omitempty"`
-	Volatility      string   `yaml:"volatility,omitempty"`
-	CanonicalStatus string   `yaml:"canonical_status,omitempty"`
-	SupersededBy    string   `yaml:"superseded_by,omitempty"`
-	AuthorityWeight *float64 `yaml:"authority_weight,omitempty"`
-	EnrichedSummary string   `yaml:"enriched_summary,omitempty"`
-	Aliases         []string `yaml:"aliases,omitempty"`
-	Tags            []string `yaml:"tags,omitempty"`
-	VerifiedAt      string   `yaml:"verified_at,omitempty"`
-	EnrichedHash    string   `yaml:"enriched_hash,omitempty"`
-	UpdatedAt       string   `yaml:"updated_at,omitempty"`
-	UpdatedBy       string   `yaml:"updated_by,omitempty"`
+	Role            string   `yaml:"role,omitempty" json:"role,omitempty"`
+	Scope           string   `yaml:"scope,omitempty" json:"scope,omitempty"`
+	Title           string   `yaml:"title,omitempty" json:"title,omitempty"`
+	Summary         string   `yaml:"summary,omitempty" json:"summary,omitempty"`
+	KnowledgeKind   string   `yaml:"knowledge_kind,omitempty" json:"knowledge_kind,omitempty"`
+	Volatility      string   `yaml:"volatility,omitempty" json:"volatility,omitempty"`
+	CanonicalStatus string   `yaml:"canonical_status,omitempty" json:"canonical_status,omitempty"`
+	SupersededBy    string   `yaml:"superseded_by,omitempty" json:"superseded_by,omitempty"`
+	AuthorityWeight *float64 `yaml:"authority_weight,omitempty" json:"authority_weight,omitempty"`
+	EnrichedSummary string   `yaml:"enriched_summary,omitempty" json:"enriched_summary,omitempty"`
+	Aliases         []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Tags            []string `yaml:"tags,omitempty" json:"tags,omitempty"`
+	VerifiedAt      string   `yaml:"verified_at,omitempty" json:"verified_at,omitempty"`
+	EnrichedHash    string   `yaml:"enriched_hash,omitempty" json:"enriched_hash,omitempty"`
+	UpdatedAt       string   `yaml:"updated_at,omitempty" json:"updated_at,omitempty"`
+	UpdatedBy       string   `yaml:"updated_by,omitempty" json:"updated_by,omitempty"`
+}
+
+func isEmptyCurationEntry(e CurationEntry) bool {
+	return strings.TrimSpace(e.Role) == "" &&
+		strings.TrimSpace(e.Scope) == "" &&
+		strings.TrimSpace(e.Title) == "" &&
+		strings.TrimSpace(e.Summary) == "" &&
+		strings.TrimSpace(e.KnowledgeKind) == "" &&
+		strings.TrimSpace(e.Volatility) == "" &&
+		strings.TrimSpace(e.CanonicalStatus) == "" &&
+		strings.TrimSpace(e.SupersededBy) == "" &&
+		e.AuthorityWeight == nil &&
+		strings.TrimSpace(e.EnrichedSummary) == "" &&
+		len(e.Aliases) == 0 &&
+		len(e.Tags) == 0 &&
+		strings.TrimSpace(e.VerifiedAt) == "" &&
+		strings.TrimSpace(e.EnrichedHash) == ""
 }
 
 var (
@@ -359,14 +377,78 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		}
 	}
 
-	curatedInAudit := make(map[string]bool)
+	// #166: Replay curation audit events chronologically so missing overlays can be
+	// rebuilt directly from the exact CurationEntry values recorded on curation writes
+	// (respecting subsequent remove/rename/verified events) without guessing from
+	// potentially stale crawl-derived SQLite columns.
+	auditEntries := make(map[string]CurationEntry)
+	legacyAuditCurated := make(map[string]bool)
 	if aRows, aerr := e.handles.RO.QueryContext(ctx, `
-		SELECT DISTINCT entity_id FROM audit_events
-		WHERE event_type = 'target.upsert' AND after_json LIKE '%"curation_write":true%'`); aerr == nil {
+		SELECT event_type, entity_id, COALESCE(before_json, ''), COALESCE(after_json, '')
+		FROM audit_events
+		WHERE event_type IN ('target.upsert', 'target.curation_remove', 'target.curation_rename', 'target.feedback')
+		ORDER BY rowid ASC`); aerr == nil {
 		for aRows.Next() {
-			var eid string
-			if aRows.Scan(&eid) == nil && eid != "" {
-				curatedInAudit[eid] = true
+			var evType, eid, beforeRaw, afterRaw string
+			if aRows.Scan(&evType, &eid, &beforeRaw, &afterRaw) != nil || eid == "" {
+				continue
+			}
+			switch evType {
+			case "target.upsert":
+				var after struct {
+					CurationWrite bool           `json:"curation_write"`
+					CurationEntry *CurationEntry `json:"curation_entry"`
+				}
+				if json.Unmarshal([]byte(afterRaw), &after) == nil && after.CurationWrite {
+					if after.CurationEntry != nil {
+						if isEmptyCurationEntry(*after.CurationEntry) {
+							delete(auditEntries, eid)
+						} else {
+							auditEntries[eid] = *after.CurationEntry
+						}
+						delete(legacyAuditCurated, eid)
+					} else {
+						legacyAuditCurated[eid] = true
+					}
+				}
+			case "target.curation_remove":
+				delete(auditEntries, eid)
+				delete(legacyAuditCurated, eid)
+			case "target.curation_rename":
+				var before struct {
+					OldKey string `json:"old_key"`
+				}
+				_ = json.Unmarshal([]byte(beforeRaw), &before)
+				var after struct {
+					CurationEntry *CurationEntry `json:"curation_entry"`
+				}
+				_ = json.Unmarshal([]byte(afterRaw), &after)
+				if after.CurationEntry != nil {
+					if !isEmptyCurationEntry(*after.CurationEntry) {
+						auditEntries[eid] = *after.CurationEntry
+					}
+					delete(legacyAuditCurated, eid)
+				} else if before.OldKey != "" {
+					if oldEntry, ok := auditEntries[before.OldKey]; ok {
+						auditEntries[eid] = oldEntry
+					} else if legacyAuditCurated[before.OldKey] {
+						legacyAuditCurated[eid] = true
+					}
+				}
+				if before.OldKey != "" && before.OldKey != eid {
+					delete(auditEntries, before.OldKey)
+					delete(legacyAuditCurated, before.OldKey)
+				}
+			case "target.feedback":
+				var after struct {
+					Signal     string `json:"signal"`
+					VerifiedAt string `json:"verified_at"`
+				}
+				if json.Unmarshal([]byte(afterRaw), &after) == nil && after.Signal == "verified" && strings.TrimSpace(after.VerifiedAt) != "" {
+					cur := auditEntries[eid]
+					cur.VerifiedAt = strings.TrimSpace(after.VerifiedAt)
+					auditEntries[eid] = cur
+				}
 			}
 		}
 		aRows.Close()
@@ -386,7 +468,7 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 	}
 
 	rows, err := e.handles.RO.QueryContext(ctx, `
-		SELECT target_key, root_id, rel_path, role, scope, title, summary, tags_json,
+		SELECT target_key, root_id, rel_path, content_hash, role, scope, title, summary, tags_json,
 		       knowledge_kind, volatility, canonical_status, superseded_by, authority_weight,
 		       enriched_summary, aliases_json, verified_at, enriched_hash
 		FROM knowledge_targets
@@ -402,30 +484,43 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 	nowStr := e.nowRFC3339()
 	exported := 0
 	for rows.Next() {
-		var tk, rootID, relPath, role, scope, title, summary, tagsJSON string
+		var tk, rootID, relPath, rowHash, role, scope, title, summary, tagsJSON string
 		var kk, vol, canon, supBy, enrSum, aliasJSON, verAt, enrHash string
 		var weight float64
 		if scanErr := rows.Scan(
-			&tk, &rootID, &relPath, &role, &scope, &title, &summary, &tagsJSON,
+			&tk, &rootID, &relPath, &rowHash, &role, &scope, &title, &summary, &tagsJSON,
 			&kk, &vol, &canon, &supBy, &weight,
 			&enrSum, &aliasJSON, &verAt, &enrHash,
 		); scanErr != nil {
 			continue
 		}
+
+		// #166: Durable zero-inference path — if audit_events recorded the exact
+		// CurationEntry for this target, restore it verbatim regardless of whether
+		// the file on disk was edited after the last crawl.
+		if exactEntry, ok := auditEntries[tk]; ok && !isEmptyCurationEntry(exactEntry) {
+			exactEntry.UpdatedAt = nowStr
+			exactEntry.UpdatedBy = "sqlite-auto-export"
+			ov.Targets[tk] = exactEntry
+			exported++
+			continue
+		}
+
 		tags := unmarshalStringSlice(tagsJSON)
 		aliases := unmarshalStringSlice(aliasJSON)
 		hasEnriched := strings.TrimSpace(enrSum) != "" || len(aliases) > 0 || strings.TrimSpace(verAt) != "" || strings.TrimSpace(enrHash) != ""
 		hasCuratedStatus := canon == "superseded" || canon == "archived" || (canon == "canonical" && !computeVersionFamily(relPath).IsMaster)
 		hasCuratedWeight := math.Abs(weight-1.0) > 0.0001 && weight >= 0.5 && weight <= 2.0
-		isAuditCurated := curatedInAudit[tk]
+		isLegacyAudit := legacyAuditCurated[tk]
 		// #162: Fast-skip targets with zero curation signals so ordinary file edits
 		// or config changes (default_role / role_rules) are NEVER pinned as curation.
-		if !isAuditCurated && !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
+		if !isLegacyAudit && !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
 			continue
 		}
 
-		// Compare against what a fresh crawl of the file on disk would produce so we
-		// export only fields that actually differ from the file/config defaults.
+		// Fallback for pre-Round-7 / non-audit DBs: compare against a fresh crawl of
+		// the file on disk, and check content_hash so an edited file never turns
+		// stale frontmatter or pre-edit title/summary into curation (#166).
 		var base *targetUpsertInput
 		if root, ok := loadRoot(rootID); ok {
 			if confined, cerr := confinedPath(root.AbsPath, relPath, false); cerr == nil {
@@ -435,6 +530,7 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 				}
 			}
 		}
+		fileChanged := base != nil && rowHash != "" && !strings.EqualFold(rowHash, base.ContentHash)
 
 		var entry CurationEntry
 		changed := false
@@ -442,17 +538,35 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			entry.EnrichedSummary = strings.TrimSpace(enrSum)
 			changed = true
 		}
-		if len(aliases) > 0 && (base == nil || !sameFoldedStringSet(aliases, base.Aliases)) {
-			entry.Aliases = aliases
-			changed = true
-		}
-		if strings.TrimSpace(verAt) != "" && (base == nil || strings.TrimSpace(verAt) != strings.TrimSpace(base.VerifiedAt)) {
-			entry.VerifiedAt = strings.TrimSpace(verAt)
-			changed = true
-		}
 		if strings.TrimSpace(enrHash) != "" {
 			entry.EnrichedHash = strings.TrimSpace(enrHash)
 			changed = true
+		}
+
+		// #166a: When the file changed on disk and the target has NO curation audit
+		// record, frontmatter fields (aliases, verified_at, canonical_status,
+		// authority_weight) cannot be distinguished from edited frontmatter — export
+		// ONLY enriched_summary and enriched_hash above.
+		if fileChanged && !isLegacyAudit {
+			if !changed {
+				continue
+			}
+			entry.UpdatedAt = nowStr
+			entry.UpdatedBy = "sqlite-auto-export"
+			ov.Targets[tk] = entry
+			exported++
+			continue
+		}
+
+		if !fileChanged {
+			if len(aliases) > 0 && (base == nil || !sameFoldedStringSet(aliases, base.Aliases)) {
+				entry.Aliases = aliases
+				changed = true
+			}
+			if strings.TrimSpace(verAt) != "" && (base == nil || strings.TrimSpace(verAt) != strings.TrimSpace(base.VerifiedAt)) {
+				entry.VerifiedAt = strings.TrimSpace(verAt)
+				changed = true
+			}
 		}
 		if hasCuratedStatus && (base == nil || canon != base.CanonicalStatus) {
 			entry.CanonicalStatus = canon
@@ -467,11 +581,10 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			changed = true
 		}
 
-		// #162: Export crawl-derived columns (role, scope, title, summary, tags,
-		// knowledge_kind, volatility) ONLY for targets explicitly curated via
-		// curation_write in audit_events; for other targets, export only the
-		// enrichment/status/weight fields above so edits/config changes still apply.
-		if isAuditCurated {
+		// #162 + #166b: For legacy pre-curation_entry audit rows, export crawl-derived
+		// diffs only while file is unchanged; when file changed, omit file-body fields
+		// (title, summary, tags, aliases, verified_at) so edits are never pinned stale.
+		if isLegacyAudit {
 			if base != nil {
 				if role != "" && role != base.Role {
 					entry.Role = role
@@ -481,17 +594,19 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 					entry.Scope = scope
 					changed = true
 				}
-				if title != "" && title != base.Title {
-					entry.Title = title
-					changed = true
-				}
-				if summary != "" && summary != base.Summary {
-					entry.Summary = summary
-					changed = true
-				}
-				if len(tags) > 0 && !sameFoldedStringSet(tags, base.Tags) {
-					entry.Tags = tags
-					changed = true
+				if !fileChanged {
+					if title != "" && title != base.Title {
+						entry.Title = title
+						changed = true
+					}
+					if summary != "" && summary != base.Summary {
+						entry.Summary = summary
+						changed = true
+					}
+					if len(tags) > 0 && !sameFoldedStringSet(tags, base.Tags) {
+						entry.Tags = tags
+						changed = true
+					}
 				}
 				if kk != "" && kk != base.KnowledgeKind {
 					entry.KnowledgeKind = kk

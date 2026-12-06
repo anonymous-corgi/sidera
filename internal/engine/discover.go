@@ -1137,7 +1137,7 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		target = refreshed
 	}
 
-	_ = e.logAudit(ctx, e.handles.RW, "target.upsert", "target", target.TargetKey, req.Actor, nil, map[string]any{
+	auditAfter := map[string]any{
 		"target_id":        target.TargetID,
 		"root_id":          target.RootID,
 		"rel_path":         target.RelPath,
@@ -1146,7 +1146,11 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		"canonical_status": target.CanonicalStatus,
 		"curation_write":   hasCuration,
 		"curation_file":    curPath,
-	})
+	}
+	if hasCuration {
+		auditAfter["curation_entry"] = overlayEntry
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "target.upsert", "target", target.TargetKey, req.Actor, nil, auditAfter)
 	respMeta := map[string]any{}
 	if curPath != "" {
 		respMeta["curation_file"] = curPath
@@ -1336,7 +1340,7 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 
 	_ = e.logAudit(ctx, e.handles.RW, "target.curation_rename", "target", newKey, defaultActor(req.Actor),
 		map[string]any{"old_key": oldKey},
-		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "merged": merged, "overwritten": overwritten, "curation_file": curPath},
+		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "merged": merged, "overwritten": overwritten, "curation_file": curPath, "curation_entry": entry},
 	)
 	return memory.DiscoverResponse{
 		Status:       "ok",
