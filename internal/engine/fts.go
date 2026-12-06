@@ -83,17 +83,33 @@ func stripFilenameExtensions(q string) string {
 	})
 }
 
-// extractFilenameQueries returns deduplicated lowercase filename or relative-path
-// tokens with extensions (e.g. "deploy.md", "roles/oncall/role.md") present in q (#147b, #156).
+// extractFilenameQueries returns deduplicated lowercase filename or path tokens
+// with extensions (e.g. "deploy.md", "roles/oncall/role.md", "/abs/docs/deploy.md")
+// present in q, skipping URLs (e.g. "https://.../docs/deploy.md") and partial
+// tokens embedded inside larger identifiers (#147b, #156, #164, #167).
 func extractFilenameQueries(q string) []string {
-	matches := pathQueryRe.FindAllString(q, -1)
-	if len(matches) == 0 {
+	locs := pathQueryRe.FindAllStringIndex(q, -1)
+	if len(locs) == 0 {
 		return nil
 	}
-	seen := make(map[string]bool, len(matches))
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		lm := strings.ToLower(strings.TrimSpace(m))
+	seen := make(map[string]bool, len(locs))
+	out := make([]string, 0, len(locs))
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		// #167: Skip URLs (scheme://...) and tokens glued to preceding host/port/ident chars.
+		if start >= 3 && q[start-3:start] == "://" {
+			continue
+		}
+		if start > 0 && (isFilenameBoundaryChar(q[start-1]) || q[start-1] == '@') {
+			continue
+		}
+		if end < len(q) && (isFilenameBoundaryChar(q[end]) || q[end] == '/') {
+			continue
+		}
+		if end+1 < len(q) && q[end] == '.' && isFilenameBoundaryChar(q[end+1]) {
+			continue
+		}
+		lm := strings.ToLower(strings.TrimSpace(q[start:end]))
 		if lm != "" && !seen[lm] {
 			seen[lm] = true
 			out = append(out, lm)
@@ -451,106 +467,49 @@ func computeGroupWeightedCoverage(
 	return matchedW / totalW
 }
 
-func isPathBoundaryChar(b byte) bool {
-	return isFilenameBoundaryChar(b) || b == '/' || b == '.'
-}
-
-// containsBoundedPath reports whether needle (a lowercase relative path or filename
-// with extension) appears in haystack bounded on both sides by non-path characters
-// (so "role.md" never matches inside "roles/oncall/role.md", and "plan.md" never
-// matches inside "backup-plan.md").
-func containsBoundedPath(haystack, needle string) bool {
-	if needle == "" || len(needle) > len(haystack) {
-		return false
+// matchQueryPathToken tests whether a single lowercase path/filename token extracted
+// from a query explicitly names this target, returning the matched relative/absolute
+// length (>0 on match) so callers can keep only the longest match (#156, #164, #167):
+//   - Absolute path (starts with "/"): matches ONLY when tok == target abs_path.
+//   - Relative path with "/": matches ONLY exact rel_path (with optional "./"),
+//     "<rootDirBase>/<rel_path>", or "<root_id>/<rel_path>".
+//   - Bare basename (no "/" after stripping "./"): matches ONLY when uniqueBase is true.
+func matchQueryPathToken(tok, rootID, rootAbs, relPath, absPath string, uniqueBase bool) int {
+	tok = strings.ToLower(strings.TrimSpace(tok))
+	if tok == "" {
+		return 0
 	}
-	offset := 0
-	for {
-		idx := strings.Index(haystack[offset:], needle)
-		if idx < 0 {
-			return false
+	if strings.HasPrefix(tok, "/") {
+		normAbs := strings.ToLower(filepath.ToSlash(filepath.Clean(absPath)))
+		if normAbs != "" && tok == normAbs {
+			return len(normAbs)
 		}
-		start := offset + idx
-		end := start + len(needle)
-		leftOK := start == 0 || !isPathBoundaryChar(haystack[start-1])
-		rightOK := end == len(haystack) || !isPathBoundaryChar(haystack[end])
-		if leftOK && rightOK {
-			return true
-		}
-		offset = start + 1
+		return 0
 	}
-}
-
-// containsPathWithSlashPrefix reports whether needle appears in haystack bounded
-// on the right by a non-path char and on the left by either a non-path char or '/'
-// (so "docs/deploy.md" matches "./docs/deploy.md", "space/docs/deploy.md", and
-// "/abs/path/docs/deploy.md", while never matching "other-docs/deploy.md", #164).
-func containsPathWithSlashPrefix(haystack, needle string) bool {
-	if needle == "" || len(needle) > len(haystack) {
-		return false
-	}
-	offset := 0
-	for {
-		idx := strings.Index(haystack[offset:], needle)
-		if idx < 0 {
-			return false
-		}
-		start := offset + idx
-		end := start + len(needle)
-		leftOK := start == 0 || !isPathBoundaryChar(haystack[start-1]) || haystack[start-1] == '/'
-		rightOK := end == len(haystack) || !isPathBoundaryChar(haystack[end])
-		if leftOK && rightOK {
-			return true
-		}
-		offset = start + 1
-	}
-}
-
-// queryExplicitlyNamesFullPath reports whether query names this document's
-// absolute path or a directory-qualified relative path (including "./" or
-// root-prefixed paths such as "space/docs/deploy.md", #156, #164).
-func queryExplicitlyNamesFullPath(query, relPath, absPath string) bool {
-	ql := strings.ToLower(strings.TrimSpace(query))
-	if ql == "" {
-		return false
-	}
-	normAbs := ""
-	if strings.TrimSpace(absPath) != "" {
-		normAbs = strings.ToLower(filepath.ToSlash(filepath.Clean(absPath)))
-		if strings.Contains(normAbs, "/") && containsBoundedPath(ql, normAbs) {
-			return true
-		}
-	}
+	cleanTok := strings.TrimPrefix(tok, "./")
 	normRel := strings.ToLower(cleanRelPath(relPath))
 	if normRel == "" {
-		return false
+		return 0
 	}
-	if strings.Contains(normRel, "/") {
-		return containsPathWithSlashPrefix(ql, normRel)
-	}
-	// For root-level files (no '/' in relPath), also recognize "<rootDirBase>/<file>"
-	// when a query passes a root-prefixed path like "space/deploy.md".
-	if normAbs != "" {
-		dirBase := filepath.Base(filepath.Dir(normAbs))
-		if dirBase != "" && dirBase != "." && dirBase != "/" {
-			return containsPathWithSlashPrefix(ql, dirBase+"/"+normRel)
+	if strings.Contains(cleanTok, "/") {
+		if cleanTok == normRel {
+			return len(normRel)
 		}
+		if rootDirBase := strings.ToLower(filepath.Base(filepath.Clean(rootAbs))); rootDirBase != "" && rootDirBase != "." && rootDirBase != "/" {
+			if cleanTok == rootDirBase+"/"+normRel {
+				return len(normRel)
+			}
+		}
+		if rid := strings.ToLower(strings.TrimSpace(rootID)); rid != "" && cleanTok == rid+"/"+normRel {
+			return len(normRel)
+		}
+		return 0
 	}
-	return false
-}
-
-// queryExplicitlyNamesBasename reports whether query names this document's exact
-// standalone basename (or "./<basename>") with extension (#156, #164).
-func queryExplicitlyNamesBasename(query, relPath string) bool {
-	ql := strings.ToLower(strings.TrimSpace(query))
-	if ql == "" {
-		return false
-	}
-	normRel := strings.ToLower(cleanRelPath(relPath))
 	base := strings.ToLower(filepath.Base(normRel))
-	if !strings.Contains(base, ".") {
-		return false
+	if uniqueBase && strings.Contains(base, ".") && cleanTok == base {
+		return len(base)
 	}
-	return containsBoundedPath(ql, base) || containsBoundedPath(ql, "./"+base)
+	return 0
 }
 
 // queryExplicitlyTargetsVersion reports whether query explicitly mentions this

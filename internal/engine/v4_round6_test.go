@@ -247,3 +247,95 @@ func TestRound6_164_AbsoluteRootPrefixedAndDotSlashPathRecall(t *testing.T) {
 		t.Fatalf("#164/#156: absolute path %q expected roles/oncall/ROLE.md Top-1, got %+v", oncallAbs, rRole.Targets)
 	}
 }
+
+func TestRound7_167_MultiRootAbsoluteNestedAndURLPaths(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	spaceDir := filepath.Join(tmp, "space")
+	otherDir := filepath.Join(tmp, "other")
+	_ = os.MkdirAll(filepath.Join(spaceDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(spaceDir, "archive", "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(otherDir, "docs"), 0o755)
+
+	_ = os.WriteFile(filepath.Join(spaceDir, "docs", "deploy.md"), []byte("# Space Deploy V1\nLegacy deployment checklist.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(spaceDir, "docs", "deploy-v2.md"), []byte("# Space Deploy V2\nCurrent deployment checklist.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(spaceDir, "archive", "docs", "deploy.md"), []byte("# Archive Deploy\nHistorical release procedure.\n"), 0o644)
+	otherDeployAbs := filepath.Join(otherDir, "docs", "deploy.md")
+	_ = os.WriteFile(otherDeployAbs, []byte("# Other Deploy\nIndependent service deployment guide.\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ScanRoots = []config.RootConfig{
+		{ID: "space", Path: spaceDir, AccessMode: "scan_only", DefaultRole: "knowledge"},
+		{ID: "other", Path: otherDir, AccessMode: "scan_only", DefaultRole: "knowledge"},
+	}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+		t.Fatal(err)
+	}
+	// Curate space:docs/deploy.md as superseded by space:docs/deploy-v2.md.
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "space", RelPath: "docs/deploy.md",
+		Actor: "guardian-agent", CanonicalStatus: "superseded", SupersededBy: "space:docs/deploy-v2.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repro 1: exact absolute path of other:docs/deploy.md returns ONLY other:docs/deploy.md
+	// at exact-file boost; retired space:docs/deploy.md must stay hidden!
+	rAbs, err := eng.Recall(ctx, memory.RecallRequest{Query: otherDeployAbs, Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rAbs.Targets) == 0 || rAbs.Targets[0].TargetKey != "other:docs/deploy.md" {
+		t.Fatalf("#167 repro 1: expected other:docs/deploy.md Top-1, got %+v", rAbs.Targets)
+	}
+	for _, tgt := range rAbs.Targets {
+		if tgt.TargetKey == "space:docs/deploy.md" {
+			t.Fatalf("#167 repro 1: retired space:docs/deploy.md leaked into abs-path recall for other root: %+v", rAbs.Targets)
+		}
+	}
+
+	// Repro 2: exact relative path "archive/docs/deploy.md" returns space:archive/docs/deploy.md Top-1
+	// alone at exact-file relevance (>=2.0), NOT other:docs/deploy.md or retired space:docs/deploy.md!
+	rNested, err := eng.Recall(ctx, memory.RecallRequest{Query: "archive/docs/deploy.md", Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rNested.Targets) == 0 || rNested.Targets[0].TargetKey != "space:archive/docs/deploy.md" {
+		t.Fatalf("#167 repro 2: expected space:archive/docs/deploy.md Top-1, got %+v", rNested.Targets)
+	}
+	for _, tgt := range rNested.Targets {
+		if tgt.TargetKey == "space:docs/deploy.md" {
+			t.Fatalf("#167 repro 2: retired space:docs/deploy.md should stay hidden for 'archive/docs/deploy.md': %+v", rNested.Targets)
+		}
+		if tgt.TargetKey == "other:docs/deploy.md" && tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
+			t.Fatalf("#167 repro 2: other:docs/deploy.md falsely got exact-file boost %.2f for 'archive/docs/deploy.md'", tgt.ScoreBreakdown.Relevance)
+		}
+	}
+
+	// Repro 3: path from another checkout or URL ending in /docs/deploy.md must NOT give
+	// exact-file boost (>=2.0) or unhide superseded space:docs/deploy.md!
+	for _, q := range []string{
+		"/external/checkout/docs/deploy.md",
+		"https://example.com/repo/docs/deploy.md",
+	} {
+		rExt, err := eng.Recall(ctx, memory.RecallRequest{Query: q, Limit: 8, Explain: true, SkipTelemetry: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tgt := range rExt.Targets {
+			if tgt.TargetKey == "space:docs/deploy.md" {
+				t.Fatalf("#167 repro 3: retired space:docs/deploy.md leaked for %q: %+v", q, rExt.Targets)
+			}
+			if tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
+				t.Fatalf("#167 repro 3: %s falsely got exact-file boost %.2f for %q", tgt.TargetKey, tgt.ScoreBreakdown.Relevance, q)
+			}
+		}
+	}
+}
