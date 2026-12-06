@@ -997,12 +997,12 @@ func (e *CoreEngine) evaluateSnapshotMirror(
 	isDelMirror := (pd != nil && pd.IsDelete) || strings.EqualFold(effectiveKind, "delete")
 	if (!isDelMirror && existed && curSHA == m.PostSHA) || (isDelMirror && !existed && m.PostSHA == "") {
 		if !mirrorMatchesProposalPatch(*m, actualPatchSHA, pd, prop.BaseSHA) {
-			return nil, fmt.Sprintf("pre-apply snapshot mirror %q for (proposal=%q, rev=%d) does not match current patch body (patch_sha mismatch); human inspection required before retrying or removing mirror",
+			return nil, fmt.Sprintf("pre-apply snapshot mirror %q for (proposal=%q, rev=%d): killed write is on disk matching mirror post_sha, but does not match current patch body (patch_sha mismatch); base64-decode mirror pre_content_b64 to restore target file and move mirror aside before re-applying or rejecting",
 				m.SnapshotID, prop.ProposalID, prop.PatchRev), mpath
 		}
 		return m, "", mpath
 	}
-	return nil, fmt.Sprintf("leftover snapshot mirror %q for (proposal=%q, rev=%d) matches neither current file nor mirror post_sha; human inspection required before retrying or removing mirror",
+	return nil, fmt.Sprintf("leftover snapshot mirror %q for (proposal=%q, rev=%d): killed write is not on disk (file matches neither pre_sha nor mirror post_sha); do not restore pre_content_b64 — move mirror aside, then re-apply, rebase, or apply with --allow-fuzzy --expect-post-sha",
 		m.SnapshotID, prop.ProposalID, prop.PatchRev), mpath
 }
 
