@@ -3,10 +3,10 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
@@ -623,22 +623,40 @@ func backupBeforeDestructiveUpgrade(ctx context.Context, dbPath string, rw *sql.
 	if err := rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
 		return err
 	}
-	if uv >= 4 {
-		return nil
-	}
-	var targetsSQL string
-	_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
-	if targetsSQL == "" || strings.Contains(targetsSQL, "body_excerpt") {
+	writeOnce := func(bakPath string) error {
+		// #189: Never write duplicate timestamped backups if an earlier failed
+		// upgrade rolled back leaving the DB at the same user_version.
+		if _, serr := os.Stat(bakPath); serr == nil {
+			return nil
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return fmt.Errorf("stat backup %q: %w", bakPath, serr)
+		}
+		escaped := strings.ReplaceAll(bakPath, "'", "''")
+		if _, err := rw.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
+			return fmt.Errorf("VACUUM INTO %q: %w", bakPath, err)
+		}
 		return nil
 	}
 
-	bakPath := dbPath + ".pre-v4.bak"
-	if _, serr := os.Stat(bakPath); serr == nil {
-		bakPath = fmt.Sprintf("%s.pre-v4.%s.bak", dbPath, time.Now().UTC().Format("20060102T150405Z"))
+	if uv < 4 {
+		var targetsSQL string
+		_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
+		if targetsSQL != "" && !strings.Contains(targetsSQL, "body_excerpt") {
+			return writeOnce(dbPath + ".pre-v4.bak")
+		}
+		return nil
 	}
-	escaped := strings.ReplaceAll(bakPath, "'", "''")
-	if _, err := rw.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
-		return fmt.Errorf("VACUUM INTO %q: %w", bakPath, err)
+
+	// #191: Take a one-time pre-v7 backup before dropping proposal_evidence or
+	// proposals.last_evidence_at on v4..v6 databases.
+	if uv < 7 {
+		var evTable int
+		_ = rw.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evTable)
+		var propsSQL string
+		_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
+		if evTable > 0 || strings.Contains(propsSQL, "last_evidence_at") {
+			return writeOnce(dbPath + ".pre-v7.bak")
+		}
 	}
 	return nil
 }
@@ -689,7 +707,8 @@ func upgradeToV4InTx(ctx context.Context, conn *sql.Conn, uv int) (bool, error) 
 				policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
 			)
 			SELECT
-				root_id, abs_path, access_mode, default_role, promotion_policy,
+				root_id, abs_path, access_mode, default_role,
+				CASE WHEN promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian') THEN promotion_policy ELSE 'read_only' END,
 				%s, %s, '[]', origin, status, created_at, updated_at
 			FROM knowledge_roots;
 			DROP TABLE knowledge_roots;
@@ -782,7 +801,9 @@ func upgradeV1InTx(ctx context.Context, conn *sql.Conn) error {
 }
 
 // upgradeToV7InTx removes the retired proposal_evidence voting table and
-// proposals.last_evidence_at column from pre-v7 databases.
+// proposals.last_evidence_at column from pre-v7 databases, and sanitizes any
+// lingering retired promotion_policy values (e.g. 'quorum') to 'read_only' so
+// config sync can apply the declared policy while undeclared roots stay safe.
 func upgradeToV7InTx(ctx context.Context, conn *sql.Conn) error {
 	if _, err := conn.ExecContext(ctx, `DROP INDEX IF EXISTS idx_evidence_proposal`); err != nil {
 		return fmt.Errorf("drop idx_evidence_proposal: %w", err)
@@ -796,6 +817,18 @@ func upgradeToV7InTx(ctx context.Context, conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `ALTER TABLE proposals DROP COLUMN last_evidence_at`); err != nil {
 			return fmt.Errorf("drop proposals.last_evidence_at: %w", err)
 		}
+	}
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE knowledge_roots
+		SET promotion_policy = 'read_only'
+		WHERE promotion_policy NOT IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')`); err != nil {
+		return fmt.Errorf("sanitize retired root policies: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE knowledge_targets
+		SET promotion_policy = 'read_only'
+		WHERE promotion_policy NOT IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')`); err != nil {
+		return fmt.Errorf("sanitize retired target policies: %w", err)
 	}
 	return nil
 }

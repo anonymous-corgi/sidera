@@ -360,3 +360,189 @@ func TestSectionFReadOnlyOpenSucceedsUnderHeldWriteLock(t *testing.T) {
 		t.Fatalf("expected 1 memory under held write lock, got %d", len(res.Memories))
 	}
 }
+
+func TestRound11_189And191_PreV4QuorumUpgradeSingleBackupAndPreV7Backup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. #189 & Arch P2a: Direct upgrade from pre-v4 DB containing BOTH a declared
+	//    quorum root, an undeclared runtime quorum root, and a human_review root!
+	t.Run("pre_v4_quorum_roots_and_single_backup", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		undecDir := filepath.Join(tmp, "undeclared")
+		hrDir := filepath.Join(tmp, "hr")
+		for _, d := range []string{wsDir, undecDir, hrDir} {
+			_ = os.MkdirAll(d, 0o755)
+		}
+		dbPath := filepath.Join(tmp, "memory.db")
+		createPreV4LegacyDB(t, dbPath, wsDir)
+
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Flip 'ws' to legacy 'quorum', add undeclared runtime 'quorum' root and 'hr' human_review root,
+		// plus a historical proposal row to confirm history survives intact.
+		for _, stmt := range []struct {
+			q    string
+			args []any
+		}{
+			{`UPDATE knowledge_roots SET promotion_policy = 'quorum' WHERE root_id = 'ws'`, nil},
+			{`INSERT INTO knowledge_roots VALUES ('runtime-q', ?, 'read_write', 'knowledge', 'quorum', '', '[]', 'runtime', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, []any{undecDir}},
+			{`INSERT INTO knowledge_roots VALUES ('hr', ?, 'read_write', 'knowledge', 'human_review', '', '[]', 'config', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, []any{hrDir}},
+			{`INSERT INTO proposals (proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path, base_sha, patch_rev, summary, rationale, payload_json, status, created_at)
+			  VALUES ('P-HIST-Q', 'file_patch', 'modify', 'doc', 'docs', 'ws:guide.md', 'guide.md', '', 1, 'hist', 'hist', '{}', 'applied', '2026-01-01T00:00:00Z')`, nil},
+		} {
+			if _, err := raw.Exec(stmt.q, stmt.args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = raw.Close()
+
+		// Simulate TWO failed opens (e.g. a trigger blocking migration) -> MUST leave ONLY ONE .pre-v4.bak!
+		failDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Inject a bad access_mode row temporarily so v4 rebuild fails twice in a row.
+		if _, err := failDB.Exec(`INSERT INTO knowledge_roots VALUES ('broken', '/tmp/broken', 'bogus_mode', 'knowledge', 'quorum', '', '[]', 'runtime', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+			t.Fatal(err)
+		}
+		_ = failDB.Close()
+
+		cfg := config.Default()
+		cfg.Database.Path = dbPath
+		cfg.WriteRoots = []config.RootConfig{
+			{ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge", PromotionPolicy: "guardian"},
+			{ID: "hr", Path: hrDir, AccessMode: "read_write", DefaultRole: "knowledge", PromotionPolicy: "human_review"},
+		}
+		for attempt := 1; attempt <= 2; attempt++ {
+			if eng, err := engine.Open(ctx, cfg); err == nil {
+				_ = eng.Close()
+				t.Fatalf("attempt %d: expected bogus_mode row to fail migration", attempt)
+			}
+		}
+		baks, _ := filepath.Glob(dbPath + ".pre-v4*")
+		if len(baks) != 1 || baks[0] != dbPath+".pre-v4.bak" {
+			t.Fatalf("#189: two failed opens must leave exactly one .pre-v4.bak, got %v", baks)
+		}
+
+		// Remove the intentionally broken row and upgrade cleanly!
+		fixDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixDB.Exec(`DELETE FROM knowledge_roots WHERE root_id = 'broken'`); err != nil {
+			t.Fatal(err)
+		}
+		_ = fixDB.Close()
+
+		eng, err := engine.Open(ctx, cfg)
+		if err != nil {
+			t.Fatalf("#189: expected pre-v4 DB with quorum roots to upgrade cleanly, got %v", err)
+		}
+		defer eng.Close()
+
+		doc, err := eng.Doctor(ctx)
+		if err != nil || doc.SchemaVersion != 7 || !doc.IntegrityOK {
+			t.Fatalf("#189: expected healthy v7 DB after upgrade, got doc=%+v err=%v", doc, err)
+		}
+		catRoots, err := eng.Catalog(ctx, memory.CatalogRequest{View: "roots"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byID := map[string]memory.RootEntry{}
+		for _, r := range append(catRoots.ScanRoots, catRoots.WriteRoots...) {
+			byID[r.RootID] = r
+		}
+		if byID["ws"].PromotionPolicy != "guardian" {
+			t.Fatalf("#189: declared quorum root ws should take configured guardian policy, got %+v", byID["ws"])
+		}
+		if byID["runtime-q"].PromotionPolicy != "read_only" {
+			t.Fatalf("#189: undeclared runtime quorum root must migrate to read_only, got %+v", byID["runtime-q"])
+		}
+		if byID["hr"].PromotionPolicy != "human_review" {
+			t.Fatalf("#189: human_review root policy must stay human_review, got %+v", byID["hr"])
+		}
+		// Verify legacy memory & historical proposal survived intact.
+		if mems, err := eng.Recall(ctx, memory.RecallRequest{IDs: []string{"mem_legacy"}}); err != nil || len(mems.Memories) != 1 {
+			t.Fatalf("#189: legacy memory lost: err=%v mems=%+v", err, mems)
+		}
+		if props, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"}); err != nil || len(props.Proposals) != 1 || props.Proposals[0].ProposalID != "P-HIST-Q" {
+			t.Fatalf("#189: historical proposal lost: err=%v props=%+v", err, props)
+		}
+	})
+
+	// 2. #191: v6 -> v7 upgrade writes <db>.pre-v7.bak once with proposal_evidence & memories intact!
+	t.Run("v6_to_v7_creates_pre_v7_backup", func(t *testing.T) {
+		tmp := t.TempDir()
+		dbPath := filepath.Join(tmp, "v6.db")
+		cfg := config.Default()
+		cfg.Database.Path = dbPath
+
+		// Bootstrap a DB, seed a memory, then simulate v6 state (user_version=6, proposal_evidence table + last_evidence_at column).
+		eng0, err := engine.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng0.Record(ctx, memory.RecordRequest{
+			RecordItem: memory.RecordItem{Scope: "global", Title: "V6 Fact", Summary: "Must survive v7 backup & upgrade"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = eng0.Close()
+
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`
+			ALTER TABLE proposals ADD COLUMN last_evidence_at TEXT;
+			CREATE TABLE proposal_evidence (
+				evidence_id TEXT PRIMARY KEY,
+				proposal_id TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				patch_rev INTEGER NOT NULL DEFAULT 1,
+				created_at TEXT NOT NULL
+			);
+			INSERT INTO proposal_evidence VALUES ('ev_1', 'P-1', 'verified', 1, '2026-11-01T00:00:00Z');
+			PRAGMA user_version = 6;
+		`); err != nil {
+			t.Fatal(err)
+		}
+		_ = raw.Close()
+
+		eng, err := engine.Open(ctx, cfg)
+		if err != nil {
+			t.Fatalf("#191: v6 -> v7 upgrade failed: %v", err)
+		}
+		defer eng.Close()
+
+		bakPath := dbPath + ".pre-v7.bak"
+		if _, serr := os.Stat(bakPath); serr != nil {
+			t.Fatalf("#191: expected %q backup before v7 drop: %v", bakPath, serr)
+		}
+		bakDB, err := sql.Open("sqlite", bakPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bakEvCnt, bakMemCnt, bakUV int
+		_ = bakDB.QueryRow(`PRAGMA user_version`).Scan(&bakUV)
+		_ = bakDB.QueryRow(`SELECT COUNT(*) FROM proposal_evidence`).Scan(&bakEvCnt)
+		_ = bakDB.QueryRow(`SELECT COUNT(*) FROM memories`).Scan(&bakMemCnt)
+		_ = bakDB.Close()
+		if bakUV != 6 || bakEvCnt != 1 || bakMemCnt != 1 {
+			t.Fatalf("#191: expected pre-v7 backup at uv=6 with 1 evidence & 1 memory, got uv=%d ev=%d mem=%d", bakUV, bakEvCnt, bakMemCnt)
+		}
+
+		// Live DB must be at v7 with proposal_evidence dropped and memory preserved.
+		doc, err := eng.Doctor(ctx)
+		if err != nil || doc.SchemaVersion != 7 || !doc.IntegrityOK {
+			t.Fatalf("#191: expected live v7 DB, got doc=%+v err=%v", doc, err)
+		}
+		rec, err := eng.Recall(ctx, memory.RecallRequest{Query: "V6 Fact", SkipTelemetry: true})
+		if err != nil || len(rec.Memories) != 1 {
+			t.Fatalf("#191: expected V6 Fact preserved after v7 upgrade, got err=%v mems=%+v", err, rec.Memories)
+		}
+	})
+}
