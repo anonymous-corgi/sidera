@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
@@ -614,48 +617,197 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 	return nil
 }
 
+type backupTableStats struct {
+	Exists   bool
+	Count    int64
+	MaxRowID int64
+}
+
+type backupFingerprint struct {
+	UserVersion      int
+	HasPreV4Targets  bool
+	HasPreV7Evidence bool
+	Tables           map[string]backupTableStats
+}
+
+var backupTrackedTables = []string{"memories", "proposals", "audit_events"}
+
+func readBackupFingerprint(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (backupFingerprint, error) {
+	fp := backupFingerprint{
+		Tables: make(map[string]backupTableStats, len(backupTrackedTables)),
+	}
+	if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&fp.UserVersion); err != nil {
+		return fp, fmt.Errorf("read user_version: %w", err)
+	}
+	var targetsSQL string
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='knowledge_targets'), '')`).Scan(&targetsSQL); err != nil {
+		return fp, fmt.Errorf("read knowledge_targets schema: %w", err)
+	}
+	fp.HasPreV4Targets = targetsSQL != "" && !strings.Contains(targetsSQL, "body_excerpt")
+
+	var evTable int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evTable); err != nil {
+		return fp, fmt.Errorf("check proposal_evidence schema: %w", err)
+	}
+	var propsSQL string
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='proposals'), '')`).Scan(&propsSQL); err != nil {
+		return fp, fmt.Errorf("read proposals schema: %w", err)
+	}
+	fp.HasPreV7Evidence = evTable > 0 || strings.Contains(propsSQL, "last_evidence_at")
+
+	for _, tbl := range backupTrackedTables {
+		var exists int
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&exists); err != nil {
+			return fp, fmt.Errorf("check table %s: %w", tbl, err)
+		}
+		if exists == 0 {
+			fp.Tables[tbl] = backupTableStats{Exists: false}
+			continue
+		}
+		var cnt, maxID int64
+		if err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM %s`, tbl)).Scan(&cnt, &maxID); err != nil {
+			return fp, fmt.Errorf("stat table %s: %w", tbl, err)
+		}
+		fp.Tables[tbl] = backupTableStats{Exists: true, Count: cnt, MaxRowID: maxID}
+	}
+	return fp, nil
+}
+
+func fingerprintsEqual(a, b backupFingerprint) bool {
+	if a.UserVersion != b.UserVersion ||
+		a.HasPreV4Targets != b.HasPreV4Targets ||
+		a.HasPreV7Evidence != b.HasPreV7Evidence {
+		return false
+	}
+	for _, tbl := range backupTrackedTables {
+		if a.Tables[tbl] != b.Tables[tbl] {
+			return false
+		}
+	}
+	return true
+}
+
+func buildBackupReadOnlyDSN(absPath string) string {
+	u := url.URL{
+		Scheme: "file",
+		Path:   filepath.ToSlash(absPath),
+	}
+	q := url.Values{}
+	q.Add("mode", "ro")
+	q.Add("immutable", "1")
+	q.Add("_pragma", "query_only(ON)")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// inspectBackupDB verifies that bakPath is a non-empty, readable SQLite DB
+// passing PRAGMA quick_check whose user_version, pre-upgrade schema markers,
+// and memories/proposals/audit_events counts & max rowids match srcFP (#197, Arch P2).
+func inspectBackupDB(ctx context.Context, bakPath string, srcFP backupFingerprint) (matches bool, readableValidSQLite bool) {
+	fi, err := os.Stat(bakPath)
+	if err != nil || fi.IsDir() || fi.Size() == 0 {
+		return false, false
+	}
+	bakDB, err := sql.Open("sqlite", buildBackupReadOnlyDSN(bakPath))
+	if err != nil {
+		return false, false
+	}
+	defer bakDB.Close()
+	bakDB.SetMaxOpenConns(1)
+
+	var integrity string
+	if err := bakDB.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		return false, false
+	}
+	bakFP, err := readBackupFingerprint(ctx, bakDB)
+	if err != nil {
+		return false, false
+	}
+	return fingerprintsEqual(bakFP, srcFP), true
+}
+
+func archiveExistingBackup(bakPrefix, bakPath string) error {
+	ts := time.Now().UTC().Format("20060102T150405Z")
+	dest := fmt.Sprintf("%s.%s.bak", bakPrefix, ts)
+	if _, err := os.Stat(dest); err == nil {
+		for i := 1; i <= 1000; i++ {
+			cand := fmt.Sprintf("%s.%s.%d.bak", bakPrefix, ts, i)
+			if _, serr := os.Stat(cand); errors.Is(serr, os.ErrNotExist) {
+				dest = cand
+				break
+			}
+		}
+	}
+	return os.Rename(bakPath, dest)
+}
+
 func backupBeforeDestructiveUpgrade(ctx context.Context, dbPath string, rw *sql.DB) error {
 	fi, err := os.Stat(dbPath)
 	if err != nil || fi.Size() == 0 {
 		return nil
 	}
-	var uv int
-	if err := rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
+	srcFP, err := readBackupFingerprint(ctx, rw)
+	if err != nil {
 		return err
 	}
-	writeOnce := func(bakPath string) error {
-		// #189: Never write duplicate timestamped backups if an earlier failed
-		// upgrade rolled back leaving the DB at the same user_version.
-		if _, serr := os.Stat(bakPath); serr == nil {
-			return nil
+
+	writeVerified := func(bakPrefix string) error {
+		bakPath := bakPrefix + ".bak"
+		existingReadable := false
+		if bfi, serr := os.Stat(bakPath); serr == nil {
+			if bfi.IsDir() {
+				return fmt.Errorf("backup path %q is a directory; remove or move it before upgrading", bakPath)
+			}
+			matches, readable := inspectBackupDB(ctx, bakPath, srcFP)
+			if matches {
+				// #189, #197, Arch P2: Existing backup is verified, readable, and matches
+				// the current source DB state (e.g. a rolled-back prior attempt); reuse it.
+				return nil
+			}
+			existingReadable = readable
 		} else if !errors.Is(serr, os.ErrNotExist) {
 			return fmt.Errorf("stat backup %q: %w", bakPath, serr)
 		}
-		escaped := strings.ReplaceAll(bakPath, "'", "''")
+
+		// Write fresh backup to a temp file, verify it before publishing, and
+		// archive any valid older backup so step-back + re-upgrade never loses S0 (#197).
+		tmpPath := fmt.Sprintf("%s.tmp.%d.%d.bak", bakPrefix, os.Getpid(), time.Now().UTC().UnixNano())
+		escaped := strings.ReplaceAll(tmpPath, "'", "''")
 		if _, err := rw.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
-			return fmt.Errorf("VACUUM INTO %q: %w", bakPath, err)
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("VACUUM INTO %q: %w", tmpPath, err)
+		}
+		if matches, readable := inspectBackupDB(ctx, tmpPath, srcFP); !matches || !readable {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("newly written backup %q failed integrity/schema verification; aborting upgrade", tmpPath)
+		}
+		if existingReadable {
+			if err := archiveExistingBackup(bakPrefix, bakPath); err != nil {
+				_ = os.Remove(tmpPath)
+				return fmt.Errorf("archive previous backup %q: %w", bakPath, err)
+			}
+		}
+		if err := os.Rename(tmpPath, bakPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("publish verified backup %q: %w", bakPath, err)
 		}
 		return nil
 	}
 
-	if uv < 4 {
-		var targetsSQL string
-		_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
-		if targetsSQL != "" && !strings.Contains(targetsSQL, "body_excerpt") {
-			return writeOnce(dbPath + ".pre-v4.bak")
+	if srcFP.UserVersion < 4 {
+		if srcFP.HasPreV4Targets {
+			return writeVerified(dbPath + ".pre-v4")
 		}
 		return nil
 	}
 
-	// #191: Take a one-time pre-v7 backup before dropping proposal_evidence or
-	// proposals.last_evidence_at on v4..v6 databases.
-	if uv < 7 {
-		var evTable int
-		_ = rw.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evTable)
-		var propsSQL string
-		_ = rw.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
-		if evTable > 0 || strings.Contains(propsSQL, "last_evidence_at") {
-			return writeOnce(dbPath + ".pre-v7.bak")
+	// #191 + #197 + Arch P2: Take a verified pre-v7 backup before dropping
+	// proposal_evidence or proposals.last_evidence_at on v4..v6 databases.
+	if srcFP.UserVersion < 7 {
+		if srcFP.HasPreV7Evidence {
+			return writeVerified(dbPath + ".pre-v7")
 		}
 	}
 	return nil
