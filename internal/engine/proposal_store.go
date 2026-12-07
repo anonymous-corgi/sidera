@@ -451,6 +451,52 @@ func snapshotMirrorMatchesProposal(snap fileSnapshotDisk, fileName string, propR
 	return true, (propRev > 0 && snapRev == propRev)
 }
 
+// snapshotMatchesDestination verifies that a snapshot's (root_id, rel_path)
+// matches the proposal's canonical destination when the proposal specifies one.
+func snapshotMatchesDestination(rootID, relPath string, prop memory.Proposal) bool {
+	propRoot, propRel, ok := splitTargetRef(prop)
+	if !ok {
+		return true
+	}
+	return rootID == propRoot && cleanRelPath(relPath) == cleanRelPath(propRel)
+}
+
+// findMirrorRevForSnapshotID inspects proposal_store/snapshots/ for any
+// pre-apply mirror of proposalID whose SnapshotID equals snapshotID and returns
+// its effective patch_rev (>0 when rev-keyed). Used to detect stale cached DB
+// snapshot_ids that belong to an older revision (Arch P2a).
+func (e *CoreEngine) findMirrorRevForSnapshotID(snapshotID, proposalID string) (int, bool) {
+	if strings.TrimSpace(snapshotID) == "" || strings.TrimSpace(proposalID) == "" {
+		return 0, false
+	}
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return 0, false
+	}
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return 0, false
+	}
+	prefix := sanitizeFilePart(proposalID)
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".json") || strings.Contains(name, "--pre-revert-") {
+			continue
+		}
+		if name != prefix+".json" && !strings.HasPrefix(name, prefix+"--rev") {
+			continue
+		}
+		snap, lerr := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, name))
+		if lerr != nil || snap == nil {
+			continue
+		}
+		if snap.SnapshotID == snapshotID {
+			return snapshotMirrorEffectiveRev(*snap, name), true
+		}
+	}
+	return 0, false
+}
+
 // loadSnapshotMirrorForProposal loads the pre-apply snapshot mirror matching
 // (proposalID, patchRev, patchSHA), preferring exact rev and falling back to
 // legacy unversioned <id>.json only when compatible (#172).
@@ -599,11 +645,18 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 	// P1: Treat a changed destination as a new proposal revision requiring review.
 	destChanged := false
 	if hasExisting && isFileProp {
-		exRef, _ := canonicalTargetRefAndPath(existing.TargetRef, existing.TargetPath)
+		exRef, exPath := canonicalTargetRefAndPath(existing.TargetRef, existing.TargetPath)
 		if exRef != "" && p.TargetRef != exRef {
 			destChanged = true
-			if incomingRev == existing.PatchRev && !isTerminalProposalStatus(existing.Status) {
-				setMalformed(fmt.Sprintf("proposal %q destination changed from %q to %q at same patch_rev %d; increment patch_rev or supersede for fresh review", p.ProposalID, exRef, p.TargetRef, incomingRev))
+			if incomingRev == existing.PatchRev {
+				if !isTerminalProposalStatus(existing.Status) {
+					setMalformed(fmt.Sprintf("proposal %q destination changed from %q to %q at same patch_rev %d; increment patch_rev or supersede for fresh review", p.ProposalID, exRef, p.TargetRef, incomingRev))
+				}
+				// Arch P1: Keep the prior reviewed destination in SQLite so repeated
+				// syncs and read-only previews remain quarantined until disk restores
+				// exRef or increments patch_rev for fresh review.
+				p.TargetRef = exRef
+				p.TargetPath = exPath
 			}
 		}
 	}
@@ -638,7 +691,13 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 	}
 	_ = diskStatus
 
-	if p.SnapshotID == "" && hasExisting {
+	// Arch P2a: Carry forward a cached snapshot_id ONLY when revision and
+	// destination still match (and for non-terminal rows, patch_sha matches too).
+	// When revision or destination changes, invalidate the stale snapshot_id so
+	// revert binds to the applied revision's mirror instead of an older rev.
+	sameSnapshotBasis := hasExisting && incomingRev == existing.PatchRev && !destChanged &&
+		(isTerminalProposalStatus(existing.Status) || p.PatchSHA == "" || existing.PatchSHA == "" || strings.EqualFold(p.PatchSHA, existing.PatchSHA))
+	if p.SnapshotID == "" && sameSnapshotBasis {
 		p.SnapshotID = existing.SnapshotID
 	}
 
@@ -889,6 +948,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				rationale = excluded.rationale,
 				payload_json = excluded.payload_json,
 				discussion_json = excluded.discussion_json,
+				snapshot_id = excluded.snapshot_id,
 				status = excluded.status,
 				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END,
 				revised_by = excluded.revised_by,
@@ -970,17 +1030,19 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	}
 
 	// 2. Ingest mirrored snapshots/<proposal_id>--rev<N>.json (or legacy <id>.json)
-	// so revert survives DB rebuild, binding snapshot_id strictly by (patch_rev, patch_sha) (#172).
+	// so revert survives DB rebuild. Only bind proposals.snapshot_id for applied/reverted
+	// proposals (never bind leftover mirrors onto pending rows — Arch P2a), preferring
+	// exact (patch_rev, patch_sha) match, then legacy patch_sha match, then exact rev (#184).
 	type boundSnapChoice struct {
 		snapshotID string
-		exactRev   bool
+		rank       int // 3 = exactRev+patchSHA, 2 = legacy+patchSHA, 1 = exactRev only (#184)
 	}
 	chosenSnaps := make(map[string]boundSnapChoice)
 	for _, item := range parsedSnaps {
 		snap := item.snap
 		var propRev int
-		var propPatchSHA, propSnapID string
-		if err := tx.QueryRowContext(ctx, `SELECT patch_rev, patch_sha, snapshot_id FROM proposals WHERE proposal_id = ?`, snap.ProposalID).Scan(&propRev, &propPatchSHA, &propSnapID); err != nil {
+		var propPatchSHA, propSnapID, propStatus, propTargetRef, propTargetPath string
+		if err := tx.QueryRowContext(ctx, `SELECT patch_rev, patch_sha, snapshot_id, status, target_ref, target_path FROM proposals WHERE proposal_id = ?`, snap.ProposalID).Scan(&propRev, &propPatchSHA, &propSnapID, &propStatus, &propTargetRef, &propTargetPath); err != nil {
 			continue
 		}
 		preBytes, _ := base64.StdEncoding.DecodeString(snap.PreContentB64)
@@ -998,18 +1060,43 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			snap.SnapshotID, snap.ProposalID, snap.RootID, snap.RelPath, existedInt,
 			snap.PreSHA, snap.PostSHA, preBytes, snap.CreatedAt,
 		)
-		if propSnapID != "" {
+		if propStatus != "applied" && propStatus != "reverted" {
 			continue
 		}
+		if strings.Contains(item.name, "--pre-revert-") {
+			continue
+		}
+		if !snapshotMatchesDestination(snap.RootID, snap.RelPath, memory.Proposal{TargetRef: propTargetRef, TargetPath: propTargetPath}) {
+			continue
+		}
+		rank := 0
 		if matches, exact := snapshotMirrorMatchesProposal(snap, item.name, propRev, propPatchSHA); matches {
-			prev, hasPrev := chosenSnaps[snap.ProposalID]
-			if !hasPrev || (exact && !prev.exactRev) {
-				chosenSnaps[snap.ProposalID] = boundSnapChoice{snapshotID: snap.SnapshotID, exactRev: exact}
+			if exact {
+				rank = 3
+			} else {
+				rank = 2
 			}
+		} else {
+			snapRev := snapshotMirrorEffectiveRev(snap, item.name)
+			if propRev > 0 && (snapRev == propRev || (snapRev == 0 && propRev <= 1)) {
+				rank = 1
+			}
+		}
+		if rank == 0 {
+			continue
+		}
+		prev, hasPrev := chosenSnaps[snap.ProposalID]
+		if !hasPrev || rank > prev.rank {
+			chosenSnaps[snap.ProposalID] = boundSnapChoice{snapshotID: snap.SnapshotID, rank: rank}
 		}
 	}
 	for pid, choice := range chosenSnaps {
-		_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, choice.snapshotID, pid)
+		if choice.rank >= 3 {
+			// Exact rev+patch_sha mirror also repairs any stale cached snapshot_id.
+			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ?`, choice.snapshotID, pid)
+		} else {
+			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, choice.snapshotID, pid)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1205,6 +1292,7 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 				rationale = excluded.rationale,
 				payload_json = excluded.payload_json,
 				discussion_json = excluded.discussion_json,
+				snapshot_id = excluded.snapshot_id,
 				status = excluded.status,
 				created_by = CASE WHEN excluded.created_by != '' THEN excluded.created_by ELSE proposals.created_by END,
 				revised_by = excluded.revised_by,

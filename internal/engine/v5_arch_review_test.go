@@ -784,21 +784,34 @@ path_rules:
 	// Swap target_ref to hr-ws:docs/a.md WITHOUT bumping patch_rev!
 	swappedSameRev := strings.Replace(string(swapRaw), "target_ref: guard-ws:docs/a.md", "target_ref: hr-ws:docs/a.md", 1)
 	_ = os.WriteFile(swapPath, []byte(swappedSameRev), 0o644)
-	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
-		t.Fatal(err)
-	}
-	catSwap, _ := eng2.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
-	var pSwapped memory.Proposal
-	for _, p := range catSwap.Proposals {
-		if p.ProposalID == "P-DEST-SWAP" {
-			pSwapped = p
+	// Arch P1: Sync THREE times + run dry-run preview -> MUST preserve guard-ws:docs/a.md
+	// and remain quarantined across every repeated sync until patch_rev is incremented!
+	for syncPass := 1; syncPass <= 3; syncPass++ {
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+			t.Fatalf("sync pass %d: %v", syncPass, err)
 		}
-	}
-	if pSwapped.Status != "pending" || pSwapped.ApprovedPatchRev != 0 {
-		t.Fatalf("P1: destination change at same rev must clear approval, got status=%q appRev=%d", pSwapped.Status, pSwapped.ApprovedPatchRev)
-	}
-	if _, ok := pSwapped.Payload["_malformed_source"]; !ok {
-		t.Fatalf("P1: destination change at same rev must quarantine proposal, got %+v", pSwapped)
+		catSwap, _ := eng2.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+		var pSwapped memory.Proposal
+		for _, p := range catSwap.Proposals {
+			if p.ProposalID == "P-DEST-SWAP" {
+				pSwapped = p
+			}
+		}
+		if pSwapped.TargetRef != "guard-ws:docs/a.md" {
+			t.Fatalf("P1 pass %d: prior reviewed destination must be preserved while quarantined, got %q", syncPass, pSwapped.TargetRef)
+		}
+		if pSwapped.Status != "pending" || pSwapped.ApprovedPatchRev != 0 {
+			t.Fatalf("P1 pass %d: destination change at same rev must clear approval, got status=%q appRev=%d", syncPass, pSwapped.Status, pSwapped.ApprovedPatchRev)
+		}
+		if _, ok := pSwapped.Payload["_malformed_source"]; !ok {
+			t.Fatalf("P1 pass %d: destination change at same rev must stay quarantined across repeated syncs, got %+v", syncPass, pSwapped)
+		}
+		if _, err := eng2.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-DEST-SWAP", Decision: "approve", ApplyWrite: true, DryRun: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pMove.Proposal.PatchSHA, Actor: "alice-op",
+		}); !errors.Is(err, memory.ErrConflict) {
+			t.Fatalf("P1 pass %d: dry-run preview must refuse quarantined destination conflict, got %v", syncPass, err)
+		}
 	}
 	// Now bump patch_rev to 2 -> quarantine clears and proposal enters pending review cleanly!
 	swappedNewRev := strings.Replace(swappedSameRev, "patch_rev: 1", "patch_rev: 2", 1)
@@ -1660,5 +1673,220 @@ path_rules:
 		ProposalID: "P-GOOD", Decision: "revert", Actor: "guardian-agent",
 	}); !errors.Is(err, memory.ErrForbidden) {
 		t.Fatalf("#179: expected ErrForbidden when guardian attempts to revert human-applied proposal, got %v", err)
+	}
+}
+
+func TestArchReReview_P2aAnd184_PrePopulatedSnapshotRebindAndPostApplyEdit(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(storeDir, "proposals"), 0o755)
+	_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
+
+	origX := "# Doc\nsection1: a\nsection2: x\n"
+	afterQ := "# Doc\nsection1: a-from-Q\nsection2: x\n"
+	docPath := filepath.Join(wsDir, "docs", "doc.md")
+	_ = os.WriteFile(docPath, []byte(afterQ), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`), 0o644)
+
+	makeCfg := func(dbName string) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.ProposalStore.Dir = storeDir
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		return cfg
+	}
+
+	// Machine 1 creates rev 1, plants killed rev 1 mirror on disk.
+	eng1, err := engine.Open(ctx, makeCfg("m1.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng1.Close()
+
+	p1, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-REBIND",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			RiskClass:  "tier1_doc",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/doc.md",
+			BaseSHA:    shaHex(origX),
+			Summary:    "rev 1",
+			Patch:      "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,3 +1,3 @@\n # Doc\n section1: a\n-section2: x\n+section2: y1\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev1Mirror := `{"snapshot_id":"snap_killed_rev1","proposal_id":"P-REBIND","patch_rev":1,"patch_sha":"` + p1.Proposal.PatchSHA + `","root_id":"ws","rel_path":"docs/doc.md","existed":true,"pre_sha":"` + shaHex(origX) + `","post_sha":"` + shaHex("# Doc\nsection1: a\nsection2: y1\n") + `","pre_content_b64":"` + "IyBEb2MKc2VjdGlvbjE6IGEKc2VjdGlvbjI6IHgK" + `","created_at":"2026-11-01T00:00:00Z"}`
+	_ = os.WriteFile(filepath.Join(storeDir, "snapshots", "P-REBIND--rev1.json"), []byte(rev1Mirror), 0o644)
+
+	// Reader 2 syncs while P-REBIND is STILL pending at rev 1 (Arch P2a setup).
+	reader2Cfg := makeCfg("reader2.db")
+	reader2, err := engine.Open(ctx, reader2Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify pending proposal did NOT bind the leftover rev 1 mirror!
+	catPending, _ := reader2.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	for _, p := range catPending.Proposals {
+		if p.ProposalID == "P-REBIND" && p.SnapshotID != "" {
+			t.Fatalf("Arch P2a: pending proposal must not bind leftover rev1 mirror, got snapshot_id=%q", p.SnapshotID)
+		}
+	}
+	_ = reader2.Close()
+
+	// Even simulate a pre-existing DB from an older binary that HAD bound snap_killed_rev1!
+	rawR2, err := sql.Open("sqlite", reader2Cfg.Database.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawR2.Exec(`UPDATE proposals SET snapshot_id = 'snap_killed_rev1' WHERE proposal_id = 'P-REBIND'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawR2.Close()
+
+	// Machine 1 supersedes P-REBIND to rev 2 and applies rev 2 against afterQ.
+	p2, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Decision:         "SUPERSEDE",
+			TargetProposalID: "P-REBIND",
+			BaseSHA:          shaHex(afterQ),
+			Summary:          "rev 2",
+			Patch:            "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,3 +1,3 @@\n # Doc\n section1: a-from-Q\n-section2: x\n+section2: y2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REBIND", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: p2.Proposal.PatchRev, ExpectedPatchSHA: p2.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("apply rev 2: err=%v res=%+v", err, res)
+	}
+
+	// Reader 2 reopens with stale cached snap_killed_rev1 in its DB:
+	// 1) Dry-run revert (without sync) MUST rebind to rev 2 (restore_sha == afterQ).
+	// 2) Dry-run --force MUST also bind rev 2 (never snap_killed_rev1!).
+	// 3) Sync + live revert MUST restore afterQ (preserving Q's edit!).
+	reader2, err = engine.Open(ctx, reader2Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader2.Close()
+	dryRev, err := reader2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REBIND", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	})
+	if err != nil || dryRev.Meta["restore_sha"] != shaHex(afterQ) || dryRev.SnapshotID == "snap_killed_rev1" {
+		t.Fatalf("Arch P2a: pre-populated reader dry-run must rebind rev 2 (restore_sha=%s), got err=%v res=%+v", shaHex(afterQ), err, dryRev)
+	}
+	dryForce, err := reader2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REBIND", Decision: "revert", DryRun: true, Force: true, Actor: "alice-op",
+	})
+	if err != nil || dryForce.Meta["restore_sha"] != shaHex(afterQ) || dryForce.SnapshotID == "snap_killed_rev1" {
+		t.Fatalf("Arch P2a: --force dry-run must also bind rev 2, got err=%v res=%+v", err, dryForce)
+	}
+	// Remove rev 2 mirror temporarily: even --force MUST refuse instead of falling back to rev 1!
+	rev2MirrorPath := filepath.Join(storeDir, "snapshots", "P-REBIND--rev2.json")
+	rev2MirrorBytes, err := os.ReadFile(rev2MirrorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(rev2MirrorPath)
+	if _, err := reader2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REBIND", Decision: "revert", DryRun: true, Force: true, Actor: "alice-op",
+	}); !errors.Is(err, memory.ErrNotFound) {
+		t.Fatalf("Arch P2a: when rev2 mirror is missing, --force must NOT fall back to rev1 snapshot, got err=%v", err)
+	}
+	// Restore rev 2 mirror and complete live revert via Reader 2.
+	_ = os.WriteFile(rev2MirrorPath, rev2MirrorBytes, 0o644)
+	if _, err := reader2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	liveRev, err := reader2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REBIND", Decision: "revert", Actor: "guardian-agent",
+	})
+	if err != nil || liveRev.Status != "reverted" || liveRev.SnapshotID == "snap_killed_rev1" {
+		t.Fatalf("Arch P2a: live revert must bind rev2 mirror, got err=%v res=%+v", err, liveRev)
+	}
+	if got, _ := os.ReadFile(docPath); string(got) != afterQ {
+		t.Fatalf("Arch P2a: revert clobbered Q's edit! got %q, want %q", string(got), afterQ)
+	}
+
+	// #184: Machine 1 applies P-184, then an agent edits a typo inside P-184.md's diff body
+	// (same rev 1, status still applied). Unsynced Machine 2 dry-run AND live revert MUST agree!
+	doc184 := filepath.Join(wsDir, "docs", "typo.md")
+	orig184 := "# Typo\nhello world\n"
+	_ = os.WriteFile(doc184, []byte(orig184), 0o644)
+	p184, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-184",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			RiskClass:  "tier1_doc",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/typo.md",
+			BaseSHA:    shaHex(orig184),
+			Summary:    "fix greeting",
+			Patch:      "--- a/docs/typo.md\n+++ b/docs/typo.md\n@@ -1,2 +1,2 @@\n # Typo\n-hello world\n+hello sidera\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-184", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: p184.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("#184 apply: err=%v res=%+v", err, res)
+	}
+	// Edit P-184.md's diff body post-apply (changes patch_sha while status stays applied at rev 1).
+	p184Path := filepath.Join(storeDir, "proposals", "P-184.md")
+	raw184, _ := os.ReadFile(p184Path)
+	edited184 := strings.Replace(string(raw184), "+hello sidera", "+hello sidera (note)", 1)
+	_ = os.WriteFile(p184Path, []byte(edited184), 0o644)
+
+	// Unsynced Machine 2 (has its own DB, has NOT run sync_proposals since P-184 was applied).
+	m2, err := engine.Open(ctx, makeCfg("m2-184.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	dry184, err := m2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-184", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	})
+	if err != nil || dry184.Status != "dry_run" || dry184.Meta["restore_sha"] != shaHex(orig184) {
+		t.Fatalf("#184: unsynced machine 2 revert --dry-run must find exact-rev mirror and agree with live, got err=%v res=%+v", err, dry184)
+	}
+	live184, err := m2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-184", Decision: "revert", Actor: "guardian-agent",
+	})
+	if err != nil || live184.Status != "reverted" {
+		t.Fatalf("#184: unsynced machine 2 live revert failed: err=%v res=%+v", err, live184)
+	}
+	if got, _ := os.ReadFile(doc184); string(got) != orig184 {
+		t.Fatalf("#184: expected original content restored, got %q", string(got))
 	}
 }

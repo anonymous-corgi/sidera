@@ -1121,6 +1121,119 @@ func buildFuzzyPreviewDiff(relPath string, curBytes, newBytes []byte) string {
 	return b.String()
 }
 
+type revertSnapshot struct {
+	SnapshotID string
+	RootID     string
+	RelPath    string
+	Existed    bool
+	PreSHA     string
+	PostSHA    string
+	PreContent []byte
+}
+
+// selectRevertSnapshot resolves the rollback snapshot for prop using ONE
+// shared selection rule across both dry-run and live revert (Arch P2a, #172, #184):
+//  1. Exact (patch_rev, patch_sha) + destination-matched mirror in proposal_store/snapshots/
+//     (overrides any stale cached snapshot_id from an earlier revision).
+//  2. Explicit prop.SnapshotID in SQLite file_snapshots, verified against destination
+//     and NOT contradicted by a different-rev mirror on disk.
+//  3. For applied/reverted proposals whose .md patch body was edited post-apply (#184),
+//     exact patch_rev + destination-matched mirror ignoring patch_sha.
+//  4. Newest non-pre-revert SQLite file_snapshots row matching destination and not
+//     contradicted by a different-rev mirror on disk.
+func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Proposal) (revertSnapshot, error) {
+	propRev := max(prop.PatchRev, 1)
+
+	mirrorToSnap := func(m *fileSnapshotDisk) revertSnapshot {
+		pre, _ := base64.StdEncoding.DecodeString(m.PreContentB64)
+		if pre == nil {
+			pre = []byte{}
+		}
+		return revertSnapshot{
+			SnapshotID: m.SnapshotID,
+			RootID:     m.RootID,
+			RelPath:    m.RelPath,
+			Existed:    m.Existed,
+			PreSHA:     m.PreSHA,
+			PostSHA:    m.PostSHA,
+			PreContent: pre,
+		}
+	}
+
+	dbSnapValid := func(snapID, rootID, relPath string) bool {
+		if !snapshotMatchesDestination(rootID, relPath, prop) {
+			return false
+		}
+		if mRev, found := e.findMirrorRevForSnapshotID(snapID, prop.ProposalID); found && mRev > 0 && mRev != propRev {
+			return false
+		}
+		return true
+	}
+
+	// 1. Authoritative exact (patch_rev, patch_sha) mirror on disk.
+	if mirror, merr := e.loadSnapshotMirrorForProposal(prop.ProposalID, propRev, prop.PatchSHA); merr != nil {
+		return revertSnapshot{}, fmt.Errorf("load snapshot mirror: %w", merr)
+	} else if mirror != nil && snapshotMatchesDestination(mirror.RootID, mirror.RelPath, prop) {
+		return mirrorToSnap(mirror), nil
+	}
+
+	// 2. Explicit prop.SnapshotID in SQLite (verified for destination & rev).
+	if prop.SnapshotID != "" {
+		var s revertSnapshot
+		var existedInt int
+		err := e.handles.RO.QueryRowContext(ctx, `
+			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
+			FROM file_snapshots
+			WHERE snapshot_id = ?`, prop.SnapshotID).Scan(
+			&s.SnapshotID, &s.RootID, &s.RelPath, &existedInt, &s.PreSHA, &s.PostSHA, &s.PreContent,
+		)
+		if err == nil {
+			s.Existed = existedInt == 1
+			if dbSnapValid(s.SnapshotID, s.RootID, s.RelPath) {
+				return s, nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return revertSnapshot{}, err
+		}
+	}
+
+	// 3. #184: For applied/reverted proposals whose Markdown diff body was edited
+	// after apply, fall back to the exact patch_rev mirror (revert still checks post_sha).
+	if prop.Status == "applied" || prop.Status == "reverted" {
+		if mirror, mirrorPath, merr := e.loadSnapshotMirrorExactRevWithPath(prop.ProposalID, propRev); merr != nil {
+			return revertSnapshot{}, fmt.Errorf("load snapshot mirror: %w", merr)
+		} else if mirror != nil && !strings.Contains(filepath.Base(mirrorPath), "--pre-revert-") && snapshotMatchesDestination(mirror.RootID, mirror.RelPath, prop) {
+			mRev := snapshotMirrorEffectiveRev(*mirror, filepath.Base(mirrorPath))
+			if mRev == propRev || (mRev == 0 && propRev <= 1) {
+				return mirrorToSnap(mirror), nil
+			}
+		}
+	}
+
+	// 4. Fallback to newest compatible non-pre-revert SQLite snapshot row.
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
+		FROM file_snapshots
+		WHERE proposal_id = ? AND snapshot_id NOT LIKE 'snap_prerev_%'
+		ORDER BY created_at DESC`, prop.ProposalID)
+	if err != nil {
+		return revertSnapshot{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var s revertSnapshot
+		var existedInt int
+		if serr := rows.Scan(&s.SnapshotID, &s.RootID, &s.RelPath, &existedInt, &s.PreSHA, &s.PostSHA, &s.PreContent); serr != nil {
+			return revertSnapshot{}, serr
+		}
+		s.Existed = existedInt == 1
+		if dbSnapValid(s.SnapshotID, s.RootID, s.RelPath) {
+			return s, nil
+		}
+	}
+	return revertSnapshot{}, fmt.Errorf("%w: no pre-write snapshot found for proposal %q", memory.ErrNotFound, prop.ProposalID)
+}
+
 // resolveRevert performs safe one-step rollback of an applied proposal using
 // its pre-write snapshot (from SQLite file_snapshots or proposal_store/snapshots/).
 // Unless req.Force is set, it requires status=="applied" and current file SHA == post_sha,
@@ -1169,62 +1282,17 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, fmt.Errorf("%w: refusing to revert proposal %q with status %q (expected \"applied\"); human review required before overriding", memory.ErrConflict, prop.ProposalID, prop.Status)
 	}
 
-	var snapID, rootID, relPath, preSHA, postSHA string
-	var existed bool
-	var preContent []byte
-	var existedInt int
-
-	// #172: Resolve snapshot by explicit prop.SnapshotID first; otherwise prefer
-	// the rev+patch_sha-matched mirror from proposal_store/snapshots/ before
-	// falling back to the newest DB file_snapshots row for this proposal.
-	loadedSnap := false
-	if prop.SnapshotID != "" {
-		err = e.handles.RO.QueryRowContext(ctx, `
-			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
-			FROM file_snapshots
-			WHERE snapshot_id = ?`, prop.SnapshotID).Scan(
-			&snapID, &rootID, &relPath, &existedInt, &preSHA, &postSHA, &preContent,
-		)
-		if err == nil {
-			existed = existedInt == 1
-			loadedSnap = true
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return memory.ResolveResponse{}, err
-		}
+	snap, err := e.selectRevertSnapshot(ctx, prop)
+	if err != nil {
+		return memory.ResolveResponse{}, err
 	}
-	if !loadedSnap {
-		mirror, merr := e.loadSnapshotMirrorForProposal(req.ProposalID, prop.PatchRev, prop.PatchSHA)
-		if merr != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("load snapshot mirror: %w", merr)
-		}
-		if mirror != nil {
-			snapID = mirror.SnapshotID
-			rootID = mirror.RootID
-			relPath = mirror.RelPath
-			existed = mirror.Existed
-			preSHA = mirror.PreSHA
-			postSHA = mirror.PostSHA
-			preContent, _ = base64.StdEncoding.DecodeString(mirror.PreContentB64)
-			loadedSnap = true
-		}
-	}
-	if !loadedSnap {
-		err = e.handles.RO.QueryRowContext(ctx, `
-			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
-			FROM file_snapshots
-			WHERE proposal_id = ? AND snapshot_id NOT LIKE 'snap_prerev_%'
-			ORDER BY created_at DESC LIMIT 1`, req.ProposalID).Scan(
-			&snapID, &rootID, &relPath, &existedInt, &preSHA, &postSHA, &preContent,
-		)
-		if err == nil {
-			existed = existedInt == 1
-			loadedSnap = true
-		} else if errors.Is(err, sql.ErrNoRows) {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: no pre-write snapshot found for proposal %q", memory.ErrNotFound, req.ProposalID)
-		} else {
-			return memory.ResolveResponse{}, err
-		}
-	}
+	snapID := snap.SnapshotID
+	rootID := snap.RootID
+	relPath := snap.RelPath
+	existed := snap.Existed
+	preSHA := snap.PreSHA
+	postSHA := snap.PostSHA
+	preContent := snap.PreContent
 
 	root, err := e.getRootByID(ctx, rootID)
 	if err != nil {
