@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -370,6 +371,34 @@ func (e *CoreEngine) verifyConfigSynced(ctx context.Context) error {
 		)
 		if qerr != nil {
 			if errors.Is(qerr, sql.ErrNoRows) {
+				// #196 (residual #187): If this unsynced config write root overlaps
+				// an existing active writable root in SQLite (e.g. a runtime root),
+				// report ErrInvalidInput directly instead of sending dry-run into a
+				// 'sidera doctor' loop that cannot clear it.
+				if accessMode != "scan_only" {
+					if oRows, oerr := e.handles.RO.QueryContext(ctx, `
+						SELECT root_id, abs_path FROM knowledge_roots
+						WHERE status = 'active' AND access_mode IN ('write_target', 'read_write')`); oerr == nil {
+						var overlapErr error
+						for oRows.Next() {
+							var otherID, otherAbs string
+							if oRows.Scan(&otherID, &otherAbs) == nil {
+								if otherID == reqID || filepath.Clean(otherAbs) == filepath.Clean(absPath) {
+									continue
+								}
+								if isUnderDir(otherAbs, absPath) || isUnderDir(absPath, otherAbs) {
+									overlapErr = fmt.Errorf("%w: overlapping writable roots rejected: %s %q (%s) overlaps active writable root %q (%s) (retire %q with 'sidera discover --retire-root %s --actor guardian-agent' or adjust memory.yaml)",
+										memory.ErrInvalidInput, kindLabel, reqID, absPath, otherID, otherAbs, otherID, otherID)
+									break
+								}
+							}
+						}
+						oRows.Close()
+						if overlapErr != nil {
+							return "", overlapErr
+						}
+					}
+				}
 				return "", fmt.Errorf("%w: memory.yaml %s %q (%s) is not synced in database; run 'sidera doctor' before --dry-run", memory.ErrConflict, kindLabel, reqID, absPath)
 			}
 			return "", fmt.Errorf("check %s %q: %w", kindLabel, absPath, qerr)

@@ -898,6 +898,9 @@ write_roots:
 }
 
 func TestRound9_175_ConfigLoadAndValidationExitCode2(t *testing.T) {
+	// #196: Isolate HOME so a failed config validation during regression/mutation
+	// runs can never open or upgrade the developer's default ~/.local/share/sidera/memory.db.
+	t.Setenv("HOME", t.TempDir())
 	tmp := t.TempDir()
 	wsDir := filepath.Join(tmp, "ws")
 	_ = os.MkdirAll(wsDir, 0o755)
@@ -979,6 +982,28 @@ func TestRound9_175_ConfigLoadAndValidationExitCode2(t *testing.T) {
 		_, err = runCLI("--config", p, "catalog")
 		if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage {
 			t.Fatalf("#187 (%s): expected ExitUsage (2) on catalog, got err=%v code=%d", name, err, cli.ExitCodeForError(err))
+		}
+	}
+
+	// 7. #196 (residual #187): A config write_root overlapping an existing runtime-registered
+	//    active writable root exits 2 (ExitUsage) on doctor, catalog, AND resolve --dry-run
+	//    with an actionable retire hint instead of looping on 'run sidera doctor'!
+	rtDB := filepath.Join(tmp, "rt-overlap.db")
+	rtCfg1 := filepath.Join(tmp, "rt1.yaml")
+	_ = os.WriteFile(rtCfg1, []byte(fmt.Sprintf("version: 1\ndatabase:\n  path: %s\n", rtDB)), 0o644)
+	if _, err := runCLI("--config", rtCfg1, "discover", "--register-root", subDir, "--root-id", "rt-inner", "--access-mode", "read_write", "--actor", "guardian-agent"); err != nil {
+		t.Fatalf("#196 setup runtime root: %v", err)
+	}
+	rtCfg2 := filepath.Join(tmp, "rt2.yaml")
+	_ = os.WriteFile(rtCfg2, []byte(fmt.Sprintf("version: 1\ndatabase:\n  path: %s\nwrite_roots:\n  - id: cfg-outer\n    path: %s\n", rtDB, wsDir)), 0o644)
+	for _, cmdArgs := range [][]string{
+		{"--config", rtCfg2, "doctor"},
+		{"--config", rtCfg2, "catalog"},
+		{"--config", rtCfg2, "resolve", "P-1", "--approve", "--dry-run", "--actor", "guardian-agent"},
+	} {
+		_, err = runCLI(cmdArgs...)
+		if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage || !strings.Contains(err.Error(), "retire-root rt-inner") {
+			t.Fatalf("#196 (%v): expected ExitUsage (2) with retire hint for runtime overlap, got err=%v code=%d", cmdArgs, err, cli.ExitCodeForError(err))
 		}
 	}
 }

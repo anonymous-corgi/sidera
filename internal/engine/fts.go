@@ -87,12 +87,6 @@ func isRootIDChar(b byte) bool {
 	return isFilenameBoundaryChar(b) || b == '.'
 }
 
-// extractFilenameQueries returns deduplicated lowercase filename or path tokens
-// without root-ID context (wrapper around extractFilenameQueriesForRoots).
-func extractFilenameQueries(q string) []string {
-	return extractFilenameQueriesForRoots(q, nil)
-}
-
 // extractFilenameQueriesForRoots returns deduplicated lowercase filename or path
 // tokens with extensions (e.g. "deploy.md", "roles/oncall/role.md", "/abs/docs/deploy.md",
 // or registered "<root_id>:<rel_path>") present in q, skipping URLs (e.g.

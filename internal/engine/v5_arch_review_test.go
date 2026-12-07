@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -1294,10 +1295,19 @@ func TestRound8_170_RecallTargetKeyRootScoping(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(spaceDir, "notes.md"), []byte("# Space Notes\nRoot-level space notes.\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(otherDir, "notes.md"), []byte("# Other Notes\nRoot-level other notes.\n"), 0o644)
 
-	// #182: Also test a dotted root_id (my.kb) and a root whose dir basename differs from its root_id!
+	// #182 + #193 + #196: Also test:
+	// - dotted root_id (my.kb) whose notes/alpha.md ALSO exists in another root (other:notes/alpha.md)
+	// - unique bare filename inside a root (space:ntfy-token-rotation.md)
+	// - a registered root named "file" so "file:docs/deploy.md" falls back to docs/deploy.md across all roots
 	dotDir := filepath.Join(tmp, "dot-workspace")
+	fileRootDir := filepath.Join(tmp, "file-root")
 	_ = os.MkdirAll(filepath.Join(dotDir, "notes"), 0o755)
+	_ = os.MkdirAll(filepath.Join(otherDir, "notes"), 0o755)
+	_ = os.MkdirAll(filepath.Join(fileRootDir, "notes"), 0o755)
 	_ = os.WriteFile(filepath.Join(dotDir, "notes", "alpha.md"), []byte("# Alpha Note\nDotted root ID target.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(otherDir, "notes", "alpha.md"), []byte("# Other Alpha Note\nSame rel_path in another root.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(spaceDir, "docs", "ntfy-token-rotation.md"), []byte("# Ntfy Token Rotation\nRotate ntfy token.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fileRootDir, "notes", "charlie.md"), []byte("# Charlie\nUnrelated file root doc.\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")
@@ -1305,6 +1315,7 @@ func TestRound8_170_RecallTargetKeyRootScoping(t *testing.T) {
 		{ID: "space", Path: spaceDir, AccessMode: "scan_only"},
 		{ID: "other", Path: otherDir, AccessMode: "scan_only"},
 		{ID: "my.kb", Path: dotDir, AccessMode: "scan_only"},
+		{ID: "file", Path: fileRootDir, AccessMode: "scan_only"},
 	}
 	eng, err := engine.Open(ctx, cfg)
 	if err != nil {
@@ -1350,13 +1361,28 @@ func TestRound8_170_RecallTargetKeyRootScoping(t *testing.T) {
 		}
 	}
 
-	// 3. #182: Dotted registered root ID "my.kb:notes/alpha.md" MUST get exact-path score (2.5)!
+	// 3. #182 + #196: Dotted registered root ID "my.kb:notes/alpha.md" MUST get exact-path
+	//    score (2.5) AND MUST NOT exact-boost other:notes/alpha.md (same rel_path in another root)!
 	rDot, err := eng.Recall(ctx, memory.RecallRequest{Query: "my.kb:notes/alpha.md", Limit: 8, Explain: true, SkipTelemetry: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rDot.Targets) == 0 || rDot.Targets[0].TargetKey != "my.kb:notes/alpha.md" || rDot.Targets[0].ScoreBreakdown.Relevance < 2.0 {
 		t.Fatalf("#182: expected my.kb:notes/alpha.md exact-path score >=2.0, got %+v", rDot.Targets)
+	}
+	for _, tgt := range rDot.Targets {
+		if tgt.TargetKey == "other:notes/alpha.md" && tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
+			t.Fatalf("#196/#182: other:notes/alpha.md falsely got exact-file boost for my.kb:notes/alpha.md")
+		}
+	}
+
+	// 3b. #193: Registered root ID + unique bare filename ("space:ntfy-token-rotation.md") MUST score 2.5!
+	rRootBare, err := eng.Recall(ctx, memory.RecallRequest{Query: "space:ntfy-token-rotation.md", Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rRootBare.Targets) == 0 || rRootBare.Targets[0].TargetKey != "space:docs/ntfy-token-rotation.md" || rRootBare.Targets[0].ScoreBreakdown.Relevance < 2.0 {
+		t.Fatalf("#193: expected space:ntfy-token-rotation.md exact-path score >=2.0, got %+v", rRootBare.Targets)
 	}
 
 	// 4. #182: Non-root labels ("path:", "file:", "see:", "Note:", dir basename "dot-workspace:")
@@ -3114,5 +3140,177 @@ path_rules:
 			t.Fatal(err)
 		}
 		checkFeedbackCleared("hostB-after-retry-drift", filepath.Join(tmp, "b.db"), engB, 0, 0)
+	})
+}
+
+func TestRound11_196_MutationNeighborCases(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. #196/#180: reconcileAppliedFromMirror passes pre-write bytes with no overlay ->
+	//    frontmatter changes follow new file and create NO spurious curation.yaml!
+	t.Run("reconcile_from_mirror_passes_pre_bytes", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		dbDir := filepath.Join(tmp, "db")
+		for _, d := range []string{filepath.Join(wsDir, "docs"), filepath.Join(storeDir, "snapshots"), dbDir} {
+			_ = os.MkdirAll(d, 0o755)
+		}
+		orig := "---\nstatus: archived\nauthority_weight: 1.5\n---\n# Doc\nv1\n"
+		after := "---\nauthority_weight: 1.0\n---\n# Doc\nv1\n"
+		docPath := filepath.Join(wsDir, "docs", "rec.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(dbDir, "memory.db")
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+			PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		eng, err := engine.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+		if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+
+		p, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-REC-196", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+				Scope: "docs", TargetRef: "ws:docs/rec.md", BaseSHA: shaHex(orig), Summary: "unarchive via reconcile",
+				Patch: "--- a/docs/rec.md\n+++ b/docs/rec.md\n@@ -1,6 +1,5 @@\n ---\n-status: archived\n-authority_weight: 1.5\n+authority_weight: 1.0\n ---\n # Doc\n v1\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate crash right after disk write + mirror write (before DB commit):
+		_ = os.WriteFile(docPath, []byte(after), 0o644)
+		mirrorPayload, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_rec_196",
+			"proposal_id":     "P-REC-196",
+			"patch_rev":       1,
+			"patch_sha":       p.Proposal.PatchSHA,
+			"root_id":         "ws",
+			"rel_path":        "docs/rec.md",
+			"existed":         true,
+			"pre_sha":         shaHex(orig),
+			"post_sha":        shaHex(after),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(orig)),
+			"created_at":      "2026-12-01T00:00:00Z",
+		})
+		_ = os.WriteFile(filepath.Join(storeDir, "snapshots", "P-REC-196--rev1.json"), mirrorPayload, 0o644)
+
+		// Re-running Resolve triggers reconcileAppliedFromMirror -> MUST update target to active/1.0 and create NO curation.yaml!
+		if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-REC-196", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#196 reconcile apply: err=%v res=%+v", err, res)
+		}
+		if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, serr := os.Stat(filepath.Join(dbDir, "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("#196: reconcileAppliedFromMirror triggered spurious curation.yaml!")
+		}
+		cat, _ := eng.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		for _, tgt := range cat.Targets {
+			if tgt.TargetKey == "ws:docs/rec.md" && (tgt.CanonicalStatus != "active" || tgt.AuthorityWeight != 1.0) {
+				t.Fatalf("#196: expected active/1.0 after mirror reconcile, got %+v", tgt)
+			}
+		}
+	})
+
+	// 2. #196/#181: role_rules change in memory.yaml followed directly by an apply (no overlay) ->
+	//    doc takes the new role_rules role on apply instead of pinning the old role!
+	t.Run("role_rules_change_followed_by_apply_without_overlay", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		dbDir := filepath.Join(tmp, "db")
+		for _, d := range []string{filepath.Join(wsDir, "docs"), dbDir} {
+			_ = os.MkdirAll(d, 0o755)
+		}
+		orig := "---\naliases:\n  - gw\n---\n# Guide\nv1\n"
+		docPath := filepath.Join(wsDir, "docs", "guide.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+		dbPath := filepath.Join(dbDir, "memory.db")
+		cfg1 := config.Default()
+		cfg1.Database.Path = dbPath
+		cfg1.Governance.HumanActors = []string{"alice-op"}
+		cfg1.Lifecycle.GuardianLiveApply = true
+		cfg1.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+			PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		eng1, err := engine.Open(ctx, cfg1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		p, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-RR-196", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+				Scope: "docs", TargetRef: "ws:docs/guide.md", BaseSHA: shaHex(orig), Summary: "bump v2",
+				Patch: "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -4,3 +4,3 @@\n ---\n # Guide\n-v1\n+v2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = eng1.Close()
+
+		// Reopen with role_rules adding docs/** -> domain, then apply immediately WITHOUT running discover first!
+		cfg2 := cfg1
+		cfg2.WriteRoots[0].RoleRules = []config.RoleRuleConfig{{Glob: "docs/**", Role: "domain"}}
+		eng2, err := engine.Open(ctx, cfg2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng2.Close()
+		if res, err := eng2.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-RR-196", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#196 apply after role_rules change: err=%v res=%+v", err, res)
+		}
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, serr := os.Stat(filepath.Join(dbDir, "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("#196: role_rules change + apply created spurious curation.yaml!")
+		}
+		cat, _ := eng2.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		for _, tgt := range cat.Targets {
+			if tgt.TargetKey == "ws:docs/guide.md" && tgt.Role != "domain" {
+				t.Fatalf("#196: expected role=domain after role_rules change + apply, got %q", tgt.Role)
+			}
+		}
 	})
 }

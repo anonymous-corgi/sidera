@@ -241,8 +241,14 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 						continue
 					}
 					if isUnderDir(otherAbs, absPath) || isUnderDir(absPath, otherAbs) {
-						overlapErr = fmt.Errorf("%w: overlapping writable roots rejected: %q (%s) overlaps active writable root %q (%s)",
-							memory.ErrConflict, selfID, absPath, otherID, otherAbs)
+						sentinel := memory.ErrConflict
+						hint := ""
+						if origin == "config" {
+							sentinel = memory.ErrInvalidInput
+							hint = fmt.Sprintf(" (retire the overlapping runtime root with 'sidera discover --retire-root %s --actor guardian-agent' or adjust memory.yaml)", otherID)
+						}
+						overlapErr = fmt.Errorf("%w: overlapping writable roots rejected: %q (%s) overlaps active writable root %q (%s)%s",
+							sentinel, selfID, absPath, otherID, otherAbs, hint)
 						break
 					}
 				}
@@ -1445,12 +1451,6 @@ func unionFoldedStrings(a, b []string) []string {
 		}
 	}
 	return out
-}
-
-// reindexSingleTarget refreshes one target's full indexed metadata without
-// pre-write bytes (defensive wrapper around reindexSingleTargetWithPre).
-func (e *CoreEngine) reindexSingleTarget(ctx context.Context, root memory.RootEntry, relPath, confined string) error {
-	return e.reindexSingleTargetWithPre(ctx, root, relPath, confined, nil, false, false)
 }
 
 // reindexSingleTargetWithPre refreshes one target's full indexed metadata

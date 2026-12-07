@@ -89,7 +89,8 @@ For single-operator or small-team setups where an explicitly launched **Guardian
 
 1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml).
 2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human; set `SIDERA_ACTOR` only to agent identities like `guardian-agent` or `worker-1`, never a `human_actors` handle). Non-human actor names containing the reserved words `guardian` or `maintenance` are treated as Guardian identities (and `governance.human_actors` is always checked first, so a configured human handle such as `maintenance-lead` still counts as human).
-3. Declare explicit default-deny `path_rules` globs in `policy_file` for Tier 1 paths (`docs/**`, `skills/**`) and `protected: true` for Tier 2 paths (`rules/**`, `standards/**`, `INDEX.md`). Policy files are parsed strictly (`KnownFields`: only `max_diff_lines_default`, `risk_classes` with `max_diff_lines`/`max_added_lines`/`max_removed_lines`/`human_only`, `path_rules`, and `change_kind_floors`).
+3. Declare explicit default-deny `path_rules` globs in `policy_file` for Tier 1 paths (`docs/**`, `skills/**`) and `protected: true` for Tier 2 paths (`rules/**`, `standards/**`, `INDEX.md`). Policy files are parsed strictly (`KnownFields`: only `max_diff_lines_default`, `risk_classes` with `max_diff_lines`/`max_added_lines`/`max_removed_lines`/`human_only`, `path_rules`, and `change_kind_floors`). If a `policy_file` omits `risk_classes`, built-in defaults cap `fact_fix` at 120 lines, `pitfall` at 150 lines, `skill` at 200 lines, and mark `delete` as `human_only: true`.
+   - **Upgrading from older configs/policies:** Before swapping binaries, remove any retired quorum/evidence keys (`promotion_policy: quorum`, `lifecycle.quorum_live_apply`, `proposal_store.evidence_subdir`, and `quorum` / `require_verified` / `cooldown_days` / `min_distinct_task_types` / `rolling_window_days` / `objection_timeout_days` in `policy_file`), which are strictly rejected at load (exit code `2`). Pre-v4/v6 SQLite rows with retired policies migrate automatically to `read_only` (then take their declared policy from `memory.yaml`).
 4. Run `sidera doctor` to verify all resolved paths, config invariants, and every root's `policy_file`, test read-only shadow dry-runs (`resolve ... --approve --apply-write --dry-run`), and then set `lifecycle.guardian_live_apply: true`.
 5. Keep `curation.file` versioned as your durable Tier 0 overlay. When unset, Sidera keeps using `<config_dir>/curation.yaml` if it already exists, and otherwise defaults to `curation.yaml` next to `memory.db`. If you share one `memory.yaml` across machines with local per-machine DBs, set `curation.file` explicitly (relative values resolve against `memory.yaml`'s directory).
 6. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha` from `sidera reflect`, refuse self-approval across all authors/revisers, require `--expect-post-sha <preview_post_sha>` from `--allow-fuzzy --dry-run` before any `--allow-fuzzy` live write, restrict non-human `revert` to guardian/maintenance actors who did not author the proposal, and hard-block Tier 2 paths and deletes).
@@ -123,7 +124,7 @@ Sidera returns semantic exit codes for scripting and agent automation: `0` succe
 - **Rebuildable from disk/config:** config-declared `knowledge_roots` (from `memory.yaml`), `knowledge_targets` + `knowledge_links` (from workspace files + `curation.yaml` via `sidera discover`), and `proposals` / `file_snapshots` (from `proposal_store` via `sidera discover --sync-proposals`). After a shared `curation.yaml` overlay is lost, run the first `sidera discover` on the machine that curated last.
 - **SQLite-only source of truth (back up `memory.db`!):** L1 `memories` (including supersession history), runtime-registered `knowledge_roots` (added via `--register-root` or `discover --presaturate <path>` outside `memory.yaml`), `source_registry`, `recall_logs` / `recall_impressions`, `target_stats`, `target_feedback_events`, `diagnose_dismissals`, and `audit_events` live solely in `memory.db`. Back up `memory.db` periodically using SQLite online backup (`sqlite3 memory.db "VACUUM INTO 'memory.backup.db';"`).
 
-Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v7`, which removes the retired `proposal_evidence` table and `proposals.last_evidence_at` column) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive pre-v4 schema upgrade where `knowledge_targets` is rebuilt, Sidera automatically creates a consistent SQLite backup next to the database via `VACUUM INTO '<db>.pre-v4.bak'` and sets `needs_presaturate` until an unfiltered clean `sidera discover` completes.
+Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v7`, which removes the retired `proposal_evidence` table and `proposals.last_evidence_at` column) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive schema upgrade, Sidera automatically creates a one-time consistent SQLite backup next to the database via `VACUUM INTO` (`<db>.pre-v4.bak` before rebuilding pre-v4 `knowledge_targets`, which also sets `needs_presaturate` until an unfiltered clean `sidera discover` completes; and `<db>.pre-v7.bak` before dropping `proposal_evidence` / `proposals.last_evidence_at` on `v4`–`v6` databases).
 
 Choose the rollback recipe that matches the binary you are returning to (do **not** mix the two):
 
@@ -141,7 +142,17 @@ cp ~/.local/share/sidera/memory.db.pre-v4.bak ~/.local/share/sidera/memory.db
 ```
 
 **B. Roll back from schema `v7` to a `v6` binary:**
-Take a `VACUUM INTO` backup before upgrading to `v7` if you need rollback to a pre-`v7` binary, because `v7` drops the retired `proposal_evidence` table and `proposals.last_evidence_at` column. Restore that backup (removing `-wal`/`-shm` sidecars) before running an older binary.
+- **Keep all data written since the upgrade (in-place step-back):**
+```bash
+# 1. Stop any running sidera serve / mcp processes using memory.db
+# 2. Copy the current memory.db aside first
+cp ~/.local/share/sidera/memory.db ~/.local/share/sidera/memory.db.v7-aside
+# 3. Re-add the dropped column and step user_version back to 5 so the v6 binary re-creates proposal_evidence cleanly
+sqlite3 ~/.local/share/sidera/memory.db "ALTER TABLE proposals ADD COLUMN last_evidence_at TEXT; PRAGMA user_version = 5;"
+# 4. Run doctor with the v6 sidera binary (re-creates proposal_evidence and stamps user_version = 6)
+./sidera doctor
+```
+- **Nothing written since the upgrade (restore automatic `.pre-v7.bak`):** Stop Sidera, remove stale `-wal`/`-shm` sidecars, replace `memory.db` with `<db>.pre-v7.bak`, and run `./sidera doctor` with the v6 binary.
 
 ### 9. Use Directly as a Go Library
 ```go
