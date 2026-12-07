@@ -163,12 +163,13 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("expected 5 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
 
-	// Opus B1 + #132 + #135: restricted MCP MUST block curation, role/title, mark_missing, and retire_root mutations.
+	// Opus B1 + #132 + #135: restricted MCP MUST block curation, role/title, mark_missing, retire_root, and register_root mutations.
 	for _, args := range []map[string]any{
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "canonical_status": "canonical", "authority_weight": 2.0},
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "role": "rule"},
 		{"mode": "mark_missing", "root_id": "docs", "rel_path": "foo.md"},
 		{"mode": "retire_root", "root_id": "docs"},
+		{"mode": "register_root", "root": map[string]any{"root_id": "rogue", "path": "/tmp"}},
 	} {
 		curateAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "sidera_discover",
@@ -177,6 +178,29 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		if err == nil && (curateAttempt == nil || !curateAttempt.IsError) {
 			t.Fatalf("expected restricted MCP to reject %v on sidera_discover, got %+v", args, curateAttempt)
 		}
+	}
+
+	// Restricted MCP MUST also block privileged reflect mutations (dismiss, verified, clear_misleading)
+	// even if the caller passes actor="guardian-agent", while keeping read-only dismiss.list allowed.
+	for _, args := range []map[string]any{
+		{"mode": "dismiss", "actor": "guardian-agent", "dismiss": map[string]any{"kind": "zero_hit_query", "key": "q"}},
+		{"mode": "feedback", "actor": "guardian-agent", "feedback": map[string]any{"target_key": "docs:foo.md", "signal": "verified"}},
+		{"mode": "feedback", "actor": "guardian-agent", "feedback": map[string]any{"target_key": "docs:foo.md", "signal": "clear_misleading"}},
+	} {
+		reflectAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "sidera_reflect",
+			Arguments: args,
+		})
+		if err == nil && (reflectAttempt == nil || !reflectAttempt.IsError) {
+			t.Fatalf("expected restricted MCP to reject %v on sidera_reflect, got %+v", args, reflectAttempt)
+		}
+	}
+	dismissList, err := rc.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "sidera_reflect",
+		Arguments: map[string]any{"mode": "dismiss", "dismiss": map[string]any{"list": true}},
+	})
+	if err != nil || dismissList == nil || dismissList.IsError {
+		t.Fatalf("expected restricted MCP to allow read-only dismiss.list, got err=%v res=%+v", err, dismissList)
 	}
 
 	// #136: DefaultActor session identity applies to requests omitting actor.

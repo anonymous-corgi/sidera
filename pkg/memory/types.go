@@ -273,7 +273,7 @@ type RecallRequest struct {
 	Explain           bool           `json:"explain,omitempty" jsonschema:"Attach deterministic score_breakdown to returned results"`
 	SkipTelemetry     bool           `json:"skip_telemetry,omitempty" jsonschema:"Do not record recall_logs or impression stats (used for eval/guardian)"`
 	Actor             string         `json:"actor,omitempty" jsonschema:"Optional caller identity for recall telemetry"`
-	AsOf              string         `json:"as_of,omitempty" jsonschema:"RFC3339 bi-temporal timestamp to query historical truth"`
+	AsOf              string         `json:"as_of,omitempty" jsonschema:"Historical version lookup (RFC3339): filters memories whose [valid_from, valid_until) interval covers as_of; scores using current pin, confidence, usage, and status"`
 	Limit             int            `json:"limit,omitempty" jsonschema:"Maximum results per layer (defaults to config default_recall_limit)"`
 	Options           map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }

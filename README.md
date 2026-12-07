@@ -11,7 +11,7 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
 1. **Blank-Slate Cold Start & Presaturate Litmus Test:** Sidera ships empty with zero hardcoded directory conventions. Bootstrap any workspace on Day 1 via `Discover(mode="presaturate")` using the exact same discovery pipeline that tracks organic growth months later.
 2. **Two Explicit Directory Categories:** Separates read-only `scan_roots` (where existing repos, notes, and docs live) from `write_roots` (where distilled skills, rules, and knowledge are allowed to be promoted).
 3. **Unified Atlas Over Everything:** Indexes **memories**, **host skills/rules/knowledge docs**, and **externally-managed task tables** (agent-created SQLite/CSV tables or n8n Data Tables) in one FTS5 + CJK `trigram` engine.
-4. **Federated External Tables (Path B) & Optional Markdown SoT:** Agents, skills, and n8n own their own tables; Sidera registers their metadata and access hints. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`) and per-session immutable evidence files (`evidence/<id>/<conv>--<task>--rev<N>--<kind>.md`) as Markdown source of truth on any synced volume while keeping `memory.db` as a **local-disk, rebuildable SQLite index**. (Hand-written proposal Markdown files must place section headings `## Problem` / `## Patch` / `## Discussion` and code fences at column 0 so unified diff context lines can never close a block or switch sections.)
+4. **Federated External Tables (Path B) & Optional Markdown SoT:** Agents, skills, and n8n own their own tables; Sidera registers their metadata and access hints. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`), per-session immutable evidence files (`evidence/<id>/<conv>--<task>--rev<N>--<kind>.md`), and snapshot mirrors (`snapshots/<id>.json`) on any synced volume, making `knowledge_targets` and `proposals` rebuildable from disk. **Recovery boundary:** L1 `memories` (including supersession history), `recall_logs`, `target_stats`, and `audit_events` live **only** in local `memory.db` and require regular SQLite backups (`VACUUM INTO` / `.backup`). (Hand-written proposal Markdown files must place section headings `## Problem` / `## Patch` / `## Discussion` and code fences at column 0 so unified diff context lines can never close a block or switch sections.)
 5. **Three Governance Modes for `Resolve`:**
    - **Human operator** (`human_review` / `pr_only` / `protected` paths)
    - **Guardian background agent session** (`examples/prompts/maintenance-session.md`) resolving within configured root policy bounds
@@ -28,7 +28,7 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
 | Layer | Read / Diagnose (Safe) | Write / Mutate |
 | :--- | :--- | :--- |
 | **1. World Atlas (L0)** | **`Catalog`** — L0 map, roots, targets, sources, proposals, evidence, audit | **`Discover`** — `register_root` (with `exclude_paths`), `presaturate`, `upsert_target`, `check_drift` (`--untracked`, `--manifest`, `--exclude`), `sync_proposals`, `register_source` |
-| **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, `as_of` | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `restore`, atomic `batch` |
+| **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, historical version lookup (`as_of`) | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `restore`, atomic `batch` |
 | **3. Evolution Gate** | **`Reflect`** — Read-only diagnostics (`diagnose`), proposal 4-way admission (`propose`), typed session evidence (`evidence`) | **`Resolve`** — Governance gate for Human / Guardian Agent / Deterministic Quorum (`settle_quorum --dry-run`, `--skip-sync`, `--allow-protected`) + one-step snapshot `revert` (`--force`) |
 
 ---
@@ -118,7 +118,11 @@ All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve
 ### 7. CLI Exit Codes
 Sidera returns semantic exit codes for scripting and agent automation: `0` success, `1` internal/IO error, `2` usage/validation/policy-config error, `3` not found, `4` policy/auth forbidden, `5` conflict (`base_sha` divergence requiring rebase or `--allow-fuzzy`, `patch_rev`/`patch_sha` mismatch, or snapshot/CAS conflict).
 
-### 8. Schema Upgrades, Automatic Backup & Rollback
+### 8. Recovery Boundary, Schema Upgrades & Rollback
+**Recovery boundary (what can be rebuilt vs. what must be backed up):**
+- **Rebuildable from disk/config:** `knowledge_roots` (from `memory.yaml`), `knowledge_targets` + `knowledge_links` (from workspace files + `curation.yaml` via `sidera discover`), and `proposals` / `proposal_evidence` / `file_snapshots` (from `proposal_store` via `sidera discover --mode sync_proposals`).
+- **SQLite-only source of truth (back up `memory.db`!):** L1 `memories` (including supersession history), `source_registry`, `recall_logs` / `recall_impressions`, `target_stats`, `diagnose_dismissals`, and `audit_events` live solely in `memory.db`. Back up `memory.db` periodically using SQLite online backup (`sqlite3 memory.db "VACUUM INTO 'memory.backup.db';"`).
+
 Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v6`) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive schema upgrade (e.g. upgrading a pre-v4 DB where `knowledge_targets` is rebuilt), Sidera automatically creates a consistent SQLite backup next to the database via `VACUUM INTO '<db>.pre-v4.bak'` and sets `needs_presaturate` until an unfiltered clean `sidera discover` completes.
 
 Choose the rollback recipe that matches the binary you are returning to (do **not** mix the two):

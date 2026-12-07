@@ -194,10 +194,11 @@ func NewRootCmd() *cobra.Command {
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Sidera HTTP server listening on %s\n", listen)
 			return httpapi.Serve(ctx, eng, httpapi.Options{
-				ListenAddr: listen,
-				AuthToken:  authToken,
-				AdminToken: adminToken,
-				Version:    Version,
+				ListenAddr:   listen,
+				AuthToken:    authToken,
+				AdminToken:   adminToken,
+				Version:      Version,
+				IsHumanActor: cfg.IsHumanActor,
 			})
 		},
 	}

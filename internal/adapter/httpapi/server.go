@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/anonymous-corgi/sidera/internal/engine"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
@@ -22,8 +23,12 @@ const maxRequestBodyBytes = 4 * 1024 * 1024
 type Options struct {
 	ListenAddr string
 	AuthToken  string // Required if binding to a non-loopback address; protects /v1/*
-	AdminToken string // Optional separate admin token specifically required for /v1/resolve
+	AdminToken string // Optional separate admin token required for /v1/resolve and privileged mutations
 	Version    string
+	// IsHumanActor reports whether a per-call actor matches configured
+	// governance.human_actors. When nil and eng is *engine.CoreEngine,
+	// NewHandler falls back to eng.IsHumanActor automatically.
+	IsHumanActor func(string) bool
 }
 
 // ValidateListenAuth enforces network safety: binding to a non-loopback
@@ -57,6 +62,25 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 	if ver == "" {
 		ver = "0.1.0"
 	}
+	isHumanFn := opts.IsHumanActor
+	if isHumanFn == nil {
+		if ce, ok := eng.(*engine.CoreEngine); ok {
+			isHumanFn = ce.IsHumanActor
+		}
+	}
+	rejectWorkerHumanActor := func(isAdmin bool, actor string) error {
+		if isAdmin {
+			return nil
+		}
+		a := strings.TrimSpace(actor)
+		if a == "" {
+			return nil
+		}
+		if strings.EqualFold(a, "human") || (isHumanFn != nil && isHumanFn(a)) {
+			return fmt.Errorf("%w: worker HTTP token cannot impersonate a human operator identity; authenticate with AdminToken for human/admin operations", memory.ErrForbidden)
+		}
+		return nil
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -67,37 +91,58 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 		})
 	})
 
-	mountVerb(mux, "POST /v1/catalog", opts.AuthToken, eng.Catalog)
-	mountVerb(mux, "POST /v1/recall", opts.AuthToken, func(ctx context.Context, req memory.RecallRequest) (memory.RecallResponse, error) {
+	mountVerb(mux, "POST /v1/catalog", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, _ bool, req memory.CatalogRequest) (memory.CatalogResponse, error) {
+		return eng.Catalog(ctx, req)
+	})
+	mountVerb(mux, "POST /v1/recall", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.RecallRequest) (memory.RecallResponse, error) {
+		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+			return memory.RecallResponse{}, err
+		}
 		if strings.TrimSpace(req.Actor) == "" {
 			req.Actor = "http"
 		}
 		return eng.Recall(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/record", opts.AuthToken, func(ctx context.Context, req memory.RecordRequest) (memory.RecordResponse, error) {
+	mountVerb(mux, "POST /v1/record", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.RecordRequest) (memory.RecordResponse, error) {
+		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+			return memory.RecordResponse{}, err
+		}
+		for _, item := range req.Batch {
+			if err := rejectWorkerHumanActor(isAdmin, item.Actor); err != nil {
+				return memory.RecordResponse{}, err
+			}
+		}
 		if strings.TrimSpace(req.Actor) == "" {
 			req.Actor = "http"
 		}
 		return eng.Record(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/discover", opts.AuthToken, func(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	mountVerb(mux, "POST /v1/discover", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+			return memory.DiscoverResponse{}, err
+		}
+		if !isAdmin && engine.IsPrivilegedDiscoverRequest(req) {
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and root/metadata mutations over HTTP require AdminToken", memory.ErrForbidden)
+		}
 		if strings.TrimSpace(req.Actor) == "" {
 			req.Actor = "http"
 		}
 		return eng.Discover(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/reflect", opts.AuthToken, func(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
+	mountVerb(mux, "POST /v1/reflect", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.ReflectRequest) (memory.ReflectResponse, error) {
+		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+			return memory.ReflectResponse{}, err
+		}
+		if !isAdmin && engine.IsPrivilegedReflectRequest(req) {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: privileged reflect mutations (dismiss, verified, clear_misleading) over HTTP require AdminToken", memory.ErrForbidden)
+		}
 		if strings.TrimSpace(req.Actor) == "" {
 			req.Actor = "http"
 		}
 		return eng.Reflect(ctx, req)
 	})
 
-	resolveToken := opts.AuthToken
-	if strings.TrimSpace(opts.AdminToken) != "" {
-		resolveToken = opts.AdminToken
-	}
-	mountVerb(mux, "POST /v1/resolve", resolveToken, func(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+	mountVerb(mux, "POST /v1/resolve", opts.AuthToken, opts.AdminToken, true, func(ctx context.Context, _ bool, req memory.ResolveRequest) (memory.ResolveResponse, error) {
 		// #97b: Never default HTTP resolve actor to a privileged name.
 		if strings.TrimSpace(req.Actor) == "" {
 			req.Actor = "http"
@@ -111,11 +156,14 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 func mountVerb[Req, Resp any](
 	mux *http.ServeMux,
 	pattern string,
-	requiredToken string,
-	fn func(context.Context, Req) (Resp, error),
+	authToken string,
+	adminToken string,
+	adminOnly bool,
+	fn func(context.Context, bool, Req) (Resp, error),
 ) {
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		if !authorized(r, requiredToken) {
+		ok, isAdmin := authCaller(r, authToken, adminToken, adminOnly)
+		if !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="sidera"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
 				"error": "unauthorized: valid Bearer token required",
@@ -145,7 +193,7 @@ func mountVerb[Req, Resp any](
 			}
 		}
 
-		resp, err := fn(r.Context(), req)
+		resp, err := fn(r.Context(), isAdmin, req)
 		if err != nil {
 			writeJSON(w, statusForEngineError(err), map[string]any{"error": err.Error()})
 			return
@@ -201,9 +249,49 @@ func statusForEngineError(err error) int {
 	}
 }
 
-func authorized(r *http.Request, requiredToken string) bool {
-	if strings.TrimSpace(requiredToken) == "" {
-		return true
+// authCaller verifies the Bearer token and binds caller privilege to the
+// authenticated credential rather than any self-declared JSON actor string.
+// When AdminToken is configured:
+//   - AdminToken is accepted on all /v1/* endpoints with isAdmin=true.
+//   - AuthToken is accepted on non-admin endpoints with isAdmin=false (blocked
+//     from /v1/resolve and from privileged /v1/discover & /v1/reflect mutations
+//     and human actor impersonation).
+//
+// When AdminToken is empty, single-token (or loopback no-token) mode preserves
+// backwards compatibility with isAdmin=true once AuthToken passes.
+func authCaller(r *http.Request, authToken, adminToken string, adminOnly bool) (ok bool, isAdmin bool) {
+	auth := strings.TrimSpace(authToken)
+	admin := strings.TrimSpace(adminToken)
+
+	if adminOnly {
+		required := auth
+		if admin != "" {
+			required = admin
+		}
+		if required == "" {
+			return true, true
+		}
+		if bearerMatches(r, required) {
+			return true, true
+		}
+		return false, false
+	}
+
+	if admin != "" && bearerMatches(r, admin) {
+		return true, true
+	}
+	if auth == "" {
+		return true, admin == ""
+	}
+	if bearerMatches(r, auth) {
+		return true, admin == ""
+	}
+	return false, false
+}
+
+func bearerMatches(r *http.Request, expected string) bool {
+	if expected == "" {
+		return false
 	}
 	header := r.Header.Get("Authorization")
 	const prefix = "Bearer "
@@ -211,10 +299,10 @@ func authorized(r *http.Request, requiredToken string) bool {
 		return false
 	}
 	provided := strings.TrimSpace(header[len(prefix):])
-	if len(provided) != len(requiredToken) {
+	if len(provided) != len(expected) {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(requiredToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

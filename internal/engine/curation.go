@@ -219,6 +219,39 @@ func isValidSHA256Hex(s string) bool {
 	return true
 }
 
+// IsPrivilegedDiscoverRequest reports whether a DiscoverRequest mutates
+// privileged governance/curation state (curation overlay fields, root
+// registration/retirement, or destructive target removal). Shared by the MCP
+// and HTTP adapters so worker sessions/tokens cannot bypass guardian/admin
+// gates by self-declaring an actor name.
+func IsPrivilegedDiscoverRequest(req memory.DiscoverRequest) bool {
+	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+	case "remove_curation", "rename_curation", "mark_missing", "retire_root", "register_root":
+		return true
+	}
+	return HasCurationFields(req)
+}
+
+// IsPrivilegedReflectRequest reports whether a ReflectRequest mutates
+// guardian/admin diagnostic or curation state (dismissals, verified signals, or
+// clearing misleading flags). Read-only dismissal listing (dismiss.list=true)
+// remains permitted for worker callers.
+func IsPrivilegedReflectRequest(req memory.ReflectRequest) bool {
+	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+	case "dismiss":
+		return req.Dismiss == nil || !req.Dismiss.List
+	case "feedback":
+		if req.Feedback == nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Feedback.Signal)) {
+		case "verified", "clear_misleading":
+			return true
+		}
+	}
+	return false
+}
+
 // HasCurationFields reports whether a DiscoverRequest attempts to mutate
 // privileged Tier-0 curation fields (used by both CoreEngine and MCP adapter).
 func HasCurationFields(req memory.DiscoverRequest) bool {

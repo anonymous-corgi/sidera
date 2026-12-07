@@ -228,3 +228,114 @@ func TestHTTPAPIAllSixVerbsAndAdminGate(t *testing.T) {
 	}
 	rKind400.Body.Close()
 }
+
+func TestArchReview_HTTPPrivilegeBindingToAdminToken(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "http-priv.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "human_review",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	h := httpapi.NewHandler(eng, httpapi.Options{
+		AuthToken:  "user-token",
+		AdminToken: "admin-token",
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	post := func(path, token string, body any) *http.Response {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		return r
+	}
+
+	// 1. Worker user-token CANNOT spoof guardian-agent on privileged /v1/discover mutations.
+	for _, req := range []memory.DiscoverRequest{
+		{Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", Role: "rule", Actor: "guardian-agent"},
+		{Mode: "remove_curation", RootID: "ws", RelPath: "doc.md", Actor: "guardian-agent"},
+		{Mode: "rename_curation", RootID: "ws", RelPath: "doc.md", RenameTo: "doc2.md", Actor: "guardian-agent"},
+		{Mode: "mark_missing", RootID: "ws", RelPath: "doc.md", Actor: "guardian-agent"},
+		{Mode: "retire_root", RootID: "ws", Actor: "guardian-agent"},
+		{Mode: "register_root", Root: &memory.RootSpec{RootID: "rogue", Path: tmp, AccessMode: "read_write"}, Actor: "guardian-agent"},
+	} {
+		r := post("/v1/discover", "user-token", req)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for worker token on privileged discover %q, got %d", req.Mode, r.StatusCode)
+		}
+	}
+
+	// 2. Worker user-token CANNOT spoof guardian-agent on privileged /v1/reflect mutations
+	// (dismiss, feedback verified/clear_misleading), while read-only dismiss.list and adopted remain allowed.
+	for _, req := range []memory.ReflectRequest{
+		{Mode: "dismiss", Actor: "guardian-agent", Dismiss: &memory.DismissInput{Kind: "zero_hit_query", Key: "foo"}},
+		{Mode: "feedback", Actor: "guardian-agent", Feedback: &memory.TargetFeedbackInput{TargetKey: "ws:doc.md", Signal: "verified"}},
+		{Mode: "feedback", Actor: "guardian-agent", Feedback: &memory.TargetFeedbackInput{TargetKey: "ws:doc.md", Signal: "clear_misleading"}},
+	} {
+		r := post("/v1/reflect", "user-token", req)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for worker token on privileged reflect %+v, got %d", req, r.StatusCode)
+		}
+	}
+	rList := post("/v1/reflect", "user-token", memory.ReflectRequest{
+		Mode: "dismiss", Actor: "worker-1", Dismiss: &memory.DismissInput{List: true},
+	})
+	rList.Body.Close()
+	if rList.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for read-only dismiss list with worker token, got %d", rList.StatusCode)
+	}
+
+	// 3. Worker user-token CANNOT impersonate human_actors or "human" on any verb (including record batch).
+	for _, actor := range []string{"alice-op", "ALICE-OP", "human"} {
+		for _, tc := range []struct {
+			path string
+			body any
+		}{
+			{"/v1/recall", memory.RecallRequest{Query: "test", Actor: actor}},
+			{"/v1/record", memory.RecordRequest{RecordItem: memory.RecordItem{Scope: "docs", Title: "t", Summary: "s", Actor: actor}}},
+			{"/v1/record", memory.RecordRequest{Batch: []memory.RecordItem{{Scope: "docs", Title: "t", Summary: "s", Actor: actor}}}},
+			{"/v1/discover", memory.DiscoverRequest{Mode: "check_drift", Actor: actor}},
+			{"/v1/reflect", memory.ReflectRequest{Mode: "diagnose", Actor: actor}},
+		} {
+			r := post(tc.path, "user-token", tc.body)
+			r.Body.Close()
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("expected 403 for worker token spoofing actor=%q on %s, got %d", actor, tc.path, r.StatusCode)
+			}
+		}
+	}
+
+	// 4. AdminToken is accepted on ALL endpoints and unlocks privileged mutations & human actors.
+	rAdminDismiss := post("/v1/reflect", "admin-token", memory.ReflectRequest{
+		Mode: "dismiss", Actor: "alice-op", Dismiss: &memory.DismissInput{Kind: "zero_hit_query", Key: "expected-miss", Reason: "ok"},
+	})
+	rAdminDismiss.Body.Close()
+	if rAdminDismiss.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for admin-token on privileged reflect dismiss, got %d", rAdminDismiss.StatusCode)
+	}
+	rAdminDisc := post("/v1/discover", "admin-token", memory.DiscoverRequest{
+		Mode: "remove_curation", RootID: "ws", RelPath: "nonexistent.md", Actor: "guardian-agent",
+	})
+	rAdminDisc.Body.Close()
+	if rAdminDisc.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for admin-token on privileged discover remove_curation, got %d", rAdminDisc.StatusCode)
+	}
+}

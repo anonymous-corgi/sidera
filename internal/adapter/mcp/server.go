@@ -39,14 +39,7 @@ type Options struct {
 }
 
 func isRestrictedTargetMutation(in memory.DiscoverRequest) bool {
-	mode := strings.ToLower(strings.TrimSpace(in.Mode))
-	if mode == "mark_missing" || mode == "remove_curation" || mode == "rename_curation" || mode == "retire_root" {
-		return true
-	}
-	if mode != "upsert_target" {
-		return false
-	}
-	return engine.HasCurationFields(in) || strings.TrimSpace(in.PromotionPolicy) != ""
+	return engine.IsPrivilegedDiscoverRequest(in)
 }
 
 // NewServer constructs an MCP server exposing Sidera's 6 orthogonal Engine verbs
@@ -100,7 +93,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_recall",
-		Description: "Search and retrieve ranked memories (with weighted FTS5/CJK trigram, decay, bi-temporal as_of, L2 payload fetch), matching indexed host skills/rules/domains/knowledge targets (with version-family & skill grouping, explain), and registered external/task sources.",
+		Description: "Search and retrieve ranked memories (with weighted FTS5/CJK trigram, decay, historical version lookup via as_of, L2 payload fetch), matching indexed host skills/rules/domains/knowledge targets (with version-family & skill grouping, explain), and registered external/task sources.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.RecallRequest) (*mcp.CallToolResult, memory.RecallResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.RecallResponse{}, err
@@ -156,6 +149,9 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ReflectRequest) (*mcp.CallToolResult, memory.ReflectResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.ReflectResponse{}, err
+		}
+		if !resolveEnabled && engine.IsPrivilegedReflectRequest(in) {
+			return nil, memory.ReflectResponse{}, fmt.Errorf("%w: guardian reflect mutations (dismiss, verified, clear_misleading) require --enable-resolve maintenance session", memory.ErrForbidden)
 		}
 		if strings.TrimSpace(in.Actor) == "" {
 			in.Actor = sessionActor

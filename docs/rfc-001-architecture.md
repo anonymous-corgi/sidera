@@ -21,7 +21,7 @@
 1. **Blank-Slate Cold Start & Presaturate Litmus Test:** Zero hardcoded host paths, filenames, or workspace conventions. Day-1 bootstrap uses `Discover(mode="presaturate")` through the exact same pipeline that tracks incremental workspace growth on Day 300.
 2. **Two Explicit Directory Categories:** Separates read-only `scan_roots` (`scan_only`) from writable `write_roots` (`write_target` / `read_write`) with per-root `promotion_policy` (`read_only`, `human_review`, `pr_only`, `auto`, `quorum`) and optional declarative `policy_file`.
 3. **Unified Atlas Indexing:** Indexes **memories** (`memories`), **host skills/rules/domains/knowledge docs** (`knowledge_targets`), and **externally-managed task tables** (`source_registry`) with FTS5 (`unicode61` + CJK `trigram`) so one `Recall` finds all relevant layers.
-4. **Federated External Tables (Path B) & Optional Markdown SoT:** Agents, skills, and n8n own and manage their own task-specific tables. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`), immutable per-session evidence files (`evidence/<id>/<root_conv_id>--<task_id>--rev<N>--<kind>.md`), and pre-write snapshot mirrors (`snapshots/<id>.json`) on a synced volume while local SQLite acts as a **local-disk, rebuildable index**. Hand-written proposal Markdown files must place section headings (`## Problem`, `## Patch`, `## Discussion`) and code fences at column 0 so unified diff context lines cannot terminate fences or switch sections.
+4. **Federated External Tables (Path B) & Explicit Recovery Boundary:** Agents, skills, and n8n own and manage their own task-specific tables. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`), immutable per-session evidence files (`evidence/<id>/<root_conv_id>--<task_id>--rev<N>--<kind>.md`), and pre-write snapshot mirrors (`snapshots/<id>.json`) on a synced volume so `knowledge_targets` and `proposals` are rebuildable from disk. Local SQLite (`memory.db`) remains the sole source of truth for L1 `memories` (plus supersession history), `source_registry`, telemetry (`recall_logs`, `target_stats`), `diagnose_dismissals`, and `audit_events`, and therefore requires periodic `VACUUM INTO` / SQLite backups. Hand-written proposal Markdown files must place section headings (`## Problem`, `## Patch`, `## Discussion`) and code fences at column 0 so unified diff context lines cannot terminate fences or switch sections.
 5. **Three Governance Modes for `Resolve`:**
    - **Human operator** (`human_review` / `pr_only` / `protected` paths)
    - **Guardian background agent session** (`examples/prompts/maintenance-session.md`) authorized to review diagnostics and resolve proposals within configured policy bounds
@@ -47,13 +47,13 @@ flowchart TD
 
     subgraph Core["Internal Core Engine (100% Host-Agnostic)"]
         Atlas["Atlas & Discovery (Roots + Targets + Sources + Proposal Sync)"]
-        MemStore["Hybrid Memory Store (4-Way Admission + Bi-Temporal + FTS5/Trigram)"]
+        MemStore["Hybrid Memory Store (4-Way Admission + Historical Version Lookup + FTS5/Trigram)"]
         Evol["Reflect (Read-Only Diagnostics + Proposal 4-Way + Typed Evidence)"]
         Gate["Resolve Gate (Human / Guardian / Deterministic Quorum + Diff + Revert)"]
     end
 
     subgraph Storage["Storage & Federated Layer"]
-        DB["Local-Disk SQLite DB (WAL + JSONB + FTS5 + Trigram, Rebuildable)"]
+        DB["Local-Disk SQLite DB (WAL + JSONB + FTS5 + Trigram; L1 Memories SoT, Targets/Proposals Rebuildable)"]
         PropStore["Optional Markdown proposal_store (proposals/*.md + evidence/*/*.md + snapshots)"]
         ExtTables["External / Self-Managed Tables (Agent SQLite/CSV, n8n Data Tables - Metadata Only)"]
         ScanFS["scan_roots (Read-Only Host Discovery)"]
@@ -107,7 +107,7 @@ flowchart TD
 | Layer | Read / Diagnose (Safe) | Write / Execute |
 | :--- | :--- | :--- |
 | **1. World Atlas (L0)** | **`Catalog`** (`l0`, `roots`, `targets`, `sources`, `proposals`, `evidence`, `audit`) | **`Discover`** (`register_root` with `exclude_paths`, `presaturate`, `upsert_target`, `check_drift` + `include_untracked` + `manifest_path` + `ignore_globs` + auto-skip `proposal_store`, `sync_proposals`, `register_source`, `update_source`, `mark_source_dormant`, `retire_source`) |
-| **2. Core Memory (L1/L2)** | **`Recall`** (unified memories + targets + sources search, L2 `ids`/`payload`, UTC-normalized bi-temporal `as_of`, `meta.query_ignored` for symbol-only queries) | **`Record`** (4-way `auto_check` -> `ADD / REINFORCE / SUPERSEDE / NOOP`, atomic SQL reinforce, status-guarded supersede/restore, validated `expires_at`, `override`, `pin`/`unpin`, `archive`/`restore`, atomic transactional `batch`) |
+| **2. Core Memory (L1/L2)** | **`Recall`** (unified memories + targets + sources search, L2 `ids`/`payload`, UTC-normalized historical version lookup `as_of` over `[valid_from, valid_until)`, `meta.query_ignored` for symbol-only queries) | **`Record`** (4-way `auto_check` -> `ADD / REINFORCE / SUPERSEDE / NOOP`, atomic SQL reinforce, status-guarded supersede/restore, validated `expires_at`, `override`, `pin`/`unpin`, `archive`/`restore`, atomic transactional `batch`) |
 | **3. Evolution Gate** | **`Reflect`** (`diagnose` read-only worklist, `propose` 4-way proposal admission with `patch_rev`/`patch_sha`, `evidence` independent typed votes) | **`Resolve`** (`approve` / `reject` / `revert` single proposal with `allow_protected` / `force` / `skip_sync`, or `mode="settle_quorum"` with `dry_run` overlay, `skip_sync`, deterministic lint, 3-way unified diff apply, and pre-write snapshots) |
 
 ### Declarative Quorum Policy (`policy_file`)

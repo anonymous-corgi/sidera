@@ -1423,13 +1423,13 @@ func unionFoldedStrings(a, b []string) []string {
 	return out
 }
 
-// reindexSingleTargetBestEffort refreshes one target after apply/revert while
-// preserving existing curated SQLite columns if curation.yaml is temporarily
-// unparseable (#112) and running incremental single-target family/link update (#113).
-func (e *CoreEngine) reindexSingleTargetBestEffort(ctx context.Context, root memory.RootEntry, relPath, confined string) {
+// reindexSingleTarget refreshes one target's full indexed metadata (title, summary,
+// headings, body excerpt, FTS5/trigram, and family/links) while preserving existing
+// curated SQLite columns if curation.yaml is temporarily unparseable (#112, #113).
+func (e *CoreEngine) reindexSingleTarget(ctx context.Context, root memory.RootEntry, relPath, confined string) error {
 	meta, hashHex, merr := extractFileMetadata(confined, relPath, root)
 	if merr != nil {
-		return
+		return merr
 	}
 	ov, oerr := e.loadCurationOverlay()
 	var ovEntry CurationEntry
@@ -1438,9 +1438,17 @@ func (e *CoreEngine) reindexSingleTargetBestEffort(ctx context.Context, root mem
 		ovEntry = ov.Targets[makeTargetKey(root.RootID, relPath)]
 	}
 	rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
-	if _, uerr := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated); uerr == nil {
-		_ = e.recomputeSingleTargetAndFamily(ctx, root, makeTargetKey(root.RootID, relPath), relPath)
+	if _, uerr := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated); uerr != nil {
+		return uerr
 	}
+	_ = e.recomputeSingleTargetAndFamily(ctx, root, makeTargetKey(root.RootID, relPath), relPath)
+	return nil
+}
+
+// reindexSingleTargetBestEffort refreshes one target after apply/revert without
+// failing the already-committed file transition.
+func (e *CoreEngine) reindexSingleTargetBestEffort(ctx context.Context, root memory.RootEntry, relPath, confined string) {
+	_ = e.reindexSingleTarget(ctx, root, relPath, confined)
 }
 
 type targetUpsertInput struct {
@@ -2210,7 +2218,31 @@ func (e *CoreEngine) computeDriftDetailed(
 			).Scan(&appliedPropID, &appliedPostSHA)
 			if snapErr == nil && appliedPostSHA != "" && appliedPostSHA == newHash {
 				if markMissing {
-					_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET content_hash = ?, updated_at = ? WHERE target_id = ?`, newHash, nowStr, t.targetID)
+					// P2b: Refresh the FULL search index (title, summary, headings, body_excerpt,
+					// FTS5/trigram) before marking the new revision current; if refresh fails,
+					// keep content_hash unadvanced and report modified so the next check retries.
+					var reindexErr error
+					if root, rerr := e.getRootByID(ctx, t.rootID); rerr != nil {
+						reindexErr = rerr
+					} else {
+						reindexErr = e.reindexSingleTarget(ctx, root, t.relPath, confined)
+					}
+					if reindexErr != nil {
+						drift = append(drift, memory.DriftItem{
+							TargetID:   t.targetID,
+							RootID:     t.rootID,
+							RelPath:    t.relPath,
+							Kind:       "modified",
+							OldHash:    t.hash,
+							NewHash:    newHash,
+							ProposalID: appliedPropID,
+							Error:      fmt.Sprintf("applied_elsewhere reindex failed: %v", reindexErr),
+						})
+						manifest = append(manifest, manifestEntry{
+							RootID: t.rootID, RelPath: t.relPath, SHA256: t.hash, Role: t.role, Scope: t.scope, Status: "modified",
+						})
+						continue
+					}
 				}
 				drift = append(drift, memory.DriftItem{
 					TargetID:   t.targetID,

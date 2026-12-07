@@ -371,3 +371,153 @@ path_rules:
 		t.Fatalf("P2a: revert --dry-run wrote audit_events into db2 (%d -> %d)", auditBefore, got)
 	}
 }
+
+func TestArchReview_P2b_AppliedElsewhereRefreshesSearchIndexAndRetriesOnFailure(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "proposal-store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+
+	orig := "# Legacy Zebra Guide\nUse legacy_zebra_token for old flows.\n"
+	docPath := filepath.Join(wsDir, "docs", "guide.md")
+	_ = os.WriteFile(docPath, []byte(orig), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, ".sidera-policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    quorum: 1
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	makeCfg := func(dbName string) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+		}}
+		return cfg
+	}
+
+	engA, err := engine.Open(ctx, makeCfg("hostA.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engA.Close()
+	engB, err := engine.Open(ctx, makeCfg("hostB.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engB.Close()
+
+	// Both hosts index the initial file.
+	if _, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host A proposes and applies a patch replacing title & body text.
+	pResp, err := engA.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-ELSEWHERE",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/guide.md",
+			Summary:    "Replace zebra with falcon",
+			BaseSHA:    shaHex(orig),
+			Patch: "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,2 +1,2 @@\n-# Legacy Zebra Guide\n-Use legacy_zebra_token for old flows.\n+# Modern Falcon Guide\n+Use modern_falcon_token for new flows.\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := engA.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       "P-ELSEWHERE",
+		Decision:         "approve",
+		ApplyWrite:       true,
+		ExpectedPatchRev: pResp.Proposal.PatchRev,
+		ExpectedPatchSHA: pResp.Proposal.PatchSHA,
+		Actor:            "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("hostA apply failed: err=%v res=%+v", err, res)
+	}
+
+	// Host B syncs proposals/snapshots from shared proposal_store.
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a transient update failure on Host B's DB to verify failure does NOT
+	// advance content_hash and keeps the target visibly "modified" for retry.
+	hostBDB, err := sql.Open("sqlite", filepath.Join(tmp, "hostB.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostBDB.Close()
+	if _, err := hostBDB.Exec(`CREATE TRIGGER fail_target_update BEFORE UPDATE ON knowledge_targets BEGIN SELECT RAISE(ABORT, 'simulated reindex failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	failedDrift, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failedDrift.Drift) != 1 || failedDrift.Drift[0].Kind != "modified" || !strings.Contains(failedDrift.Drift[0].Error, "applied_elsewhere reindex failed") {
+		t.Fatalf("P2b: expected failed reindex to report modified with error, got %+v", failedDrift.Drift)
+	}
+	var hashAfterFail string
+	if err := hostBDB.QueryRow(`SELECT content_hash FROM knowledge_targets WHERE root_id = 'ws' AND rel_path = 'docs/guide.md'`).Scan(&hashAfterFail); err != nil {
+		t.Fatal(err)
+	}
+	if hashAfterFail != shaHex(orig) {
+		t.Fatalf("P2b: content_hash must remain old hash on reindex failure (got %s, want %s)", hashAfterFail, shaHex(orig))
+	}
+
+	// Remove the transient failure; next check_drift must retry, report applied_elsewhere,
+	// AND refresh title/body/FTS5 so Recall finds the new content and drops the old text!
+	if _, err := hostBDB.Exec(`DROP TRIGGER fail_target_update;`); err != nil {
+		t.Fatal(err)
+	}
+	driftResp, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(driftResp.Drift) != 1 || driftResp.Drift[0].Kind != "applied_elsewhere" {
+		t.Fatalf("P2b: expected applied_elsewhere on retry, got %+v", driftResp.Drift)
+	}
+
+	// Follow-up check_drift must now be completely clean.
+	cleanDrift, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cleanDrift.Drift) != 0 {
+		t.Fatalf("P2b: expected zero drift after reindex, got %+v", cleanDrift.Drift)
+	}
+
+	// Recall on Host B must find the new text/title and NOT the removed text!
+	hitNew, err := engB.Recall(ctx, memory.RecallRequest{Query: "modern_falcon_token", Include: []string{"targets"}, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hitNew.Targets) != 1 || hitNew.Targets[0].Title != "Modern Falcon Guide" {
+		t.Fatalf("P2b: expected Recall to match refreshed title & body, got %+v", hitNew.Targets)
+	}
+	hitOld, err := engB.Recall(ctx, memory.RecallRequest{Query: "legacy_zebra_token", Include: []string{"targets"}, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hitOld.Targets) != 0 {
+		t.Fatalf("P2b: expected removed token to vanish from FTS index, got %+v", hitOld.Targets)
+	}
+}
