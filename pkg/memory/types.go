@@ -27,7 +27,7 @@ type RootEntry struct {
 	AbsPath         string     `json:"abs_path"`
 	AccessMode      string     `json:"access_mode"`              // scan_only | write_target | read_write
 	DefaultRole     string     `json:"default_role"`             // skill | rule | knowledge | memory | domain | reference | custom
-	PromotionPolicy string     `json:"promotion_policy"`         // human_review | pr_only | auto | read_only | quorum | guardian
+	PromotionPolicy string     `json:"promotion_policy"`         // human_review | pr_only | auto | read_only | guardian
 	PolicyFile      string     `json:"policy_file,omitempty"`    // optional declarative policy file (YAML or Markdown frontmatter)
 	ExcludePaths    []string   `json:"exclude_paths,omitempty"`  // relative path prefixes or /** globs excluded from presaturate & drift
 	RoleRules       []RoleRule `json:"role_rules,omitempty"`     // first-match-wins path glob -> role/volatility/knowledge_kind rules
@@ -352,8 +352,8 @@ type RootSpec struct {
 	Path            string     `json:"path" jsonschema:"Absolute or ~-prefixed path to the directory"`
 	AccessMode      string     `json:"access_mode,omitempty" jsonschema:"scan_only (default), write_target, or read_write"`
 	DefaultRole     string     `json:"default_role,omitempty" jsonschema:"skill, rule, knowledge, memory, domain, reference (default), or custom"`
-	PromotionPolicy string     `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, read_only, quorum, or guardian"`
-	PolicyFile      string     `json:"policy_file,omitempty" jsonschema:"Optional path to declarative policy file (YAML or Markdown frontmatter) for quorum/guardian roots"`
+	PromotionPolicy string     `json:"promotion_policy,omitempty" jsonschema:"human_review (default), pr_only, auto, read_only, or guardian"`
+	PolicyFile      string     `json:"policy_file,omitempty" jsonschema:"Optional path to declarative policy file (YAML or Markdown frontmatter) for guardian roots"`
 	ExcludePaths    []string   `json:"exclude_paths,omitempty" jsonschema:"Optional relative path prefixes or /** globs excluded from presaturate and check_drift"`
 	RoleRules       []RoleRule `json:"role_rules,omitempty" jsonschema:"Optional first-match-wins glob -> role/volatility/knowledge_kind rules"`
 }
@@ -626,43 +626,19 @@ type ReflectResponse struct {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Resolve — Governance Execution Gate (Human, Guardian Agent, or Quorum)
+// 6. Resolve — Governance Execution Gate (Human & Guardian Agent)
 // ---------------------------------------------------------------------------
 
-// CuratorOutcome reports the deterministic evaluation outcome for one proposal
-// during Resolve(mode="settle_quorum").
-type CuratorOutcome struct {
-	ProposalID         string   `json:"proposal_id"`
-	TargetRef          string   `json:"target_ref"`
-	TargetPath         string   `json:"target_path,omitempty"`
-	RiskClass          string   `json:"risk_class,omitempty"`
-	PatchRev           int      `json:"patch_rev"`
-	Status             string   `json:"status"` // would_apply | applied | not_yet | contested | human_required | lint_failed | cooldown | blocked_by_config | skipped
-	NetVotes           int      `json:"net_votes"`
-	RequiredQuorum     int      `json:"required_quorum"`
-	VerifiedCurrentRev int      `json:"verified_current_rev"`
-	RequiredVerified   int      `json:"required_verified"`
-	FailedVotes        int      `json:"failed_votes"`
-	DiffLines          int      `json:"diff_lines,omitempty"`
-	LintIssues         []string `json:"lint_issues,omitempty"`
-	Hints              []string `json:"hints,omitempty"` // needs_scope_merge | needs_judge | needs_ab_test | needs_rebase | needs_human
-	Reason             string   `json:"reason,omitempty"`
-	WrittenPath        string   `json:"written_path,omitempty"`
-	SnapshotID         string   `json:"snapshot_id,omitempty"`
-}
-
 type ResolveRequest struct {
-	Mode             string         `json:"mode,omitempty" jsonschema:"single (default) or settle_quorum"`
+	Mode             string         `json:"mode,omitempty" jsonschema:"single (default)"`
 	ProposalID       string         `json:"proposal_id,omitempty" jsonschema:"ID of the proposal to approve, reject, or revert"`
 	Decision         string         `json:"decision,omitempty" jsonschema:"For mode=single: approve, reject, or revert"`
 	ExpectedPatchRev int            `json:"expected_patch_rev,omitempty" jsonschema:"Pin approve/apply to the reviewed patch_rev (required on guardian roots)"`
 	ExpectedPatchSHA string         `json:"expected_patch_sha,omitempty" jsonschema:"Pin approve/apply to the reviewed patch_sha (required on guardian roots when a patch exists)"`
 	ExpectedPostSHA  string         `json:"expected_post_sha,omitempty" jsonschema:"Pin --allow-fuzzy live apply to the preview_post_sha from --allow-fuzzy --dry-run (required with --allow-fuzzy on live writes)"`
 	AllowFuzzy       bool           `json:"allow_fuzzy,omitempty" jsonschema:"Explicitly allow 3-way fuzzy apply when base_sha differs from current target file on guardian roots"`
-	Scope            string         `json:"scope,omitempty" jsonschema:"Optional scope filter for mode=settle_quorum"`
-	RootID           string         `json:"root_id,omitempty" jsonschema:"Optional root_id filter for mode=settle_quorum"`
 	DryRun           bool           `json:"dry_run,omitempty" jsonschema:"Evaluate all checks and report outcome without mutating files, DB, or Markdown"`
-	SkipSync         bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before resolve/settle_quorum/revert"`
+	SkipSync         bool           `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before resolve or revert"`
 	Force            bool           `json:"force,omitempty" jsonschema:"For decision=revert (human only on guardian roots): bypass status=applied and post_sha divergence checks"`
 	AllowProtected   bool           `json:"allow_protected,omitempty" jsonschema:"For decision=approve by configured human actor: explicitly authorize modifying protected or human_only paths"`
 	ApplyWrite       bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
@@ -672,12 +648,11 @@ type ResolveRequest struct {
 }
 
 type ResolveResponse struct {
-	Status      string           `json:"status"` // applied | approved | rejected | reverted | settled | dry_run
-	DryRun      bool             `json:"dry_run,omitempty"`
-	Proposal    *Proposal        `json:"proposal,omitempty"`
-	WrittenPath string           `json:"written_path,omitempty"`
-	SnapshotID  string           `json:"snapshot_id,omitempty"`
-	AffectedIDs []string         `json:"affected_ids,omitempty"`
-	Outcomes    []CuratorOutcome `json:"outcomes,omitempty"`
-	Meta        map[string]any   `json:"meta,omitempty"`
+	Status      string         `json:"status"` // applied | approved | rejected | reverted | dry_run
+	DryRun      bool           `json:"dry_run,omitempty"`
+	Proposal    *Proposal      `json:"proposal,omitempty"`
+	WrittenPath string         `json:"written_path,omitempty"`
+	SnapshotID  string         `json:"snapshot_id,omitempty"`
+	AffectedIDs []string       `json:"affected_ids,omitempty"`
+	Meta        map[string]any `json:"meta,omitempty"`
 }

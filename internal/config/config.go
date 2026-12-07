@@ -87,9 +87,6 @@ type LifecycleConfig struct {
 	PromotionHitThreshold int     `yaml:"promotion_hit_threshold"`
 	SourceDormantDays     int     `yaml:"source_dormant_days"`
 	OverrideSuspectThresh int     `yaml:"override_suspect_threshold"`
-	// QuorumLiveApply gates live file writes during Resolve(mode="settle_quorum").
-	// Off by default so initial deployments run dry-run shadow passes safely.
-	QuorumLiveApply bool `yaml:"quorum_live_apply"`
 	// GuardianLiveApply gates live Tier 1 file writes on promotion_policy: guardian roots.
 	// Off by default in blank-slate configs; set true when enabling Guardian writes.
 	GuardianLiveApply bool `yaml:"guardian_live_apply,omitempty"`
@@ -139,9 +136,7 @@ func (l *LifecycleConfig) UnmarshalYAML(value *yaml.Node) error {
 				return err
 			}
 		case "quorum_live_apply":
-			if err := vNode.Decode(&out.QuorumLiveApply); err != nil {
-				return err
-			}
+			errs = append(errs, fmt.Sprintf("  line %d: field quorum_live_apply has been removed (Quorum settlement was retired); remove it from memory.yaml and use guardian_live_apply", kNode.Line))
 		case "guardian_live_apply":
 			if err := vNode.Decode(&out.GuardianLiveApply); err != nil {
 				return err
@@ -180,8 +175,8 @@ type RootConfig struct {
 	Path            string           `yaml:"path"`
 	AccessMode      string           `yaml:"access_mode,omitempty"`
 	DefaultRole     string           `yaml:"default_role,omitempty"`
-	PromotionPolicy string           `yaml:"promotion_policy,omitempty"` // human_review | pr_only | auto | read_only | quorum | guardian
-	PolicyFile      string           `yaml:"policy_file,omitempty"`      // relative or absolute YAML/Markdown-frontmatter policy file (used by quorum/guardian)
+	PromotionPolicy string           `yaml:"promotion_policy,omitempty"` // human_review | pr_only | auto | read_only | guardian
+	PolicyFile      string           `yaml:"policy_file,omitempty"`      // relative or absolute YAML/Markdown-frontmatter policy file (used by guardian roots)
 	ExcludePaths    []string         `yaml:"exclude_paths,omitempty"`    // relative path prefixes or /** globs excluded from presaturate & check_drift
 	RoleRules       []RoleRuleConfig `yaml:"role_rules,omitempty"`       // first-match-wins path glob -> role/volatility/knowledge_kind rules
 }
@@ -228,7 +223,6 @@ func Default() Config {
 			PromotionHitThreshold: 3,
 			SourceDormantDays:     180,
 			OverrideSuspectThresh: 2,
-			QuorumLiveApply:       false,
 			GuardianLiveApply:     false,
 		},
 		ProposalStore: ProposalStoreConfig{
@@ -309,10 +303,12 @@ func (c Config) Validate() error {
 		"pr_only":      true,
 		"read_only":    true,
 		"auto":         true,
-		"quorum":       true,
 	}
 	for _, r := range append(append([]RootConfig{}, c.ScanRoots...), c.WriteRoots...) {
 		p := strings.ToLower(strings.TrimSpace(r.PromotionPolicy))
+		if p == "quorum" {
+			return fmt.Errorf("promotion_policy \"quorum\" on root %q has been retired; explicitly choose guardian, human_review, pr_only, read_only, or auto", r.ID)
+		}
 		if p != "" && !validPolicies[p] {
 			return fmt.Errorf("invalid promotion_policy %q on root %q (expected guardian, human_review, pr_only, read_only, or auto)", r.PromotionPolicy, r.ID)
 		}

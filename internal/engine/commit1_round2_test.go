@@ -19,9 +19,9 @@ func sha256Str(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// setupRound2QuorumEnv creates a temp workspace with a quorum root, proposal_store,
-// and customizable policy.yaml for round-2 regression tests.
-func setupRound2QuorumEnv(t *testing.T, policyYAML string) (*engine.CoreEngine, string, string, string) {
+// setupRound2PolicyEnv creates a temp workspace with a policy-backed human_review
+// root, proposal_store, and customizable policy.yaml for round-2 regression tests.
+func setupRound2PolicyEnv(t *testing.T, policyYAML string) (*engine.CoreEngine, string, string, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	rootDir := filepath.Join(tmp, "kb")
@@ -33,15 +33,18 @@ func setupRound2QuorumEnv(t *testing.T, policyYAML string) (*engine.CoreEngine, 
 	if err := os.MkdirAll(storeDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	policyFile := ""
 	if policyYAML != "" {
 		if err := os.WriteFile(filepath.Join(rootDir, "policy.yaml"), []byte(policyYAML), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		policyFile = "policy.yaml"
 	}
 
 	cfg := config.Default()
 	cfg.Database.Path = dbPath
-	cfg.Lifecycle.QuorumLiveApply = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
 	cfg.ProposalStore.Dir = storeDir
 	cfg.ProposalStore.ManifestPath = filepath.Join(storeDir, "manifest.json")
 	cfg.WriteRoots = []config.RootConfig{
@@ -50,8 +53,8 @@ func setupRound2QuorumEnv(t *testing.T, policyYAML string) (*engine.CoreEngine, 
 			Path:            rootDir,
 			AccessMode:      "read_write",
 			DefaultRole:     "knowledge",
-			PromotionPolicy: "quorum",
-			PolicyFile:      "policy.yaml",
+			PromotionPolicy: "human_review",
+			PolicyFile:      policyFile,
 			ExcludePaths:    []string{"policy.yaml"},
 		},
 	}
@@ -166,19 +169,17 @@ func TestExcludePathsAndAutoSkipProposalStore(t *testing.T) {
 func TestIssue20_DeleteFloorDerivesKindFromDiff(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 100
   delete_floor:
-    quorum: 3
-    require_verified: 2
+    human_only: true
+    max_removed_lines: 10
 change_kind_floors:
   delete: delete_floor
 `
-	eng, rootDir, _, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, _, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "fact.md")
 	orig := []byte("line 1\nline 2\n")
 	if err := os.WriteFile(target, orig, 0o644); err != nil {
@@ -203,7 +204,7 @@ change_kind_floors:
 		t.Fatalf("expected change_kind_mismatch error on mismatched delete, got %v", err)
 	}
 
-	// 2. Omitted change_kind with +++ /dev/null derives "delete" and inherits delete_floor (quorum 3, verified 2).
+	// 2. Omitted change_kind with +++ /dev/null derives "delete" and inherits delete_floor (human_only).
 	propResp, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
@@ -222,28 +223,17 @@ change_kind_floors:
 	if propResp.Proposal.ChangeKind != "delete" {
 		t.Fatalf("expected derived change_kind=delete, got %q", propResp.Proposal.ChangeKind)
 	}
-	// Add 1 hit vote (enough for fact quorum=1, NOT enough for delete_floor quorum=3).
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: propResp.Proposal.ProposalID,
-			Kind:       "hit",
-			RootConvID: "conv-1",
-			TaskID:     "task-1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "not_yet" || res.Outcomes[0].RequiredQuorum != 3 {
-		t.Fatalf("expected not_yet with delete_floor quorum=3, got %+v", res.Outcomes)
+	// Approving without AllowProtected MUST fail because delete_floor is human_only!
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: propResp.Proposal.ProposalID,
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
+	}); err == nil || !strings.Contains(err.Error(), "allow-protected") {
+		t.Fatalf("expected delete_floor human_only refusal without AllowProtected, got %v", err)
 	}
 	if _, err := os.Stat(target); err != nil {
-		t.Fatalf("target file should NOT have been deleted with 1 hit vote: %v", err)
+		t.Fatalf("target file should NOT have been deleted: %v", err)
 	}
 }
 
@@ -257,7 +247,7 @@ risk_classes:
     quorum: 1
     require_verified: 0
 `
-	eng, rootDir, _, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, _, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "note.md")
 	orig := []byte("alpha\nbeta\ngamma\n")
 	if err := os.WriteFile(target, orig, 0o644); err != nil {
@@ -288,7 +278,7 @@ risk_classes:
 		ProposalID: pid,
 		Decision:   "approve",
 		ApplyWrite: true,
-		Actor:      "human",
+		Actor:      "alice-op",
 	}); err != nil {
 		t.Fatalf("approve --apply-write: %v", err)
 	}
@@ -297,7 +287,7 @@ risk_classes:
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pid,
 		Decision:   "reject",
-		Actor:      "human",
+		Actor:      "alice-op",
 	}); err == nil {
 		t.Fatalf("expected reject on applied proposal to fail")
 	}
@@ -338,7 +328,7 @@ risk_classes:
     quorum: 1
     require_verified: 0
 `
-	eng, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "doc.md")
 	orig := []byte("hello\nworld\n")
 	if err := os.WriteFile(target, orig, 0o644); err != nil {
@@ -391,20 +381,12 @@ risk_classes:
 		t.Fatal(err)
 	}
 
-	// Live settle_quorum MUST quarantine pid as malformed_source and NEVER apply it!
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
+	// sync_proposals MUST quarantine pid as malformed_source and surface orphaned evidence warning!
+	syncResp, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "malformed_source" {
-		t.Fatalf("expected malformed_source outcome, got %+v", res.Outcomes)
-	}
-	gotBytes, _ := os.ReadFile(target)
-	if string(gotBytes) != string(orig) {
-		t.Fatalf("corrupt proposal must not mutate target file, got %q", string(gotBytes))
-	}
-	// Check orphaned evidence warning surfaced.
-	syncWarnings, _ := res.Meta["sync_warnings"].([]string)
+	syncWarnings, _ := syncResp.Meta["warnings"].([]string)
 	foundOrphanWarn := false
 	for _, w := range syncWarnings {
 		if strings.Contains(w, "ghost-prop") {
@@ -415,13 +397,18 @@ risk_classes:
 		t.Fatalf("expected orphaned evidence warning for ghost-prop, got warnings: %v", syncWarnings)
 	}
 
-	// Single approve on quarantined proposal MUST also be refused.
+	// Single approve on quarantined proposal MUST be refused without mutating target file.
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pid,
 		Decision:   "approve",
 		ApplyWrite: true,
+		Actor:      "alice-op",
 	}); err == nil || !strings.Contains(err.Error(), "malformed source") {
 		t.Fatalf("expected approve on quarantined proposal to fail, got %v", err)
+	}
+	gotBytes, _ := os.ReadFile(target)
+	if string(gotBytes) != string(orig) {
+		t.Fatalf("corrupt proposal must not mutate target file, got %q", string(gotBytes))
 	}
 }
 
@@ -435,7 +422,7 @@ risk_classes:
     quorum: 1
     require_verified: 0
 `
-	eng, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "a.md")
 	orig := []byte("one\ntwo\nthree\n")
 	if err := os.WriteFile(target, orig, 0o644); err != nil {
@@ -468,7 +455,7 @@ risk_classes:
 	}
 
 	// SUPERSEDE to rev 2.
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+	supResp, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
 			Decision:         "SUPERSEDE",
@@ -480,40 +467,32 @@ risk_classes:
 			Summary:          "edit two rev 2",
 			Patch:            patch2,
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: pid,
-			Kind:       "hit",
-			PatchRev:   2,
-			RootConvID: "c1",
-			TaskID:     "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	rev2SHA := supResp.Proposal.PatchSHA
 
-	// Part A: Simulate stale rev-1 Markdown on disk -> sync MUST NOT lower DB patch_rev to 1 and MUST skip settle.
+	// Part A: Simulate stale rev-1 Markdown on disk -> sync MUST NOT lower DB patch_rev to 1 and MUST warn.
 	rev2Disk, _ := os.ReadFile(propFile)
 	if err := os.WriteFile(propFile, rev1Disk, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	resA, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
+	syncA, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resA.Outcomes) != 1 || resA.Outcomes[0].Status != "skipped" {
-		t.Fatalf("expected skipped outcome when disk patch_rev < DB patch_rev, got %+v", resA.Outcomes)
+	warnsA, _ := syncA.Meta["warnings"].([]string)
+	if len(warnsA) == 0 {
+		t.Fatalf("expected warning when disk patch_rev < DB patch_rev")
 	}
 	cat, _ := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
 	if cat.Proposals[0].PatchRev != 2 {
 		t.Fatalf("DB patch_rev must remain 2, got %d", cat.Proposals[0].PatchRev)
 	}
 
-	// Part B: Same patch_rev=2 on disk with DIFFERENT patch text -> sync updates DB but warns and skips settlement in this run.
+	// Part B: Same patch_rev=2 on disk with DIFFERENT patch text -> sync updates DB with warning,
+	// and pinned ExpectedPatchSHA refuses applying the diverged patch!
 	diverged := strings.Replace(string(rev2Disk), "+TWO-2", "+TWO-ALT", 1)
 	if !strings.Contains(diverged, "+TWO-ALT") || !strings.Contains(patch2Alt, "+TWO-ALT") {
 		t.Fatal("failed to construct diverged rev2 file")
@@ -521,12 +500,23 @@ risk_classes:
 	if err := os.WriteFile(propFile, []byte(diverged), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	resB, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
+	syncB, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resB.Outcomes) != 1 || resB.Outcomes[0].Status != "skipped" {
-		t.Fatalf("expected skipped outcome on same-rev divergent patch, got %+v", resB.Outcomes)
+	warnsB, _ := syncB.Meta["warnings"].([]string)
+	if len(warnsB) == 0 {
+		t.Fatalf("expected warning on same-rev divergent patch")
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       pid,
+		Decision:         "approve",
+		ApplyWrite:       true,
+		ExpectedPatchRev: 2,
+		ExpectedPatchSHA: rev2SHA,
+		Actor:            "alice-op",
+	}); err == nil {
+		t.Fatalf("expected pinned patch_sha to refuse applying diverged same-rev patch")
 	}
 	gotBytes, _ := os.ReadFile(target)
 	if string(gotBytes) != string(orig) {
@@ -544,7 +534,7 @@ risk_classes:
     quorum: 1
     require_verified: 0
 `
-	eng, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "r.md")
 	orig := []byte("alpha\nbeta\n")
 	if err := os.WriteFile(target, orig, 0o644); err != nil {
@@ -576,7 +566,7 @@ risk_classes:
 	cfg2 := config.Default()
 	cfg2.Database.Path = filepath.Join(t.TempDir(), "fresh.db")
 	cfg2.ProposalStore.Dir = storeDir
-	cfg2.WriteRoots = []config.RootConfig{{ID: "kb", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "quorum", PolicyFile: "policy.yaml"}}
+	cfg2.WriteRoots = []config.RootConfig{{ID: "kb", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "human_review", PolicyFile: "policy.yaml"}}
 	eng2, err := engine.Open(context.Background(), cfg2)
 	if err != nil {
 		t.Fatal(err)
@@ -609,7 +599,7 @@ risk_classes:
     quorum: 1
     require_verified: 0
 `
-	eng, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "dup.md")
 	orig := []byte("one\ntwo\n")
 	if err := os.WriteFile(target, orig, 0o644); err != nil {
@@ -750,7 +740,7 @@ path_rules:
   - glob: "ROLE.md"
     risk_class: role_strict
 `
-	eng, rootDir, _, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, _, _ := setupRound2PolicyEnv(t, policy)
 
 	// #29: Hunkless delete on a 5-line ROLE.md MUST exceed max_removed_lines: 1.
 	roleFile := filepath.Join(rootDir, "ROLE.md")
@@ -775,18 +765,21 @@ path_rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	resDel, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resDel.Outcomes) != 1 || resDel.Outcomes[0].Status != "lint_failed" {
-		t.Fatalf("expected lint_failed for hunkless delete exceeding max_removed_lines=1, got %+v", resDel.Outcomes)
-	}
-	// Single approve MUST also reject the hunkless delete!
+	// Single approve (both dry-run and live) MUST enforce hunkless delete lint_failed!
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pDel.Proposal.ProposalID,
 		Decision:   "approve",
 		ApplyWrite: true,
+		DryRun:     true,
+		Actor:      "alice-op",
+	}); err == nil || !strings.Contains(err.Error(), "lint_failed") {
+		t.Fatalf("expected dry-run approve to enforce hunkless delete lint_failed, got %v", err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pDel.Proposal.ProposalID,
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
 	}); err == nil || !strings.Contains(err.Error(), "lint_failed") {
 		t.Fatalf("expected approve to enforce hunkless delete lint_failed, got %v", err)
 	}
@@ -812,49 +805,30 @@ path_rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: pBig.Proposal.ProposalID,
-			Kind:       "hit",
-			RootConvID: "c1",
-			TaskID:     "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	resBig, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundBig := false
-	for _, o := range resBig.Outcomes {
-		if o.ProposalID == pBig.Proposal.ProposalID {
-			foundBig = true
-			if o.Status != "would_apply" {
-				t.Fatalf("expected 250-line add under max_diff_lines=400 to be would_apply (not clamped to 200), got %+v", o)
-			}
-		}
-	}
-	if !foundBig {
-		t.Fatalf("missing outcome for %s", pBig.Proposal.ProposalID)
+	resBig, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pBig.Proposal.ProposalID,
+		Decision:   "approve",
+		ApplyWrite: true,
+		DryRun:     true,
+		Actor:      "alice-op",
+	})
+	if err != nil || resBig.Status != "dry_run" || resBig.Meta["would_status"] != "applied" {
+		t.Fatalf("expected 250-line add under max_diff_lines=400 to pass dry-run (not clamped to 200), got err=%v res=%+v", err, resBig)
 	}
 }
 
-func TestIssue30_QuorumApproveProtectedGuardAndNonStrandedApproved(t *testing.T) {
+func TestIssue30_ApproveProtectedGuardAndNonStrandedApproved(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 2
-    require_verified: 1
+    max_diff_lines: 100
 path_rules:
   - glob: "CONSTITUTION.md"
     protected: true
 `
-	eng, rootDir, _, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, _, _ := setupRound2PolicyEnv(t, policy)
 	constFile := filepath.Join(rootDir, "CONSTITUTION.md")
 	orig := []byte("rule 1\nrule 2\n")
 	if err := os.WriteFile(constFile, orig, 0o644); err != nil {
@@ -879,21 +853,12 @@ path_rules:
 	}
 	pid := pResp.Proposal.ProposalID
 
-	// 1. Curator flags protected path as human_required.
-	cur1, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cur1.Outcomes) != 1 || cur1.Outcomes[0].Status != "human_required" {
-		t.Fatalf("expected human_required, got %+v", cur1.Outcomes)
-	}
-
-	// 2. approve (with or without ApplyWrite) WITHOUT AllowProtected MUST be refused!
+	// 1. approve (with or without ApplyWrite) WITHOUT AllowProtected MUST be refused!
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pid,
 		Decision:   "approve",
 		ApplyWrite: true,
-		Actor:      "human",
+		Actor:      "alice-op",
 	}); err == nil || !strings.Contains(err.Error(), "allow-protected") {
 		t.Fatalf("expected protected guard error on approve --apply-write without AllowProtected, got %v", err)
 	}
@@ -901,18 +866,18 @@ path_rules:
 		ProposalID: pid,
 		Decision:   "approve",
 		ApplyWrite: false,
-		Actor:      "human",
+		Actor:      "alice-op",
 	}); err == nil || !strings.Contains(err.Error(), "allow-protected") {
 		t.Fatalf("expected protected guard error on non-writing approve without AllowProtected, got %v", err)
 	}
 
-	// 3. Human runs approve WITH AllowProtected (no ApplyWrite) -> status=approved (NOT stranded!).
+	// 2. Human runs approve WITH AllowProtected (no ApplyWrite) -> status=approved (NOT stranded!).
 	appResp, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID:     pid,
 		Decision:       "approve",
 		ApplyWrite:     false,
 		AllowProtected: true,
-		Actor:          "human",
+		Actor:          "alice-op",
 	})
 	if err != nil {
 		t.Fatalf("human approve with AllowProtected: %v", err)
@@ -921,13 +886,16 @@ path_rules:
 		t.Fatalf("expected approved status, got %q", appResp.Status)
 	}
 
-	// 4. Subsequent curator run MUST honor status=approved and apply it even with zero votes!
-	cur2, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cur2.Outcomes) != 1 || cur2.Outcomes[0].Status != "applied" {
-		t.Fatalf("expected curator run to apply human-approved proposal, got %+v", cur2.Outcomes)
+	// 3. Follow-up approve --apply-write on status=approved completes the apply cleanly!
+	applyResp, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:     pid,
+		Decision:       "approve",
+		ApplyWrite:     true,
+		AllowProtected: true,
+		Actor:          "alice-op",
+	})
+	if err != nil || applyResp.Status != "applied" {
+		t.Fatalf("expected follow-up apply on approved proposal to succeed, got err=%v res=%+v", err, applyResp)
 	}
 	got, _ := os.ReadFile(constFile)
 	if !strings.Contains(string(got), "rule 2 revised") {

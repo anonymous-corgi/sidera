@@ -46,14 +46,12 @@ func TestIssue54And61_MixedEOLPreservationAndUUIDLuhnExclusion(t *testing.T) {
 func TestIssue56_SnapshotMirrorReconciliation(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 100
 `
-	eng, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	snapDir := filepath.Join(storeDir, "snapshots")
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -97,7 +95,7 @@ risk_classes:
 		t.Fatal(err)
 	}
 
-	// Case B: Mirror exists but target diverges from post_sha -> contested + needs_human!
+	// Case B: Mirror exists but target diverges from post_sha -> refused cleanly!
 	fB := filepath.Join(rootDir, "rec-b.md")
 	if err := os.WriteFile(fB, []byte("diverged-b\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -133,39 +131,38 @@ risk_classes:
 		t.Fatal(err)
 	}
 
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
-	if err != nil {
-		t.Fatal(err)
+	resA, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-rec-a",
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
+	})
+	if err != nil || resA.Status != "applied" {
+		t.Fatalf("#56: expected P-rec-a reconciled to applied, got err=%v res=%+v", err, resA)
 	}
-	byID := map[string]memory.CuratorOutcome{}
-	for _, o := range res.Outcomes {
-		byID[o.ProposalID] = o
-	}
-	if byID["P-rec-a"].Status != "applied" {
-		t.Fatalf("#56: expected P-rec-a reconciled to applied, got %+v", byID["P-rec-a"])
-	}
-	if byID["P-rec-b"].Status != "contested" || !strings.Contains(strings.Join(byID["P-rec-b"].Hints, ","), "needs_human") {
-		t.Fatalf("#56: expected P-rec-b contested+needs_human, got %+v", byID["P-rec-b"])
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-rec-b",
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
+	}); err == nil {
+		t.Fatalf("#56: expected P-rec-b with diverged mirror to be refused")
 	}
 }
 
-func TestIssue57To60And65_FloorsRiskValidationFailedRevTaskTypeNormRevertMsg(t *testing.T) {
+func TestIssue57To60And65_FloorsRiskValidationRevertMsg(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 100
   add_strict:
-    quorum: 2
-    require_verified: 0
-    min_distinct_task_types: 2
+    max_diff_lines: 10
 change_kind_floors:
   Add: add_strict
 `
-	eng, rootDir, _, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, _, _ := setupRound2PolicyEnv(t, policy)
 
 	// #58: Unknown risk_class rejected at propose time!
 	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
@@ -182,8 +179,16 @@ change_kind_floors:
 		t.Fatalf("#58: expected unknown risk_class error at propose, got %v", err)
 	}
 
-	// #57 & #60: Uppercase "Add:" change_kind_floor applies add_strict (quorum 2, min_distinct_task_types 2).
-	// Variants "cl_review", "CL_Review", "cl-review" MUST count as only 1 distinct task type!
+	// #57: Uppercase "Add:" change_kind_floor applies add_strict (max_diff_lines=10)!
+	pol, err := engine.LoadQuorumPolicy(rootDir, "policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := pol.ResolveRuleForChange("new.md", "fact", "add")
+	if err != nil || eff.MaxDiffLines != 10 {
+		t.Fatalf("#57: expected uppercase Add: floor to enforce max_diff_lines=10, got eff=%+v err=%v", eff, err)
+	}
+
 	pAdd, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
@@ -200,60 +205,20 @@ change_kind_floors:
 	}
 	pid := pAdd.Proposal.ProposalID
 
-	// Record 2 votes with case/hyphen variants of the same task_type + 1 failed vote on rev 1!
-	for _, ev := range []memory.EvidenceInput{
-		{ProposalID: pid, Kind: "hit", RootConvID: "c1", TaskID: "t1", TaskType: "cl_review"},
-		{ProposalID: pid, Kind: "hit", RootConvID: "c2", TaskID: "t2", TaskType: "CL-Review"},
-		{ProposalID: pid, Kind: "failed", RootConvID: "c3", TaskID: "t3", TaskType: "debug"},
-	} {
-		if _, err := eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence", Evidence: &ev}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r1, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r1.Outcomes) != 1 || r1.Outcomes[0].Status != "not_yet" || r1.Outcomes[0].RequiredQuorum != 2 || !strings.Contains(r1.Outcomes[0].Reason, "distinct_task_types=1/2") {
-		t.Fatalf("#57/#60: expected not_yet with quorum=2 and distinct_task_types=1/2, got %+v", r1.Outcomes)
-	}
-
-	// #59: SUPERSEDE to rev 2 clears rev-1's failed vote; add one vote with a genuinely distinct task_type ("incident") -> settles!
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			Decision:         "SUPERSEDE",
-			TargetProposalID: pid,
-			Kind:             "file_patch",
-			RiskClass:        "fact",
-			TargetRef:        "kb:new.md",
-			Summary:          "new doc v2",
-			Patch:            "--- /dev/null\n+++ b/new.md\n@@ -0,0 +1,1 @@\n+v2\n",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: pid, Kind: "verified", RootConvID: "c4", TaskID: "t4", TaskType: "incident",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	r2, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r2.Outcomes) != 1 || r2.Outcomes[0].Status != "applied" || r2.Outcomes[0].FailedVotes != 0 {
-		t.Fatalf("#59: expected rev-1 failed vote ignored and rev 2 applied, got %+v", r2.Outcomes)
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pid,
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("apply new.md: err=%v res=%+v", err, res)
 	}
 
 	// #65: Edit target after apply, then revert without force -> error MUST NOT nudge "pass force"!
 	if err := os.WriteFile(filepath.Join(rootDir, "new.md"), []byte("manual edit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, revErr := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: pid, Decision: "revert"})
+	_, revErr := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: pid, Decision: "revert", Actor: "alice-op"})
 	if revErr == nil {
 		t.Fatalf("expected revert refusal after manual edit")
 	}

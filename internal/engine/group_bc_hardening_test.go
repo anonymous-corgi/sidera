@@ -44,7 +44,7 @@ func TestGroupBStrictPolicyAndConfigValidation(t *testing.T) {
 	badPolicies := map[string]string{
 		"unknown top-level key": "---\npath_rule:\n  - glob: \"**/CONSTITUTION.md\"\n---\n",
 		"unknown path_rule key": "---\nrisk_classes:\n  ok:\n    quorum: 1\npath_rules:\n  - glob: \"**/CONSTITUTION.md\"\n    protect: true\n---\n",
-		"zero quorum non-human": "---\nrisk_classes:\n  broken:\n    require_verified: 1\n---\n",
+		"negative quorum":         "---\nrisk_classes:\n  broken:\n    quorum: -1\n---\n",
 		"unknown path risk_class": "---\nrisk_classes:\n  pitfall:\n    quorum: 2\npath_rules:\n  - glob: \"**/ROLE.md\"\n    risk_class: nonexistent\n---\n",
 		"invalid glob pattern": "---\nrisk_classes:\n  pitfall:\n    quorum: 2\npath_rules:\n  - glob: \"[unclosed\"\n    risk_class: pitfall\n---\n",
 	}
@@ -115,7 +115,7 @@ path_rules:
 		t.Fatalf("expected delete floor (quorum=4, req_ver=1), got %+v", delRule)
 	}
 
-	// 3. Group C #19 end-to-end in curator: max_added_lines, max_removed_lines, min_distinct_task_types.
+	// 3. Group C #19 end-to-end on single approve: max_removed_lines lint enforcement.
 	ctx := context.Background()
 	rootDir := filepath.Join(tmp, "root")
 	_ = os.MkdirAll(rootDir, 0o755)
@@ -125,11 +125,12 @@ path_rules:
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
 	cfg.WriteRoots = []config.RootConfig{{
 		ID:              "r1",
 		Path:            rootDir,
 		AccessMode:      "read_write",
-		PromotionPolicy: "quorum",
+		PromotionPolicy: "human_review",
 		PolicyFile:      "policy.md",
 	}}
 	eng, err := engine.Open(ctx, cfg)
@@ -154,12 +155,21 @@ path_rules:
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-too-many-removals",
+		Decision:   "approve",
+		ApplyWrite: true,
+		DryRun:     true,
+		Actor:      "alice-op",
+	}); err == nil || !strings.Contains(err.Error(), "max_removed_lines") {
+		t.Fatalf("expected max_removed_lines lint failure, got: %v", err)
+	}
 
-	// 3b. Valid 1-line addition to ROLE.md checks min_distinct_task_types=2.
+	// 3b. Valid 1-line addition to ROLE.md passes dry-run!
 	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
-			ProposalID: "P-task-types",
+			ProposalID: "P-valid-role",
 			ChangeKind: "modify",
 			RiskClass:  "role",
 			Scope:      "role",
@@ -171,59 +181,15 @@ path_rules:
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Two verified sessions with the SAME task_type ("review") -> not_yet (distinct_task_types=1/2).
-	for i := 1; i <= 2; i++ {
-		if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-			Mode: "evidence",
-			Evidence: &memory.EvidenceInput{
-				ProposalID: "P-task-types",
-				Kind:       "verified",
-				PatchRev:   1,
-				RootConvID: fmt.Sprintf("c%d", i),
-				TaskID:     fmt.Sprintf("t%d", i),
-				TaskType:   "review",
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r1, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	byID := make(map[string]memory.CuratorOutcome)
-	for _, o := range r1.Outcomes {
-		byID[o.ProposalID] = o
-	}
-	if byID["P-too-many-removals"].Status != "lint_failed" || !strings.Contains(strings.Join(byID["P-too-many-removals"].LintIssues, ","), "max_removed_lines") {
-		t.Fatalf("expected max_removed_lines lint failure, got: %+v", byID["P-too-many-removals"])
-	}
-	if byID["P-task-types"].Status != "not_yet" || !strings.Contains(byID["P-task-types"].Reason, "distinct_task_types=1/2") {
-		t.Fatalf("expected not_yet due to distinct_task_types=1/2, got: %+v", byID["P-task-types"])
-	}
-
-	// Add a 3rd session with a 2nd distinct task_type ("debugging") -> would_apply!
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-task-types",
-			Kind:       "hit",
-			PatchRev:   1,
-			RootConvID: "c3",
-			TaskID:     "t3",
-			TaskType:   "debugging",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	r2, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, o := range r2.Outcomes {
-		if o.ProposalID == "P-task-types" && o.Status != "would_apply" {
-			t.Fatalf("expected would_apply once 2 distinct task types exist, got: %+v", o)
-		}
+	r2, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-valid-role",
+		Decision:   "approve",
+		ApplyWrite: true,
+		DryRun:     true,
+		Actor:      "alice-op",
+	})
+	if err != nil || r2.Status != "dry_run" || r2.Meta["would_status"] != "applied" {
+		t.Fatalf("expected valid 1-line addition to pass dry-run, got err=%v res=%+v", err, r2)
 	}
 }
 
@@ -234,7 +200,7 @@ func TestGroupBEvidencePatchRevMigrationAndReverify(t *testing.T) {
 	rootDir := filepath.Join(tmp, "root")
 	evoDir := filepath.Join(tmp, "evo")
 	_ = os.MkdirAll(rootDir, 0o755)
-	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 1\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 50\n---\n"), 0o644)
 	orig := "# Doc\n- a\n"
 	_ = os.WriteFile(filepath.Join(rootDir, "doc.md"), []byte(orig), 0o644)
 
@@ -276,12 +242,13 @@ func TestGroupBEvidencePatchRevMigrationAndReverify(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.Database.Path = dbPath
+	cfg.Governance.HumanActors = []string{"alice-op"}
 	cfg.ProposalStore.Dir = evoDir
 	cfg.WriteRoots = []config.RootConfig{{
 		ID:              "r1",
 		Path:            rootDir,
 		AccessMode:      "read_write",
-		PromotionPolicy: "quorum",
+		PromotionPolicy: "human_review",
 		PolicyFile:      "policy.md",
 	}}
 	eng, err := engine.Open(ctx, cfg)
@@ -327,14 +294,9 @@ func TestGroupBEvidencePatchRevMigrationAndReverify(t *testing.T) {
 	if err != nil || ev2.Status != "applied" || !strings.HasSuffix(ev2.EvidenceFile, "c1--t1--rev2--verified.md") {
 		t.Fatalf("expected rev2 re-verify to succeed with rev2 filename, got err=%v resp=%+v", err, ev2)
 	}
-
-	// Curator folds verified(rev1) -> failed(rev1) -> verified(rev2) => would_apply!
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true, SkipSync: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "would_apply" || res.Outcomes[0].VerifiedCurrentRev != 1 {
-		t.Fatalf("expected would_apply after rev2 re-verify, got: %+v", res.Outcomes)
+	evCat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-mig"})
+	if err != nil || len(evCat.Evidence) != 3 {
+		t.Fatalf("expected 3 evidence rows across rev1+rev2, got err=%v count=%d", err, len(evCat.Evidence))
 	}
 }
 
@@ -388,7 +350,7 @@ func TestGroupBMalformedMarkdownIsolationAndDiscussionRoundTrip(t *testing.T) {
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
 	cfg.ProposalStore.Dir = evoDir
-	cfg.WriteRoots = []config.RootConfig{{ID: "r1", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "quorum"}}
+	cfg.WriteRoots = []config.RootConfig{{ID: "r1", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "human_review"}}
 	eng, err := engine.Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -460,7 +422,7 @@ func TestGroupBStartupNoOpRootMoveSanitizeDriftAndEvidenceCap(t *testing.T) {
 		ID:              "r1",
 		Path:            rootA,
 		AccessMode:      "read_write",
-		PromotionPolicy: "quorum",
+		PromotionPolicy: "human_review",
 		PolicyFile:      "policy.md",
 	}}
 
@@ -601,13 +563,6 @@ func TestGroupBStartupNoOpRootMoveSanitizeDriftAndEvidenceCap(t *testing.T) {
 	_ = rawDB.Close()
 
 	eng2.SetClock(func() time.Time { return baseT.Add(1100 * time.Second) })
-	cur500, err := eng2.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true, SkipSync: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cur500.Outcomes) != 1 || cur500.Outcomes[0].Status != "contested" {
-		t.Fatalf("expected curator to see objection past 500 rows (contested), got: %+v", cur500.Outcomes)
-	}
 	evTop, err := eng2.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-col", Limit: 5})
 	if err != nil || len(evTop.Evidence) != 5 {
 		t.Fatalf("catalog evidence limit=5 failed: err=%v len=%d", err, len(evTop.Evidence))

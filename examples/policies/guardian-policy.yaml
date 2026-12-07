@@ -4,12 +4,10 @@
 
 risk_classes:
   tier1_doc:
-    quorum: 1
     max_diff_lines: 120
     max_added_lines: 100
     max_removed_lines: 40
   tier1_skill:
-    quorum: 1
     max_diff_lines: 150
     max_added_lines: 120
     max_removed_lines: 50

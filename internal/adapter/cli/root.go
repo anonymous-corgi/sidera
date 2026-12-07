@@ -488,8 +488,8 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().StringVar(&discRetireRootID, "retire-root", "", "Disable a non-config root_id (and mark its targets missing; requires authorized --actor)")
 	discoverCmd.Flags().StringVar(&discAccessMode, "access-mode", "scan_only", "Access mode: scan_only, write_target, read_write")
 	discoverCmd.Flags().StringVar(&discRole, "role", "reference", "Default role for newly registered roots")
-	discoverCmd.Flags().StringVar(&discPromoPolicy, "promotion-policy", "", "Promotion policy: human_review, pr_only, auto, read_only, quorum, guardian")
-	discoverCmd.Flags().StringVar(&discPolicyFile, "policy-file", "", "Declarative policy file path (YAML or Markdown frontmatter) for quorum/guardian roots")
+	discoverCmd.Flags().StringVar(&discPromoPolicy, "promotion-policy", "", "Promotion policy: human_review, pr_only, auto, read_only, guardian")
+	discoverCmd.Flags().StringVar(&discPolicyFile, "policy-file", "", "Declarative policy file path (YAML or Markdown frontmatter) for guardian roots")
 	discoverCmd.Flags().BoolVar(&discRecomputeRanks, "recompute-ranks", false, "Rebuild internal link graph, version families, and replay curation overlay")
 	discoverCmd.Flags().BoolVar(&discCheckDrift, "check-drift", false, "Check SHA-256 drift on indexed targets")
 	discoverCmd.Flags().BoolVar(&discUntracked, "untracked", false, "Include untracked files during --check-drift")
@@ -990,51 +990,6 @@ func NewRootCmd() *cobra.Command {
 	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution or revert note")
 	resolveCmd.Flags().StringVar(&resActor, "actor", "", "Resolver identity (required unless $SIDERA_ACTOR is set)")
 	rootCmd.AddCommand(resolveCmd)
-
-	// -----------------------------------------------------------------------
-	// curator run (thin CLI alias over Resolve(mode="settle_quorum"))
-	// -----------------------------------------------------------------------
-	curatorCmd := &cobra.Command{
-		Use:   "curator",
-		Short: "Deterministic quorum settlement commands (thin wrapper over Resolve)",
-	}
-	var curDryRun, curSkipSync bool
-	var curScope, curRootID, curActor string
-	curatorRunCmd := &cobra.Command{
-		Use:   "run",
-		Short: "Evaluate and settle open proposals for quorum roots (use --dry-run for shadow mode)",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, cfg, err := openEngine(cmd.Context())
-			if err != nil {
-				return err
-			}
-			defer eng.Close()
-
-			actor, err := resolveCLIActorChecked(cfg, curActor, "curator-cli", false)
-			if err != nil {
-				return err
-			}
-			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
-				Mode:     "settle_quorum",
-				Scope:    curScope,
-				RootID:   curRootID,
-				DryRun:   curDryRun,
-				SkipSync: curSkipSync,
-				Actor:    actor,
-			})
-			if err != nil {
-				return err
-			}
-			return printJSON(cmd, resp)
-		},
-	}
-	curatorRunCmd.Flags().BoolVar(&curDryRun, "dry-run", false, "Evaluate votes, lint, cooldowns, and patches without writing files")
-	curatorRunCmd.Flags().StringVar(&curScope, "scope", "", "Filter proposals by scope prefix")
-	curatorRunCmd.Flags().StringVar(&curRootID, "root-id", "", "Filter to a specific quorum root_id")
-	curatorRunCmd.Flags().BoolVar(&curSkipSync, "skip-sync", false, "Skip automatic Markdown proposal_store sync before settlement")
-	curatorRunCmd.Flags().StringVar(&curActor, "actor", "", "Curator actor identity (defaults to $SIDERA_ACTOR or curator-cli)")
-	curatorCmd.AddCommand(curatorRunCmd)
-	rootCmd.AddCommand(curatorCmd)
 
 	// -----------------------------------------------------------------------
 	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))

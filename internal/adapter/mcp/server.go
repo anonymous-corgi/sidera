@@ -17,7 +17,7 @@ Follow progressive disclosure:
 3. Call sidera_record to store lessons/facts using 4-way admission (ADD, REINFORCE, SUPERSEDE, NOOP), override feedback, pin/unpin, or archive/restore.
 4. Call sidera_discover to presaturate workspaces, index new files, check drift (including untracked files and manifest.json), sync Markdown proposal_store files into local SQLite, recompute links/families, or register external/self-managed task tables.
 5. Call sidera_reflect to pull read-only Maintenance diagnostics (mode="diagnose"), manage proposal-level 4-way admission (mode="propose"), record independent typed session evidence (mode="evidence"), or report target usage/accuracy feedback (mode="feedback").
-6. sidera_resolve executes governed proposal transitions for Human operators, Guardian maintenance agent sessions (promotion_policy="guardian"), or deterministic quorum settlement (mode="settle_quorum"). Also supports one-step rollback via decision="revert".`
+6. sidera_resolve executes governed single-proposal transitions for Human operators or Guardian maintenance agent sessions (promotion_policy="guardian"). Also supports one-step rollback via decision="revert".`
 
 // Options configures the thin MCP server adapter.
 type Options struct {
@@ -163,7 +163,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	if resolveEnabled {
 		mcp.AddTool(s, &mcp.Tool{
 			Name:        "sidera_resolve",
-			Description: "Governance execution gate for Human operators, Guardian maintenance agent sessions (promotion_policy=guardian), or deterministic quorum settlement (mode=settle_quorum, dry_run). Supports approve, reject, and one-step snapshot revert.",
+			Description: "Governance execution gate for Human operators and Guardian maintenance agent sessions (promotion_policy=guardian, dry_run). Supports approve, reject, and one-step snapshot revert.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ResolveRequest) (*mcp.CallToolResult, memory.ResolveResponse, error) {
 			if err := rejectHumanActor(in.Actor); err != nil {
 				return nil, memory.ResolveResponse{}, err

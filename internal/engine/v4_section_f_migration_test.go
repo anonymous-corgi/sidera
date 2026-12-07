@@ -133,7 +133,7 @@ func TestSectionFUpgradeBackupNeedsPresaturateAndVersionGuard(t *testing.T) {
 		Path:            rootDir,
 		AccessMode:      "read_write",
 		DefaultRole:     "knowledge",
-		PromotionPolicy: "quorum",
+		PromotionPolicy: "guardian",
 	}}
 
 	eng, err := engine.Open(ctx, cfg)
@@ -236,7 +236,7 @@ func TestSectionFConcurrentFirstOpenLegacyAndFresh(t *testing.T) {
 			Path:            rootDir,
 			AccessMode:      "read_write",
 			DefaultRole:     "knowledge",
-			PromotionPolicy: "quorum",
+			PromotionPolicy: "guardian",
 		}}
 
 		const n = 40

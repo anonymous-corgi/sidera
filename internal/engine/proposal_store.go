@@ -633,7 +633,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		return rep, nil
 	}
 
-	defaultRootID := e.defaultQuorumRootID(ctx)
+	defaultRootID := e.defaultWriteRootID(ctx)
 	fallbackNow := e.nowRFC3339()
 
 	// -----------------------------------------------------------------------
@@ -1163,7 +1163,7 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 		return memory.Proposal{}, fmt.Errorf("stat proposal %q: %w", propPath, statErr)
 	}
 
-	defaultRootID := e.defaultQuorumRootID(ctx)
+	defaultRootID := e.defaultWriteRootID(ctx)
 	fallbackNow := e.nowRFC3339()
 
 	p, perr := parseProposalMarkdown(propPath, defaultRootID, fallbackNow)
@@ -1291,7 +1291,7 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 		return fmt.Errorf("stat proposal %q: %w", propPath, statErr)
 	}
 
-	defaultRootID := e.defaultQuorumRootID(ctx)
+	defaultRootID := e.defaultWriteRootID(ctx)
 	fallbackNow := e.nowRFC3339()
 
 	p, perr := parseProposalMarkdown(propPath, defaultRootID, fallbackNow)
@@ -1493,11 +1493,11 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	return nil
 }
 
-func (e *CoreEngine) defaultQuorumRootID(ctx context.Context) string {
+func (e *CoreEngine) defaultWriteRootID(ctx context.Context) string {
 	var id string
 	_ = e.handles.RO.QueryRowContext(ctx, `
 		SELECT root_id FROM knowledge_roots
-		WHERE status = 'active' AND promotion_policy IN ('guardian', 'quorum')
+		WHERE status = 'active' AND promotion_policy = 'guardian'
 		ORDER BY root_id ASC LIMIT 1`).Scan(&id)
 	if id != "" {
 		return id

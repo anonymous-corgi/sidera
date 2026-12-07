@@ -20,7 +20,8 @@ func openSecondHostEngine(t *testing.T, rootDir, storeDir string) *engine.CoreEn
 	t.Helper()
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(t.TempDir(), "host_b.db")
-	cfg.Lifecycle.QuorumLiveApply = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
 	cfg.ProposalStore.Dir = storeDir
 	cfg.ProposalStore.ManifestPath = filepath.Join(storeDir, "manifest.json")
 	cfg.WriteRoots = []config.RootConfig{
@@ -29,7 +30,7 @@ func openSecondHostEngine(t *testing.T, rootDir, storeDir string) *engine.CoreEn
 			Path:            rootDir,
 			AccessMode:      "read_write",
 			DefaultRole:     "knowledge",
-			PromotionPolicy: "quorum",
+			PromotionPolicy: "human_review",
 			PolicyFile:      "policy.yaml",
 			ExcludePaths:    []string{"policy.yaml"},
 		},
@@ -45,14 +46,12 @@ func openSecondHostEngine(t *testing.T, rootDir, storeDir string) *engine.CoreEn
 func TestIssue31And32_PatchSHASingleProposalPreReadAndCASWriteBack(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 100
 `
-	engA, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	engA, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	engB := openSecondHostEngine(t, rootDir, storeDir)
 
 	target := filepath.Join(rootDir, "shared.md")
@@ -168,26 +167,8 @@ risk_classes:
 		t.Fatalf("expected host C supersede to advance to rev 3, got %d", supB.Proposal.PatchRev)
 	}
 
-	// #31: Verify mismatched patch_sha at same patch_rev is ignored by curator!
-	// Write an evidence file claiming patch_rev=3 but with a DIFFERENT patch_sha.
-	evDir := filepath.Join(storeDir, "evidence", "P-shared")
-	if err := os.MkdirAll(evDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mismatchEv := "---\nproposal_id: P-shared\nkind: hit\npatch_rev: 3\npatch_sha: 0000000000000000000000000000000000000000000000000000000000000000\nroot_conv_id: c-bad\ntask_id: t-bad\ncreated: 2026-12-01T00:00:00Z\n---\nmismatch\n"
-	if err := os.WriteFile(filepath.Join(evDir, "c-bad--t-bad--rev3--hit.md"), []byte(mismatchEv), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	resCur, err := engA.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Note: rev 2's verified vote counts as a positive vote (hit) across revs, wait:
-	// let's check specifically with require_verified: 1 or a fresh proposal with ONLY the mismatched patch_sha evidence!
-	_ = resCur
-
-	// Dedicated patch_sha mismatch check on a clean proposal:
-	p2Resp, err := engA.Reflect(ctx, memory.ReflectRequest{
+	// #32: CAS write-back prevents a stale DB (skip_sync) from overwriting higher rev on disk!
+	if _, err := engA.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
 			ProposalID: "P-sha-only",
@@ -199,32 +180,9 @@ risk_classes:
 			Summary:    "sha guard",
 			Patch:      patch1,
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	evDir2 := filepath.Join(storeDir, "evidence", "P-sha-only")
-	if err := os.MkdirAll(evDir2, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	badEv2 := "---\nproposal_id: P-sha-only\nkind: verified\npatch_rev: 1\npatch_sha: deadbeef\nroot_conv_id: c1\ntask_id: t1\ncreated: 2026-12-01T00:00:00Z\n---\nwrong sha\n"
-	if err := os.WriteFile(filepath.Join(evDir2, "c1--t1--rev1--verified.md"), []byte(badEv2), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	resSha, err := engA.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, o := range resSha.Outcomes {
-		if o.ProposalID == p2Resp.Proposal.ProposalID {
-			if o.Status != "not_yet" || o.NetVotes != 0 {
-				t.Fatalf("expected mismatched patch_sha evidence to be ignored (not_yet, 0 votes), got %+v", o)
-			}
-		}
-	}
-
-	// #32: CAS write-back prevents a stale DB (skip_sync) from overwriting higher rev on disk!
-	// Advance P-sha-only on disk to rev 2 while engA DB still has rev 1, then try reject with SkipSync=true.
 	pFile := filepath.Join(storeDir, "proposals", "P-sha-only.md")
 	rawP, _ := os.ReadFile(pFile)
 	higherRev := strings.Replace(string(rawP), "patch_rev: 1", "patch_rev: 2", 1)
@@ -235,6 +193,7 @@ risk_classes:
 		ProposalID: "P-sha-only",
 		Decision:   "reject",
 		SkipSync:   true,
+		Actor:      "alice-op",
 	}); err == nil || !strings.Contains(err.Error(), "disk patch_rev 2 > local patch_rev 1") {
 		t.Fatalf("expected CAS write-back refusal when disk patch_rev > local patch_rev, got %v", err)
 	}
@@ -247,14 +206,12 @@ risk_classes:
 func TestIssue34_DriftDetectsAppliedElsewhereAndRefreshesHash(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 100
 `
-	engA, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	engA, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	engB := openSecondHostEngine(t, rootDir, storeDir)
 
 	target := filepath.Join(rootDir, "guide.md")
@@ -291,6 +248,7 @@ risk_classes:
 		ProposalID: pB.Proposal.ProposalID,
 		Decision:   "approve",
 		ApplyWrite: true,
+		Actor:      "alice-op",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -319,14 +277,12 @@ risk_classes:
 func TestIssue35And36_MonotonicRevertStatusAndAppliedUnsyncedRetry(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 100
 `
-	eng, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "m.md")
 	orig := []byte("a\nb\n")
 	if err := os.WriteFile(target, orig, 0o644); err != nil {
@@ -350,17 +306,6 @@ risk_classes:
 		t.Fatal(err)
 	}
 	pid := pResp.Proposal.ProposalID
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: pid,
-			Kind:       "hit",
-			RootConvID: "c1",
-			TaskID:     "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	// #36: Make proposals/ dir read-only so Markdown write-back fails AFTER live apply commits!
 	propDir := filepath.Join(storeDir, "proposals")
@@ -369,18 +314,20 @@ risk_classes:
 	}
 	defer func() { _ = os.Chmod(propDir, 0o755) }()
 
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
-	if err != nil {
-		t.Fatal(err)
+	res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pid,
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
+	})
+	if err != nil || res.Status != "applied_unsynced" {
+		t.Fatalf("expected status=applied_unsynced when Markdown write-back fails after live apply commit, got err=%v res=%+v", err, res)
 	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "applied_unsynced" || len(res.AffectedIDs) != 1 || res.AffectedIDs[0] != pid {
-		t.Fatalf("expected applied_unsynced with pid in AffectedIDs, got outcomes=%+v affected=%v", res.Outcomes, res.AffectedIDs)
-	}
-	// Restore writability and run curator again -> should retry writing status: applied to Markdown!
+	// Restore writability and run sync_proposals -> should retry writing status: applied to Markdown (#106)!
 	if err := os.Chmod(propDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"}); err != nil {
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
 		t.Fatal(err)
 	}
 	propFile := filepath.Join(propDir, pid+".md")
@@ -393,7 +340,7 @@ risk_classes:
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pid,
 		Decision:   "revert",
-		Actor:      "human",
+		Actor:      "alice-op",
 	}); err != nil {
 		t.Fatalf("revert: %v", err)
 	}
@@ -409,149 +356,15 @@ risk_classes:
 	}
 }
 
-func TestIssue37And38_ClearContestedAndDryRunOverlay(t *testing.T) {
-	ctx := context.Background()
-	policy := `
-rolling_window_days: 30
-objection_timeout_days: 7
-max_diff_lines_default: 200
-risk_classes:
-  fact:
-    quorum: 2
-    require_verified: 0
-    cooldown_days: 14
-  fast:
-    quorum: 1
-    require_verified: 0
-`
-	eng, rootDir, storeDir, _ := setupRound2QuorumEnv(t, policy)
-	baseTime := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
-	eng.SetClock(func() time.Time { return baseTime })
-
-	// #37: Contested clears to pending once objection ages past objection_timeout_days.
-	f1 := filepath.Join(rootDir, "c.md")
-	orig1 := []byte("one\ntwo\n")
-	if err := os.WriteFile(f1, orig1, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	p1, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			Decision:  "ADD",
-			Kind:      "file_patch",
-			RiskClass: "fact",
-			TargetRef: "kb:c.md",
-			BaseSHA:   sha256Str(orig1),
-			Summary:   "test contested clear",
-			Patch:     "--- a/c.md\n+++ b/c.md\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID:    p1.Proposal.ProposalID,
-			Kind:          "objection",
-			ObjectionType: "wrong",
-			RootConvID:    "c1",
-			TaskID:        "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	r1, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r1.Outcomes) != 1 || r1.Outcomes[0].Status != "contested" {
-		t.Fatalf("expected contested, got %+v", r1.Outcomes)
-	}
-	// Advance clock 10 days (> 7d timeout).
-	eng.SetClock(func() time.Time { return baseTime.AddDate(0, 0, 10) })
-	r2, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r2.Outcomes) != 1 || r2.Outcomes[0].Status != "not_yet" {
-		t.Fatalf("expected not_yet after objection timeout, got %+v", r2.Outcomes)
-	}
-	cat, _ := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
-	if cat.Proposals[0].Status != "pending" {
-		t.Fatalf("expected contested status to be cleared to pending, got %q", cat.Proposals[0].Status)
-	}
-	mdRaw, _ := os.ReadFile(filepath.Join(storeDir, "proposals", p1.Proposal.ProposalID+".md"))
-	if !strings.Contains(string(mdRaw), "status: pending") {
-		t.Fatalf("expected Markdown status: pending after contested clear, got:\n%s", string(mdRaw))
-	}
-
-	// #38: Dry run with two proposals targeting the same file sees simulated conflict (needs_rebase + same_target_as).
-	f2 := filepath.Join(rootDir, "same.md")
-	orig2 := []byte("head\nline-x\ntail\n")
-	if err := os.WriteFile(f2, orig2, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	pa, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			Decision:  "ADD",
-			Kind:      "file_patch",
-			RiskClass: "fast",
-			TargetRef: "kb:same.md",
-			BaseSHA:   sha256Str(orig2),
-			Summary:   "edit A",
-			Patch:     "--- a/same.md\n+++ b/same.md\n@@ -1,3 +1,3 @@\n head\n-line-x\n+line-A\n tail\n",
-			Evidence:  &memory.EvidenceInput{RootConvID: "ca", TaskID: "ta"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pb, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			Decision:  "ADD",
-			Kind:      "file_patch",
-			RiskClass: "fast",
-			TargetRef: "kb:same.md",
-			BaseSHA:   sha256Str(orig2),
-			Summary:   "edit B conflicting",
-			Patch:     "--- a/same.md\n+++ b/same.md\n@@ -1,3 +1,3 @@\n head\n-line-x\n+line-B\n tail\n",
-			Evidence:  &memory.EvidenceInput{RootConvID: "cb", TaskID: "tb"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dry, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]memory.CuratorOutcome{}
-	for _, o := range dry.Outcomes {
-		byID[o.ProposalID] = o
-	}
-	if byID[pa.Proposal.ProposalID].Status != "would_apply" {
-		t.Fatalf("expected first proposal would_apply, got %+v", byID[pa.Proposal.ProposalID])
-	}
-	if byID[pb.Proposal.ProposalID].Status != "contested" || !strings.Contains(strings.Join(byID[pb.Proposal.ProposalID].Hints, ","), "same_target_as:"+pa.Proposal.ProposalID) {
-		t.Fatalf("expected second conflicting proposal to be contested with same_target_as hint in dry-run, got %+v", byID[pb.Proposal.ProposalID])
-	}
-}
-
 func TestIssue40To46_PathCanonScopePrefixEvidenceValidationConfigRootAndDrift(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
-    cooldown_days: 30
+    max_diff_lines: 100
 `
-	eng, rootDir, storeDir, dbPath := setupRound2QuorumEnv(t, policy)
+	eng, rootDir, storeDir, dbPath := setupRound2PolicyEnv(t, policy)
 	if err := os.MkdirAll(filepath.Join(rootDir, "roles", "eng"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -567,7 +380,7 @@ risk_classes:
 		t.Fatal(err)
 	}
 
-	// #40: Unclean target_ref ("kb:roles/./eng//ROLE.md") is canonicalized -> cooldown applies to clean path!
+	// #40: Unclean target_ref ("kb:roles/./eng//ROLE.md") is canonicalized!
 	p1, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
@@ -611,56 +424,6 @@ risk_classes:
 		t.Fatalf("invalid nested evidence must not create proposal file on disk")
 	}
 
-	// Apply p1 live, then propose a second patch using unclean path -> MUST hit cooldown!
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"}); err != nil {
-		t.Fatal(err)
-	}
-	p2, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			Decision:  "ADD",
-			Kind:      "file_patch",
-			RiskClass: "fact",
-			TargetRef: "kb:roles//eng/./ROLE.md",
-			BaseSHA:   sha256Str([]byte("eng1\neng2-v1\n")),
-			Summary:   "second edit inside cooldown",
-			Patch:     "--- a/roles/eng/ROLE.md\n+++ b/roles/eng/ROLE.md\n@@ -1,2 +1,2 @@\n eng1\n-eng2-v1\n+eng2-v2\n",
-			Evidence:  &memory.EvidenceInput{RootConvID: "c2", TaskID: "t2"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// #41: Add a proposal in sibling scope path:roles/engineering -> curator --scope path:roles/eng MUST NOT settle it!
-	pEngg, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			Decision:  "ADD",
-			Kind:      "file_patch",
-			RiskClass: "fact",
-			TargetRef: "kb:roles/engineering/ROLE.md",
-			BaseSHA:   sha256Str([]byte("engg1\nengg2\n")),
-			Summary:   "sibling scope",
-			Patch:     "--- a/roles/engineering/ROLE.md\n+++ b/roles/engineering/ROLE.md\n@@ -1,2 +1,2 @@\n engg1\n-engg2\n+engg2-v1\n",
-			Evidence:  &memory.EvidenceInput{RootConvID: "c3", TaskID: "t3"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resScoped, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", Scope: "path:roles/eng"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, o := range resScoped.Outcomes {
-		if o.ProposalID == pEngg.Proposal.ProposalID {
-			t.Fatalf("#41: scope path:roles/eng MUST NOT match sibling path:roles/engineering!")
-		}
-		if o.ProposalID == p2.Proposal.ProposalID && o.Status != "cooldown" {
-			t.Fatalf("#40: expected cooldown on canonicalized path, got %+v", o)
-		}
-	}
-
 	// #43: Unknown root_id rejected at proposeAdd!
 	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
@@ -696,23 +459,18 @@ risk_classes:
 		t.Fatalf("#44: expected conflict error when renaming root_id for same abs_path")
 	}
 
-	// #44: Proposal with unknown root_id synced from disk emits skipped outcome in curator!
+	// #44: Proposal with unknown root_id synced from disk fails cleanly on Resolve!
 	unknownProp := "---\nid: P-unknown-root\nkind: modify\nrisk_class: fact\ntarget_ref: ghost_root:x.md\nstatus: pending\n---\n\n## Problem\nghost\n\n## Patch (rev 1)\n\n```diff\n--- a/x.md\n+++ b/x.md\n@@ -1,1 +1,1 @@\n-a\n+b\n```\n"
 	if err := os.WriteFile(filepath.Join(storeDir, "proposals", "P-unknown-root.md"), []byte(unknownProp), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	curUnk, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundSkipped := false
-	for _, o := range curUnk.Outcomes {
-		if o.ProposalID == "P-unknown-root" && o.Status == "skipped" && strings.Contains(o.Reason, "unknown root_id") {
-			foundSkipped = true
-		}
-	}
-	if !foundSkipped {
-		t.Fatalf("#44: expected skipped outcome for unknown root_id, got %+v", curUnk.Outcomes)
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-unknown-root",
+		Decision:   "approve",
+		DryRun:     true,
+		Actor:      "alice-op",
+	}); err == nil {
+		t.Fatalf("#44: expected error resolving proposal targeting unknown root_id")
 	}
 
 	// #45 & #46: Presaturate, write full manifest, then test filtered check_drift doesn't clobber manifest
@@ -790,7 +548,7 @@ risk_classes:
 
 func TestIssue47To53_MemoryCoreAndNonPatchProposals(t *testing.T) {
 	ctx := context.Background()
-	eng, _, storeDir, _ := setupRound2QuorumEnv(t, "")
+	eng, _, storeDir, _ := setupRound2PolicyEnv(t, "")
 	baseTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	eng.SetClock(func() time.Time { return baseTime })
 

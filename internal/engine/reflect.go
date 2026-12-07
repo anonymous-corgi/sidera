@@ -1566,7 +1566,7 @@ func (e *CoreEngine) reflectPropose(ctx context.Context, req memory.ReflectReque
 	}
 	if d.TargetRef == "" && d.TargetPath != "" {
 		d.TargetPath = cleanRelPath(d.TargetPath)
-		if rootID := e.defaultQuorumRootID(ctx); rootID != "" {
+		if rootID := e.defaultWriteRootID(ctx); rootID != "" {
 			d.TargetRef = rootID + ":" + d.TargetPath
 		} else {
 			d.TargetRef = d.TargetPath
@@ -1783,7 +1783,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		if xerr := e.checkRootWriteExclusion(*targetRoot, targetRelPath, resolvedRel, confined, hasSymlink, targetRoot.PromotionPolicy == "guardian", rejectSymlink); xerr != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 		}
-		if targetRoot.PromotionPolicy == "quorum" || targetRoot.PromotionPolicy == "guardian" || targetRoot.PolicyFile != "" {
+		if targetRoot.PromotionPolicy == "guardian" || targetRoot.PolicyFile != "" {
 			pol, perr := LoadQuorumPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
 			if perr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", targetRoot.RootID, perr)
@@ -2082,7 +2082,7 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		riskClass = oldProp.RiskClass
 	}
 	// #58 & #108 & #104a/b: Run full confinement, symlink, exclusion, overlapping-root,
-	// and policy checks on BOTH guardian and quorum roots during SUPERSEDE!
+	// and policy checks on guardian and policy-backed roots during SUPERSEDE!
 	if rootID, rel, ok := splitTargetRef(oldProp); ok && (oldProp.Kind == "file_patch" || oldProp.Kind == "promote_to_target") {
 		r, rerr := e.getRootByID(ctx, rootID)
 		if rerr != nil {
@@ -2102,7 +2102,7 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		if xerr := e.checkRootWriteExclusion(r, rel, resolvedRel, confined, hasSymlink, r.PromotionPolicy == "guardian", rejectSymlink); xerr != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 		}
-		if r.PromotionPolicy == "quorum" || r.PromotionPolicy == "guardian" || r.PolicyFile != "" {
+		if r.PromotionPolicy == "guardian" || r.PolicyFile != "" {
 			pol, perr := LoadQuorumPolicy(r.AbsPath, r.PolicyFile)
 			if perr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", r.RootID, perr)

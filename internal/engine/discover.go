@@ -35,7 +35,7 @@ var (
 	indexableExts   = map[string]bool{".md": true, ".mdx": true, ".txt": true, ".rst": true, ".yaml": true, ".yml": true, ".toml": true, ".json": true}
 	validAccessMode = map[string]bool{"scan_only": true, "write_target": true, "read_write": true}
 	validRoles      = map[string]bool{"skill": true, "rule": true, "knowledge": true, "memory": true, "domain": true, "reference": true, "custom": true}
-	validPolicies   = map[string]bool{"human_review": true, "pr_only": true, "auto": true, "read_only": true, "quorum": true, "guardian": true}
+	validPolicies   = map[string]bool{"human_review": true, "pr_only": true, "auto": true, "read_only": true, "guardian": true}
 	validSourceKind = map[string]bool{"sqlite": true, "n8n_table": true, "csv": true, "json": true, "markdown_table": true, "http_api": true, "custom": true}
 )
 
@@ -93,7 +93,7 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 			return memory.DiscoverResponse{}, err
 		}
 		// #106: Retry lagging Markdown write-backs for already-committed terminal
-		// proposals automatically without requiring curator run / quorum_live_apply.
+		// proposals automatically during sync_proposals.
 		repaired := 0
 		if len(rep.NeedsWriteBack) > 0 {
 			var wbWarn []string
@@ -162,8 +162,11 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 			policy = "human_review"
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(policy), "quorum") {
+		return memory.RootEntry{}, fmt.Errorf("%w: promotion_policy \"quorum\" has been retired; choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput)
+	}
 	if !validPolicies[policy] {
-		return memory.RootEntry{}, fmt.Errorf("invalid promotion_policy %q", policy)
+		return memory.RootEntry{}, fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, policy)
 	}
 
 	policyFile := strings.TrimSpace(spec.PolicyFile)
@@ -977,8 +980,14 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	if req.Role != "" && !validRoles[strings.ToLower(strings.TrimSpace(req.Role))] {
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid role %q", memory.ErrInvalidInput, req.Role)
 	}
-	if req.PromotionPolicy != "" && !validPolicies[strings.ToLower(strings.TrimSpace(req.PromotionPolicy))] {
-		return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, req.PromotionPolicy)
+	if req.PromotionPolicy != "" {
+		pp := strings.ToLower(strings.TrimSpace(req.PromotionPolicy))
+		if pp == "quorum" {
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: promotion_policy \"quorum\" has been retired; choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput)
+		}
+		if !validPolicies[pp] {
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, req.PromotionPolicy)
+		}
 	}
 
 	root, err := e.getRootByID(ctx, req.RootID)

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/engine"
@@ -39,21 +38,22 @@ func TestGroupADeleteSafety(t *testing.T) {
 		t.Fatalf("expected full delete to succeed, got del=%v err=%v", del, err)
 	}
 
-	// 4. Delete with no patch and no base_sha fails lint in curator.
+	// 4. Delete with no patch and no base_sha fails lint on approve.
 	ctx := context.Background()
 	tmp := t.TempDir()
 	rootDir := filepath.Join(tmp, "root")
 	_ = os.MkdirAll(rootDir, 0o755)
-	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  delete:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  delete:\n    max_diff_lines: 50\n---\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(rootDir, "old.md"), []byte(orig), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
 	cfg.WriteRoots = []config.RootConfig{{
 		ID:              "r1",
 		Path:            rootDir,
 		AccessMode:      "read_write",
-		PromotionPolicy: "quorum",
+		PromotionPolicy: "human_review",
 		PolicyFile:      "policy.md",
 	}}
 	eng, err := engine.Open(ctx, cfg)
@@ -76,12 +76,14 @@ func TestGroupADeleteSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "lint_failed" {
-		t.Fatalf("expected lint_failed for patchless delete without base_sha, got: %+v", res.Outcomes)
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-del-no-sha",
+		Decision:   "approve",
+		ApplyWrite: true,
+		DryRun:     true,
+		Actor:      "alice-op",
+	}); err == nil || !strings.Contains(err.Error(), "missing_base_sha") {
+		t.Fatalf("expected missing_base_sha refusal for patchless delete without base_sha, got: %v", err)
 	}
 }
 
@@ -219,12 +221,13 @@ func TestGroupAEOLNewlineAndCanonicalTrailingBlank(t *testing.T) {
 	makeCfg := func(dbName string) config.Config {
 		cfg := config.Default()
 		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.Governance.HumanActors = []string{"alice-op"}
 		cfg.ProposalStore.Dir = evoDir
 		cfg.WriteRoots = []config.RootConfig{{
 			ID:              "r1",
 			Path:            rootDir,
 			AccessMode:      "read_write",
-			PromotionPolicy: "quorum",
+			PromotionPolicy: "human_review",
 			PolicyFile:      "policy.md",
 		}}
 		return cfg
@@ -249,33 +252,24 @@ func TestGroupAEOLNewlineAndCanonicalTrailingBlank(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("propose trailing blank patch: %v", err)
 	}
-	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-trailing-blank",
-			Kind:       "hit",
-			PatchRev:   1,
-			RootConvID: "c1",
-			TaskID:     "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	_ = eng1.Close()
 
-	// Rebuild from Markdown into fresh DB and settle dry-run.
+	// Rebuild from Markdown into fresh DB and dry-run approve.
 	eng2, err := engine.Open(ctx, makeCfg("db2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer eng2.Close()
 
-	res, err := eng2.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "would_apply" {
-		t.Fatalf("expected would_apply after trailing blank round-trip, got: %+v", res.Outcomes)
+	res, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-trailing-blank",
+		Decision:   "approve",
+		ApplyWrite: true,
+		DryRun:     true,
+		Actor:      "alice-op",
+	})
+	if err != nil || res.Status != "dry_run" || res.Meta["would_status"] != "applied" {
+		t.Fatalf("expected dry_run would_status=applied after trailing blank round-trip, got err=%v res=%+v", err, res)
 	}
 }
 
@@ -286,17 +280,18 @@ func TestGroupADiffTargetPathMismatch(t *testing.T) {
 	evoDir := filepath.Join(tmp, "evo")
 	_ = os.MkdirAll(rootDir, 0o755)
 	_ = os.MkdirAll(filepath.Join(evoDir, "proposals"), 0o755)
-	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 50\n---\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(rootDir, "target.md"), []byte("# Doc\nline\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
 	cfg.ProposalStore.Dir = evoDir
 	cfg.WriteRoots = []config.RootConfig{{
 		ID:              "r1",
 		Path:            rootDir,
 		AccessMode:      "read_write",
-		PromotionPolicy: "quorum",
+		PromotionPolicy: "human_review",
 		PolicyFile:      "policy.md",
 	}}
 	eng, err := engine.Open(ctx, cfg)
@@ -322,17 +317,19 @@ func TestGroupADiffTargetPathMismatch(t *testing.T) {
 		t.Fatalf("expected path_mismatch at propose, got: %v", err)
 	}
 
-	// 2. Hand-authored Markdown proposal with mismatched header surfaces as lint_failed in curator.
+	// 2. Hand-authored Markdown proposal with mismatched header is rejected on approve!
 	badMD := "---\nid: P-hand-mismatch\nkind: modify\nrisk_class: fact_fix\ntarget_ref: r1:target.md\ntarget_path: target.md\npatch_rev: 1\nstatus: pending\ncreated: 2026-11-29T12:00:00Z\n---\n\n## Problem\n\nMismatch.\n\n## Patch (rev 1)\n\n```diff\n" + wrongPathPatch + "```\n\n## Discussion\n"
 	if err := os.WriteFile(filepath.Join(evoDir, "proposals", "P-hand-mismatch.md"), []byte(badMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "lint_failed" || !strings.Contains(strings.Join(res.Outcomes[0].LintIssues, ","), "path_mismatch") {
-		t.Fatalf("expected lint_failed with path_mismatch, got: %+v", res.Outcomes)
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-hand-mismatch",
+		Decision:   "approve",
+		ApplyWrite: true,
+		DryRun:     true,
+		Actor:      "alice-op",
+	}); err == nil || !strings.Contains(err.Error(), "path_mismatch") {
+		t.Fatalf("expected path_mismatch refusal on hand-authored proposal, got: %v", err)
 	}
 }
 
@@ -342,7 +339,7 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 	rootDir := filepath.Join(tmp, "root")
 	evoDir := filepath.Join(tmp, "evo")
 	_ = os.MkdirAll(rootDir, 0o755)
-	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 50\n---\n"), 0o644)
 	orig := "# Doc\n- v1\n"
 	targetPath := filepath.Join(rootDir, "doc.md")
 	_ = os.WriteFile(targetPath, []byte(orig), 0o644)
@@ -350,13 +347,13 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 	makeCfg := func(dbName string) config.Config {
 		cfg := config.Default()
 		cfg.Database.Path = filepath.Join(tmp, dbName)
-		cfg.Lifecycle.QuorumLiveApply = true
+		cfg.Governance.HumanActors = []string{"alice-op"}
 		cfg.ProposalStore.Dir = evoDir
 		cfg.WriteRoots = []config.RootConfig{{
 			ID:              "r1",
 			Path:            rootDir,
 			AccessMode:      "read_write",
-			PromotionPolicy: "quorum",
+			PromotionPolicy: "human_review",
 			PolicyFile:      "policy.md",
 		}}
 		return cfg
@@ -381,26 +378,19 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-rev-safe",
-			Kind:       "hit",
-			PatchRev:   1,
-			RootConvID: "c1",
-			TaskID:     "t1",
-		},
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-rev-safe",
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
 	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: false}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Simulate manual edit AFTER apply -> revert without Force MUST fail!
 	laterEdit := "# Doc\n- v2\n- manual follow-up\n"
 	_ = os.WriteFile(targetPath, []byte(laterEdit), 0o644)
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rev-safe", Decision: "revert"}); err == nil {
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rev-safe", Decision: "revert", Actor: "alice-op"}); err == nil {
 		t.Fatalf("expected revert to refuse when file changed after apply")
 	}
 	// Verify file was NOT overwritten.
@@ -409,7 +399,7 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 	}
 
 	// Revert WITH Force succeeds and saves a pre-revert safety snapshot mirror.
-	revResp, err := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rev-safe", Decision: "revert", Force: true, Reason: "force rollback"})
+	revResp, err := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rev-safe", Decision: "revert", Force: true, Reason: "force rollback", Actor: "alice-op"})
 	if err != nil {
 		t.Fatalf("force revert failed: %v", err)
 	}
@@ -435,7 +425,7 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 	}
 
 	// Second revert without Force must refuse because status is now 'reverted'.
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rev-safe", Decision: "revert"}); err == nil {
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rev-safe", Decision: "revert", Actor: "alice-op"}); err == nil {
 		t.Fatalf("expected revert to refuse when status is already reverted")
 	}
 	_ = eng.Close()
@@ -461,19 +451,12 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := engA.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-rebuild-rev",
-			Kind:       "hit",
-			PatchRev:   1,
-			RootConvID: "c2",
-			TaskID:     "t2",
-		},
+	if _, err := engA.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-rebuild-rev",
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
 	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := engA.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: false}); err != nil {
 		t.Fatal(err)
 	}
 	_ = engA.Close()
@@ -484,25 +467,24 @@ func TestGroupARevertSafetyAndRebuildMarkdownSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer engB.Close()
-	if _, err := engB.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rebuild-rev", Decision: "revert", Reason: "rollback after db drop"}); err != nil {
+	if _, err := engB.Resolve(ctx, memory.ResolveRequest{ProposalID: "P-rebuild-rev", Decision: "revert", Reason: "rollback after db drop", Actor: "alice-op"}); err != nil {
 		t.Fatalf("revert after DB rebuild failed: %v", err)
 	}
 	mdBytes, _ := os.ReadFile(filepath.Join(evoDir, "proposals", "P-rebuild-rev.md"))
 	if !strings.Contains(string(mdBytes), "status: reverted") {
 		t.Fatalf("expected P-rebuild-rev.md updated to status: reverted, got:\n%s", string(mdBytes))
 	}
-	// Sync again and verify it stays reverted and does NOT re-apply!
+	// Sync again and verify it stays reverted and cannot be re-applied!
 	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
 		t.Fatal(err)
 	}
-	curRes, err := engB.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: false})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, o := range curRes.Outcomes {
-		if o.ProposalID == "P-rebuild-rev" {
-			t.Fatalf("reverted proposal unexpectedly re-evaluated after sync: %+v", o)
-		}
+	if _, err := engB.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-rebuild-rev",
+		Decision:   "approve",
+		ApplyWrite: true,
+		Actor:      "alice-op",
+	}); err == nil {
+		t.Fatalf("reverted proposal unexpectedly re-applied after sync")
 	}
 }
 
@@ -512,19 +494,19 @@ func TestGroupAConcurrencyNonDowngradeAndTransientIO(t *testing.T) {
 	rootDir := filepath.Join(tmp, "root")
 	evoDir := filepath.Join(tmp, "evo")
 	_ = os.MkdirAll(rootDir, 0o755)
-	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 50\n---\n"), 0o644)
 	orig := "# Doc\n- a\n"
 	_ = os.WriteFile(filepath.Join(rootDir, "doc.md"), []byte(orig), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
-	cfg.Lifecycle.QuorumLiveApply = true
+	cfg.Governance.HumanActors = []string{"alice-op"}
 	cfg.ProposalStore.Dir = evoDir
 	cfg.WriteRoots = []config.RootConfig{{
 		ID:              "r1",
 		Path:            rootDir,
 		AccessMode:      "read_write",
-		PromotionPolicy: "quorum",
+		PromotionPolicy: "human_review",
 		PolicyFile:      "policy.md",
 	}}
 	eng, err := engine.Open(ctx, cfg)
@@ -542,7 +524,7 @@ func TestGroupAConcurrencyNonDowngradeAndTransientIO(t *testing.T) {
 			Scope:      "docs",
 			TargetRef:  "r1:doc.md",
 			BaseSHA:    shaHex(orig),
-			Summary:    "concurrent settle",
+			Summary:    "concurrent apply",
 			Patch:      "--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,2 @@\n # Doc\n-- a\n+- b\n",
 		},
 	}); err != nil {
@@ -561,7 +543,7 @@ func TestGroupAConcurrencyNonDowngradeAndTransientIO(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Overlapping curator runs serialize via flock and apply exactly once.
+	// 1. Overlapping approve --apply-write calls serialize via flock and apply exactly once.
 	var wg sync.WaitGroup
 	var appliedCount int
 	var mu sync.Mutex
@@ -569,14 +551,17 @@ func TestGroupAConcurrencyNonDowngradeAndTransientIO(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: false})
-			if err != nil {
-				t.Errorf("concurrent settle err: %v", err)
-				return
+			r, err := eng.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-conc",
+				Decision:   "approve",
+				ApplyWrite: true,
+				Actor:      "alice-op",
+			})
+			if err == nil && r.Status == "applied" {
+				mu.Lock()
+				appliedCount++
+				mu.Unlock()
 			}
-			mu.Lock()
-			appliedCount += len(r.AffectedIDs)
-			mu.Unlock()
 		}()
 	}
 	wg.Wait()
@@ -619,57 +604,5 @@ func TestGroupAConcurrencyNonDowngradeAndTransientIO(t *testing.T) {
 			t.Fatalf("expected evidence preserved after transient I/O error, got err=%v count=%d", err, len(evCat.Evidence))
 		}
 		_ = os.Chmod(evSub, 0o755)
-	}
-}
-
-func TestGroupATimestampTimezoneAndFractionalOrdering(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	rootDir := filepath.Join(tmp, "root")
-	evoDir := filepath.Join(tmp, "evo")
-	_ = os.MkdirAll(rootDir, 0o755)
-	_ = os.MkdirAll(filepath.Join(evoDir, "proposals"), 0o755)
-	_ = os.MkdirAll(filepath.Join(evoDir, "evidence", "P-tz"), 0o755)
-	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 1\n---\n"), 0o644)
-	orig := "# Doc\n- a\n"
-	_ = os.WriteFile(filepath.Join(rootDir, "doc.md"), []byte(orig), 0o644)
-
-	propMD := "---\nid: P-tz\nkind: modify\nrisk_class: fact_fix\ntarget_ref: r1:doc.md\ntarget_path: doc.md\nbase_sha: " + shaHex(orig) + "\npatch_rev: 1\nstatus: pending\ncreated: 2026-11-29T10:00:00-08:00\n---\n\n## Problem\n\nTZ test.\n\n## Patch (rev 1)\n\n```diff\n--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,2 @@\n # Doc\n-- a\n+- b\n```\n\n## Discussion\n"
-	_ = os.WriteFile(filepath.Join(evoDir, "proposals", "P-tz.md"), []byte(propMD), 0o644)
-
-	// Session 1: verified at 19:00+02:00 (= 17:00Z, EARLIER), failed at 17:30Z (LATER, though lexicographically smaller!).
-	ev1 := "---\nproposal_id: P-tz\nkind: verified\npatch_rev: 1\nroot_conv_id: c1\ntask_id: t1\ncreated: 2026-11-29T19:00:00+02:00\n---\n"
-	ev2 := "---\nproposal_id: P-tz\nkind: failed\npatch_rev: 1\nroot_conv_id: c1\ntask_id: t1\ncreated: 2026-11-29T17:30:00Z\n---\n"
-	// Session 2: verified at 18:00:00Z (EARLIER), failed at 18:00:00.5Z (LATER, though 'Z' > '.'!).
-	ev3 := "---\nproposal_id: P-tz\nkind: verified\npatch_rev: 1\nroot_conv_id: c2\ntask_id: t2\ncreated: 2026-11-29T18:00:00Z\n---\n"
-	ev4 := "---\nproposal_id: P-tz\nkind: failed\npatch_rev: 1\nroot_conv_id: c2\ntask_id: t2\ncreated: 2026-11-29T18:00:00.5Z\n---\n"
-	_ = os.WriteFile(filepath.Join(evoDir, "evidence", "P-tz", "c1--t1--verified.md"), []byte(ev1), 0o644)
-	_ = os.WriteFile(filepath.Join(evoDir, "evidence", "P-tz", "c1--t1--failed.md"), []byte(ev2), 0o644)
-	_ = os.WriteFile(filepath.Join(evoDir, "evidence", "P-tz", "c2--t2--verified.md"), []byte(ev3), 0o644)
-	_ = os.WriteFile(filepath.Join(evoDir, "evidence", "P-tz", "c2--t2--failed.md"), []byte(ev4), 0o644)
-
-	cfg := config.Default()
-	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
-	cfg.ProposalStore.Dir = evoDir
-	cfg.WriteRoots = []config.RootConfig{{
-		ID:              "r1",
-		Path:            rootDir,
-		AccessMode:      "read_write",
-		PromotionPolicy: "quorum",
-		PolicyFile:      "policy.md",
-	}}
-	eng, err := engine.Open(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer eng.Close()
-	eng.SetClock(func() time.Time { return time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC) })
-
-	res, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum", DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Outcomes) != 1 || res.Outcomes[0].Status != "not_yet" || res.Outcomes[0].FailedVotes != 2 || res.Outcomes[0].VerifiedCurrentRev != 0 {
-		t.Fatalf("expected both sessions to fold to failed (failed=2, verified=0), got: %+v", res.Outcomes)
 	}
 }

@@ -42,7 +42,6 @@ lifecycle:
   override_suspect_threshold: 2
   # Keep false during shadow/review rollout; set true when enabling Tier-1 Guardian writes.
   guardian_live_apply: false
-  quorum_live_apply: false
 
 scan_roots:
   - id: workspace

@@ -25,7 +25,7 @@ func TestCLIInitTildeGuardReinforceFlagsAndDoctor(t *testing.T) {
 
 	cfgPath := filepath.Join(homeDir, "my-sidera.yaml")
 	dbPath := filepath.Join(homeDir, "my-sidera.db")
-	customContent := "version: 1\ndatabase:\n  path: " + dbPath + "\nlifecycle:\n  quorum_live_apply: false\n"
+	customContent := "version: 1\ndatabase:\n  path: " + dbPath + "\nlifecycle:\n  guardian_live_apply: false\n"
 	if err := os.WriteFile(cfgPath, []byte(customContent), 0o644); err != nil {
 		t.Fatal(err)
 	}

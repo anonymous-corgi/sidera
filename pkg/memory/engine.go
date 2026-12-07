@@ -14,7 +14,7 @@ type Engine interface {
 	Catalog(ctx context.Context, req CatalogRequest) (CatalogResponse, error)
 
 	// Recall retrieves relevant memories (L1 ranked summaries, L2 payloads,
-	// bi-temporal as_of lookups) and optionally matching indexed targets and
+	// historical version as_of lookups) and optionally matching indexed targets and
 	// registered external/task sources in one unified query.
 	Recall(ctx context.Context, req RecallRequest) (RecallResponse, error)
 
@@ -33,9 +33,9 @@ type Engine interface {
 	// and records independent typed session evidence (mode="evidence").
 	Reflect(ctx context.Context, req ReflectRequest) (ReflectResponse, error)
 
-	// Resolve is the governance execution gate supporting three actors:
-	// (1) Human operator, (2) Guardian background agent session within policy
-	// bounds, and (3) Deterministic quorum settlement (mode="settle_quorum").
+	// Resolve is the governance execution gate supporting:
+	// (1) Human operators (human_review, pr_only, Tier 2 protected paths), and
+	// (2) Guardian background agent sessions within declarative policy bounds.
 	// Also supports one-step rollback via decision="revert" using pre-write snapshots.
 	Resolve(ctx context.Context, req ResolveRequest) (ResolveResponse, error)
 

@@ -153,6 +153,21 @@ func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
 	if hasHumanGated && len(e.cfg.Governance.HumanActors) == 0 {
 		warnings = append(warnings, "guardian, human_review, or pr_only root configured without governance.human_actors; human_review/pr_only approvals, Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
 	}
+	if e.handles != nil {
+		if rows, err := e.handles.RO.QueryContext(ctx, `SELECT root_id FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'quorum' ORDER BY root_id ASC`); err == nil {
+			var legacyQuorum []string
+			for rows.Next() {
+				var rid string
+				if rows.Scan(&rid) == nil && rid != "" {
+					legacyQuorum = append(legacyQuorum, rid)
+				}
+			}
+			rows.Close()
+			if len(legacyQuorum) > 0 {
+				warnings = append(warnings, fmt.Sprintf("active root(s) [%s] still use retired promotion_policy \"quorum\"; approve/apply is blocked (configured human_actors can still reject or revert) until explicitly updated in memory.yaml to guardian, human_review, pr_only, or read_only", strings.Join(legacyQuorum, ", ")))
+			}
+		}
+	}
 	if dualWarn := e.dualCurationOverlayWarning(); dualWarn != "" {
 		warnings = append(warnings, dualWarn)
 	}

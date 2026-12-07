@@ -192,8 +192,8 @@ func validatePolicy(p QuorumPolicy) error {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("risk_classes contains an empty class name")
 		}
-		if !rule.HumanOnly && rule.Quorum < 1 {
-			return fmt.Errorf("risk_class %q must have quorum >= 1 unless human_only is true", name)
+		if rule.Quorum < 0 {
+			return fmt.Errorf("risk_class %q quorum must be >= 0", name)
 		}
 		if rule.RequireVerified != nil && *rule.RequireVerified < 0 {
 			return fmt.Errorf("risk_class %q require_verified must be >= 0", name)

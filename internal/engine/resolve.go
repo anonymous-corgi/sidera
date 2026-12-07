@@ -20,15 +20,14 @@ var ErrMarkdownWriteBack = errors.New("markdown write-back failed after commit")
 
 // Resolve implements memory.Engine.Resolve: the governance execution gate
 // supporting (1) Human operator, (2) Guardian background agent session within
-// policy bounds, (3) Deterministic quorum settlement (mode="settle_quorum"),
-// and (4) One-step snapshot rollback (decision="revert").
+// policy bounds, and (3) One-step snapshot rollback (decision="revert").
 func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "settle_quorum" {
-		return e.resolveSettleQuorum(ctx, req)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: mode \"settle_quorum\" has been removed (Quorum settlement was retired); use single-proposal guardian or human_review workflows", memory.ErrInvalidInput)
 	}
 	if mode != "" && mode != "single" {
-		return memory.ResolveResponse{}, fmt.Errorf("unsupported resolve mode %q (expected single or settle_quorum)", req.Mode)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported resolve mode %q (expected single)", memory.ErrInvalidInput, req.Mode)
 	}
 
 	if strings.TrimSpace(req.ProposalID) == "" {
@@ -128,7 +127,11 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 							return memory.ResolveResponse{}, fmt.Errorf("%w: %s root %q requires a configured governance.human_actors identity to reject (refused actor %q)", memory.ErrForbidden, root.PromotionPolicy, root.RootID, actor)
 						}
 					case "quorum":
-						// Legacy quorum policy (retired in Phase B).
+						// Legacy DB row using retired quorum policy: allow configured humans to reject
+						// open legacy proposals cleanly without enabling approvals or writes.
+						if !e.isHumanActor(actor) {
+							return memory.ResolveResponse{}, fmt.Errorf("%w: legacy retired promotion_policy \"quorum\" on root %q requires a configured governance.human_actors identity to reject (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
+						}
 					default:
 						return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 					}
@@ -268,7 +271,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}
 		isHuman = e.isHumanActor(actor)
 	case "quorum":
-		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && strings.EqualFold(actor, "human"))
+		return memory.ResolveResponse{}, fmt.Errorf("%w: root %q still uses retired promotion_policy \"quorum\"; explicitly update it in memory.yaml to guardian, human_review, pr_only, or read_only before approving or applying", memory.ErrForbidden, root.RootID)
 	default:
 		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 	}
@@ -413,10 +416,10 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		reconcileMirror, mirrorBlockedReason, mirrorBlockedPath = e.evaluateSnapshotMirror(prop, actualPatchSHA, pd, effectiveKind, existed, curSHA)
 	}
 
-	// On quorum and guardian roots (or any root declaring a policy_file), enforce
+	// On guardian roots (or any root declaring a policy_file), enforce
 	// declarative path_rules on BOTH lexical and symlink-resolved rel paths
 	// (default-deny on guardian roots, P0-b), protected/human_only guard, lint, and base_sha.
-	if root.PromotionPolicy == "quorum" || root.PromotionPolicy == "guardian" || root.PolicyFile != "" {
+	if root.PromotionPolicy == "guardian" || root.PolicyFile != "" {
 		pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
 		if perr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("load policy for root %q: %w", root.RootID, perr)
@@ -449,7 +452,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			}
 			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing to approve %s: Tier 2 protected/human_only paths require explicit approval by a configured human_actors identity", memory.ErrForbidden, kindLabel)
 		}
-		if pd == nil && (root.PromotionPolicy == "quorum" || root.PromotionPolicy == "guardian") {
+		if pd == nil && root.PromotionPolicy == "guardian" {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: %s proposal %q has no unified diff patch", memory.ErrInvalidInput, root.PromotionPolicy, prop.ProposalID)
 		}
 		// #160: Surface conflicting leftover snapshot mirrors in BOTH dry-run
@@ -1307,7 +1310,12 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		}
 		isHuman = e.isHumanActor(actor)
 	case "quorum":
-		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && strings.EqualFold(actor, "human"))
+		// Legacy DB row using retired quorum policy: preserve one-step human rollback
+		// of already-applied proposals via file_snapshots + snapshot mirrors.
+		if !e.isHumanActor(actor) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: legacy retired promotion_policy \"quorum\" on root %q requires a configured governance.human_actors identity to revert (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
+		}
+		isHuman = true
 	default:
 		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 	}
@@ -1347,7 +1355,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			}
 			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing guardian revert on Tier 2 protected/human_only path %q: human operator required", memory.ErrForbidden, relPath)
 		}
-	} else if hasSymlink && (root.PromotionPolicy == "quorum" || root.PolicyFile != "") {
+	} else if hasSymlink && root.PolicyFile != "" {
 		if pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile); perr == nil {
 			rule, rerr := pol.ResolveRuleForDualPaths(relPath, resolvedRel, prop.RiskClass, "modify", root.PromotionPolicy == "guardian")
 			if rerr != nil || ((rule.Protected || rule.HumanOnly) && !isHuman) {
@@ -1817,4 +1825,89 @@ func stringField(m map[string]any, key string) (string, bool) {
 	}
 	s, ok := v.(string)
 	return s, ok
+}
+
+// reconcileAppliedFromMirror finishes committing a proposal whose target file
+// already matches an existing pre-apply snapshot mirror's post_sha (#56).
+func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory.Proposal, mirror fileSnapshotDisk, actor string) error {
+	nowStr := e.nowRFC3339()
+	preBytes, _ := base64.StdEncoding.DecodeString(mirror.PreContentB64)
+	if preBytes == nil {
+		preBytes = []byte{}
+	}
+	existedInt := 0
+	if mirror.Existed {
+		existedInt = 1
+	}
+
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO file_snapshots (snapshot_id, proposal_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(snapshot_id) DO NOTHING`,
+		mirror.SnapshotID, prop.ProposalID, mirror.RootID, cleanRelPath(mirror.RelPath),
+		existedInt, mirror.PreSHA, mirror.PostSHA, preBytes, mirror.CreatedAt,
+	); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
+		mirror.SnapshotID, nowStr, actor, actor, prop.ProposalID, prop.PatchRev,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: proposal %q (rev %d) is no longer open", memory.ErrConflict, prop.ProposalID, prop.PatchRev)
+	}
+	for _, memID := range prop.EvidenceIDs {
+		if _, err := tx.ExecContext(ctx, `UPDATE memories SET status = 'promoted', updated_at = ? WHERE id = ?`, nowStr, memID); err != nil {
+			return err
+		}
+	}
+	if err := e.logAudit(ctx, tx, "proposal.reconcile_apply", "proposal", prop.ProposalID, actor,
+		map[string]any{"status": prop.Status},
+		map[string]any{"status": "applied", "snapshot_id": mirror.SnapshotID, "post_sha": mirror.PostSHA, "applied_by": actor},
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	// Refresh target index for the reconciled write (best-effort, matching applyPatchWithSnapshot).
+	if root, rerr := e.getRootByID(ctx, mirror.RootID); rerr == nil {
+		relPath := cleanRelPath(mirror.RelPath)
+		if mirror.PostSHA == "" {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, relPath)
+		} else if confined, _, _, cerr := confinedPathWithRel(root.AbsPath, relPath, true); cerr == nil {
+			e.reindexSingleTargetBestEffort(ctx, root, relPath, confined)
+		}
+	}
+
+	updated, err := e.getProposalByID(ctx, prop.ProposalID)
+	if err != nil {
+		return fmt.Errorf("%w: reload reconciled proposal %q: %v", ErrMarkdownWriteBack, prop.ProposalID, err)
+	}
+	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
+		return fmt.Errorf("%w: %v", ErrMarkdownWriteBack, merr)
+	}
+	return nil
+}
+
+func splitTargetRef(prop memory.Proposal) (rootID, relPath string, ok bool) {
+	parts := strings.SplitN(prop.TargetRef, ":", 2)
+	if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+		rel := cleanRelPath(parts[1])
+		if rel != "" && rel != "." {
+			return strings.TrimSpace(parts[0]), rel, true
+		}
+	}
+	return "", "", false
 }

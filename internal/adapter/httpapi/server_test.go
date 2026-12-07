@@ -156,7 +156,7 @@ func TestHTTPAPIAllSixVerbsAndAdminGate(t *testing.T) {
 	}
 
 	// 6. Unknown JSON fields (e.g. camelCase dryRun typo) MUST be rejected with 400.
-	badReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/resolve", bytes.NewBufferString(`{"mode":"settle_quorum","dryRun":true}`))
+	badReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/resolve", bytes.NewBufferString(`{"mode":"single","dryRun":true}`))
 	badReq.Header.Set("Content-Type", "application/json")
 	badReq.Header.Set("Authorization", "Bearer admin-token")
 	badResp, err := http.DefaultClient.Do(badReq)
