@@ -597,6 +597,18 @@ func (e *CoreEngine) discoverRetireRoot(ctx context.Context, req memory.Discover
 	if root.Origin == "config" {
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: root %q is declared in memory.yaml (origin=config); remove it from memory.yaml instead of retiring at runtime", memory.ErrForbidden, rid)
 	}
+	// #200: When opened via OpenForRetireRoot (skipping syncConfigSeeds), also
+	// refuse retiring any root whose id or path is declared in memory.yaml.
+	for _, rc := range append(append([]config.RootConfig(nil), e.cfg.ScanRoots...), e.cfg.WriteRoots...) {
+		if strings.EqualFold(strings.TrimSpace(rc.ID), rid) {
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: root %q is declared in memory.yaml (origin=config); remove it from memory.yaml instead of retiring at runtime", memory.ErrForbidden, rid)
+		}
+		if exp, perr := config.ExpandPath(rc.Path); perr == nil {
+			if abs, aerr := filepath.Abs(exp); aerr == nil && filepath.Clean(abs) == filepath.Clean(root.AbsPath) {
+				return memory.DiscoverResponse{}, fmt.Errorf("%w: root %q (%s) is declared in memory.yaml; remove it from memory.yaml instead of retiring at runtime", memory.ErrForbidden, rid, root.AbsPath)
+			}
+		}
+	}
 	nowStr := e.nowRFC3339()
 	if _, err := e.handles.RW.ExecContext(ctx, `UPDATE knowledge_roots SET status = 'disabled', updated_at = ? WHERE root_id = ?`, nowStr, rid); err != nil {
 		return memory.DiscoverResponse{}, fmt.Errorf("disable root %q: %w", rid, err)

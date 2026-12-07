@@ -67,6 +67,18 @@ func NewRootCmd() *cobra.Command {
 		return eng, cfg, nil
 	}
 
+	openEngineForRetireRoot := func(ctx context.Context) (*engine.CoreEngine, config.Config, error) {
+		cfg, err := loadConfigForCLI()
+		if err != nil {
+			return nil, cfg, err
+		}
+		eng, err := engine.OpenForRetireRoot(ctx, cfg)
+		if err != nil {
+			return nil, cfg, err
+		}
+		return eng, cfg, nil
+	}
+
 	rootCmd = &cobra.Command{
 		Use:           "sidera",
 		Short:         "Sidera — Host-agnostic, federated agent memory & knowledge atlas",
@@ -446,7 +458,14 @@ func NewRootCmd() *cobra.Command {
 				return fmt.Errorf("%w: --exclude/--ignore is only valid with presaturate, --check-drift, or --register-root", memory.ErrInvalidInput)
 			}
 
-			eng, cfg, err := openEngine(cmd.Context())
+			var eng *engine.CoreEngine
+			var cfg config.Config
+			var err error
+			if discRetireRootID != "" {
+				eng, cfg, err = openEngineForRetireRoot(cmd.Context())
+			} else {
+				eng, cfg, err = openEngine(cmd.Context())
+			}
 			if err != nil {
 				return err
 			}

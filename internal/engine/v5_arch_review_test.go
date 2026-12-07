@@ -3300,6 +3300,24 @@ path_rules:
 		}); err != nil || res.Status != "applied" {
 			t.Fatalf("#196 apply after role_rules change: err=%v res=%+v", err, res)
 		}
+		// #200: Assert role=domain IMMEDIATELY after Resolve (before Discover presaturate),
+		// directly guarding the (isLegacy || ae.Role != "") gate in reindexSingleTargetWithPre!
+		catImmediate, err := eng2.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundImmediate := false
+		for _, tgt := range catImmediate.Targets {
+			if tgt.TargetKey == "ws:docs/guide.md" {
+				foundImmediate = true
+				if tgt.Role != "domain" {
+					t.Fatalf("#200/#181: expected role=domain IMMEDIATELY after apply following role_rules change (without pinning stale role=knowledge), got %q", tgt.Role)
+				}
+			}
+		}
+		if !foundImmediate {
+			t.Fatalf("#200/#181: ws:docs/guide.md missing from catalog immediately after apply")
+		}
 		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
 			t.Fatal(err)
 		}
@@ -3309,7 +3327,7 @@ path_rules:
 		cat, _ := eng2.Catalog(ctx, memory.CatalogRequest{View: "targets"})
 		for _, tgt := range cat.Targets {
 			if tgt.TargetKey == "ws:docs/guide.md" && tgt.Role != "domain" {
-				t.Fatalf("#196: expected role=domain after role_rules change + apply, got %q", tgt.Role)
+				t.Fatalf("#196: expected role=domain after role_rules change + apply + discover, got %q", tgt.Role)
 			}
 		}
 	})

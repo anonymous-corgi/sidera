@@ -1006,4 +1006,16 @@ func TestRound9_175_ConfigLoadAndValidationExitCode2(t *testing.T) {
 			t.Fatalf("#196 (%v): expected ExitUsage (2) with retire hint for runtime overlap, got err=%v code=%d", cmdArgs, err, cli.ExitCodeForError(err))
 		}
 	}
+	// #200: The exact hinted '--retire-root rt-inner' command MUST work directly against
+	// rtCfg2 without manually editing memory.yaml first, unblocking subsequent doctor/catalog!
+	if _, err := runCLI("--config", rtCfg2, "discover", "--retire-root", "rt-inner", "--actor", "guardian-agent"); err != nil {
+		t.Fatalf("#200: expected --retire-root rt-inner to succeed against overlapping rtCfg2, got %v", err)
+	}
+	if _, err := runCLI("--config", rtCfg2, "doctor"); err != nil {
+		t.Fatalf("#200: expected doctor to succeed immediately after retiring overlapping runtime root, got %v", err)
+	}
+	// Retiring a config-declared root via --retire-root MUST still fail with ExitForbidden (4)!
+	if _, err := runCLI("--config", rtCfg2, "discover", "--retire-root", "cfg-outer", "--actor", "guardian-agent"); err == nil || cli.ExitCodeForError(err) != cli.ExitForbidden {
+		t.Fatalf("#200: expected ExitForbidden (4) when retiring config-declared root cfg-outer, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
 }

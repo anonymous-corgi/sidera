@@ -124,7 +124,7 @@ Sidera returns semantic exit codes for scripting and agent automation: `0` succe
 - **Rebuildable from disk/config:** config-declared `knowledge_roots` (from `memory.yaml`), `knowledge_targets` + `knowledge_links` (from workspace files + `curation.yaml` via `sidera discover`), and `proposals` / `file_snapshots` (from `proposal_store` via `sidera discover --sync-proposals`). After a shared `curation.yaml` overlay is lost, run the first `sidera discover` on the machine that curated last.
 - **SQLite-only source of truth (back up `memory.db`!):** L1 `memories` (including supersession history), runtime-registered `knowledge_roots` (added via `--register-root` or `discover --presaturate <path>` outside `memory.yaml`), `source_registry`, `recall_logs` / `recall_impressions`, `target_stats`, `target_feedback_events`, `diagnose_dismissals`, and `audit_events` live solely in `memory.db`. Back up `memory.db` periodically using SQLite online backup (`sqlite3 memory.db "VACUUM INTO 'memory.backup.db';"`).
 
-Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v7`, which removes the retired `proposal_evidence` table and `proposals.last_evidence_at` column) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive schema upgrade, Sidera automatically creates a one-time consistent SQLite backup next to the database via `VACUUM INTO` (`<db>.pre-v4.bak` before rebuilding pre-v4 `knowledge_targets`, which also sets `needs_presaturate` until an unfiltered clean `sidera discover` completes; and `<db>.pre-v7.bak` before dropping `proposal_evidence` / `proposals.last_evidence_at` on `v4`–`v6` databases).
+Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v7`, which removes the retired `proposal_evidence` table and `proposals.last_evidence_at` column) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive schema upgrade, Sidera automatically writes and verifies a consistent SQLite backup next to the database via `VACUUM INTO` (`<db>.pre-v4.bak` before rebuilding pre-v4 `knowledge_targets`, which also sets `needs_presaturate` until an unfiltered clean `sidera discover` completes; and `<db>.pre-v7.bak` before dropping `proposal_evidence` / `proposals.last_evidence_at` on `v4`–`v6` databases). Existing backups are reused only when verified readable and identical to the current source database; if a database steps back, receives new writes, and upgrades again, the previous backup is archived to `<db>.pre-v<N>.<UTC>.bak` and a fresh verified backup is published.
 
 Choose the rollback recipe that matches the binary you are returning to (do **not** mix the two):
 
@@ -142,17 +142,22 @@ cp ~/.local/share/sidera/memory.db.pre-v4.bak ~/.local/share/sidera/memory.db
 ```
 
 **B. Roll back from schema `v7` to a `v6` binary:**
-- **Keep all data written since the upgrade (in-place step-back):**
-```bash
-# 1. Stop any running sidera serve / mcp processes using memory.db
-# 2. Copy the current memory.db aside first
-cp ~/.local/share/sidera/memory.db ~/.local/share/sidera/memory.db.v7-aside
-# 3. Re-add the dropped column and step user_version back to 5 so the v6 binary re-creates proposal_evidence cleanly
-sqlite3 ~/.local/share/sidera/memory.db "ALTER TABLE proposals ADD COLUMN last_evidence_at TEXT; PRAGMA user_version = 5;"
-# 4. Run doctor with the v6 sidera binary (re-creates proposal_evidence and stamps user_version = 6)
-./sidera doctor
-```
-- **Nothing written since the upgrade (restore automatic `.pre-v7.bak`):** Stop Sidera, remove stale `-wal`/`-shm` sidecars, replace `memory.db` with `<db>.pre-v7.bak`, and run `./sidera doctor` with the v6 binary.
+- **Keep all data written since the upgrade (in-place step-back — pre-v7 tables only):**
+  This route applies **only** when the database's table definitions predate `v7` (check first — must return a non-zero integer):
+  ```bash
+  sqlite3 ~/.local/share/sidera/memory.db "SELECT instr(sql, '''quorum''') FROM sqlite_master WHERE name = 'knowledge_roots';"
+  ```
+  If that returns `0` (a database created fresh at `v7`, or a pre-v4 database rebuilt directly by a `v7` binary), a `v6` binary cannot open it: delete the local DB if it is a rebuildable worker index (rebuilt via `sidera discover --sync-proposals`), or stay on `v7`. When it returns non-zero:
+  ```bash
+  # 1. Stop any running sidera serve / mcp processes using memory.db
+  # 2. Copy the current memory.db aside first
+  cp ~/.local/share/sidera/memory.db ~/.local/share/sidera/memory.db.v7-aside
+  # 3. Re-add the dropped column and step user_version back to 5 so the v6 binary re-creates proposal_evidence cleanly
+  sqlite3 ~/.local/share/sidera/memory.db "ALTER TABLE proposals ADD COLUMN last_evidence_at TEXT; PRAGMA user_version = 5;"
+  # 4. Run doctor with the v6 sidera binary (re-creates proposal_evidence and stamps user_version = 6)
+  ./sidera doctor
+  ```
+- **Nothing written since the upgrade (restore automatic `.pre-v7.bak`):** Use this only for the `<db>.pre-v7.bak` written by the specific upgrade being undone. Stop Sidera, remove stale `-wal`/`-shm` sidecars, replace `memory.db` with `<db>.pre-v7.bak`, and run `./sidera doctor` with the v6 binary.
 
 ### 9. Use Directly as a Go Library
 ```go

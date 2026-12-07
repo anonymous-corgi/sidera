@@ -63,6 +63,33 @@ func Open(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
 	return eng, nil
 }
 
+// OpenForRetireRoot validates cfg and opens/migrates the database WITHOUT
+// running syncConfigSeeds, so 'sidera discover --retire-root <id>' can disable
+// a non-config runtime root that overlaps a newly added memory.yaml write_root
+// (#200). Config-declared roots are still rejected by discoverRetireRoot.
+func OpenForRetireRoot(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	dbPath, err := config.ExpandPath(cfg.Database.Path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	handles, err := db.OpenWithOptions(ctx, dbPath, db.OpenOptions{
+		EnableTrigram:  cfg.Search.EnableTrigram,
+		AllowNetworkFS: cfg.Database.AllowNetworkFS,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &CoreEngine{
+		cfg:         cfg,
+		handles:     handles,
+		nowFn:       func() time.Time { return time.Now().UTC() },
+		ulidEntropy: ulid.Monotonic(rand.Reader, 0),
+	}, nil
+}
+
 // OpenReadOnly opens an existing, already-migrated Sidera SQLite store strictly
 // read-only (no DB creation, no schema migration, no syncConfigSeeds writes) and
 // fails closed if memory.yaml has unsynchronized root/source changes. Intended
