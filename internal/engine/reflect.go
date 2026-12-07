@@ -809,12 +809,27 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 	if len(e.cfg.Governance.HumanActors) == 0 {
 		noHumanNote = " (note: governance.human_actors is empty in memory.yaml)"
 	}
-	if root.PromotionPolicy == "human_review" {
+	if root.AccessMode == "scan_only" || root.PromotionPolicy == "read_only" {
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = fmt.Sprintf("read_only/scan_only root %q cannot be approved; human rejection required%s", root.RootID, noHumanNote)
+		return
+	}
+	switch root.PromotionPolicy {
+	case "human_review":
 		p.AwaitingHuman = true
 		p.AwaitingHumanReason = "human_review root requires human approval" + noHumanNote
 		return
-	}
-	if root.PromotionPolicy != "guardian" {
+	case "pr_only":
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = "pr_only root requires human approval (no direct filesystem writes)" + noHumanNote
+		return
+	case "auto":
+		return
+	case "guardian":
+		// Continue to guardian policy & author attribution checks below.
+	default:
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = fmt.Sprintf("unsupported promotion_policy %q on root %q; migrate root in memory.yaml", root.PromotionPolicy, root.RootID)
 		return
 	}
 
@@ -980,7 +995,7 @@ func (e *CoreEngine) findUnsyncedProposalWriteBacks(ctx context.Context) []strin
 		if fmRaw == "" {
 			continue
 		}
-		diskProp, perr := parseProposalMarkdown(dest, "", e.nowRFC3339())
+		diskProp, perr := parseProposalMarkdown(dest, e.nowRFC3339())
 		if perr != nil {
 			continue
 		}
@@ -1566,7 +1581,7 @@ func (e *CoreEngine) reflectPropose(ctx context.Context, req memory.ReflectReque
 	}
 	if d.TargetRef == "" && d.TargetPath != "" {
 		d.TargetPath = cleanRelPath(d.TargetPath)
-		if rootID := e.defaultWriteRootID(ctx); rootID != "" {
+		if rootID := e.unambiguousWriteRootID(ctx); rootID != "" {
 			d.TargetRef = rootID + ":" + d.TargetPath
 		} else {
 			d.TargetRef = d.TargetPath
@@ -1734,6 +1749,13 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		}
 		if r.Status != "active" {
 			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q is disabled (removed from config)", memory.ErrForbidden, r.RootID)
+		}
+		// #174: Refuse file proposals up front on roots that can never be approved.
+		if r.AccessMode == "scan_only" || r.PromotionPolicy == "read_only" {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q is %s (promotion_policy=%q); file proposals cannot be submitted against read-only or scan-only roots", memory.ErrForbidden, r.RootID, r.AccessMode, r.PromotionPolicy)
+		}
+		if !validPolicies[r.PromotionPolicy] {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q uses unsupported promotion_policy %q; update memory.yaml before submitting proposals", memory.ErrForbidden, r.RootID, r.PromotionPolicy)
 		}
 		targetRoot = &r
 		targetRelPath = rel
@@ -2090,6 +2112,12 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 		}
 		if r.Status != "active" {
 			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q is disabled (removed from config)", memory.ErrForbidden, r.RootID)
+		}
+		if r.AccessMode == "scan_only" || r.PromotionPolicy == "read_only" {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q is %s (promotion_policy=%q); file proposals cannot be revised against read-only or scan-only roots", memory.ErrForbidden, r.RootID, r.AccessMode, r.PromotionPolicy)
+		}
+		if !validPolicies[r.PromotionPolicy] {
+			return memory.ReflectResponse{}, fmt.Errorf("%w: root %q uses unsupported promotion_policy %q; update memory.yaml before revising proposals", memory.ErrForbidden, r.RootID, r.PromotionPolicy)
 		}
 		confined, resolvedRel, hasSymlink, cerr := confinedPathWithRel(r.AbsPath, rel, true)
 		if cerr != nil {

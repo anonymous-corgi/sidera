@@ -164,7 +164,7 @@ func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
 			}
 			rows.Close()
 			if len(legacyQuorum) > 0 {
-				warnings = append(warnings, fmt.Sprintf("active root(s) [%s] still use retired promotion_policy \"quorum\"; approve/apply is blocked (configured human_actors can still reject or revert) until explicitly updated in memory.yaml to guardian, human_review, pr_only, or read_only", strings.Join(legacyQuorum, ", ")))
+				warnings = append(warnings, fmt.Sprintf("active root(s) [%s] still use retired promotion_policy \"quorum\" (no longer supported); update them in memory.yaml to guardian, human_review, pr_only, read_only, or auto", strings.Join(legacyQuorum, ", ")))
 			}
 		}
 	}

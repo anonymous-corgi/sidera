@@ -126,12 +126,6 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 						if !e.isHumanActor(actor) {
 							return memory.ResolveResponse{}, fmt.Errorf("%w: %s root %q requires a configured governance.human_actors identity to reject (refused actor %q)", memory.ErrForbidden, root.PromotionPolicy, root.RootID, actor)
 						}
-					case "quorum":
-						// Legacy DB row using retired quorum policy: allow configured humans to reject
-						// open legacy proposals cleanly without enabling approvals or writes.
-						if !e.isHumanActor(actor) {
-							return memory.ResolveResponse{}, fmt.Errorf("%w: legacy retired promotion_policy \"quorum\" on root %q requires a configured governance.human_actors identity to reject (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
-						}
 					default:
 						return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 					}
@@ -270,8 +264,6 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to resolve proposals on auto root %q", memory.ErrForbidden, root.RootID)
 		}
 		isHuman = e.isHumanActor(actor)
-	case "quorum":
-		return memory.ResolveResponse{}, fmt.Errorf("%w: root %q still uses retired promotion_policy \"quorum\"; explicitly update it in memory.yaml to guardian, human_review, pr_only, or read_only before approving or applying", memory.ErrForbidden, root.RootID)
 	default:
 		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 	}
@@ -1179,51 +1171,56 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	var preContent []byte
 	var existedInt int
 
-	querySnap := func() error {
-		if prop.SnapshotID != "" {
-			err := e.handles.RO.QueryRowContext(ctx, `
-				SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
-				FROM file_snapshots
-				WHERE snapshot_id = ?`, prop.SnapshotID).Scan(
-				&snapID, &rootID, &relPath, &existedInt, &preSHA, &postSHA, &preContent,
-			)
-			if err == nil {
-				return nil
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-		}
-		return e.handles.RO.QueryRowContext(ctx, `
+	// #172: Resolve snapshot by explicit prop.SnapshotID first; otherwise prefer
+	// the rev+patch_sha-matched mirror from proposal_store/snapshots/ before
+	// falling back to the newest DB file_snapshots row for this proposal.
+	loadedSnap := false
+	if prop.SnapshotID != "" {
+		err = e.handles.RO.QueryRowContext(ctx, `
 			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
 			FROM file_snapshots
-			WHERE proposal_id = ?
-			ORDER BY created_at ASC LIMIT 1`, req.ProposalID).Scan(
+			WHERE snapshot_id = ?`, prop.SnapshotID).Scan(
 			&snapID, &rootID, &relPath, &existedInt, &preSHA, &postSHA, &preContent,
 		)
+		if err == nil {
+			existed = existedInt == 1
+			loadedSnap = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return memory.ResolveResponse{}, err
+		}
 	}
-
-	err = querySnap()
-	if err == nil {
-		existed = existedInt == 1
-	} else if errors.Is(err, sql.ErrNoRows) {
-		// Fall back to proposal_store/snapshots/<proposal_id>--rev<N>.json (or legacy <id>.json) if DB was rebuilt.
-		mirror, merr := e.loadSnapshotMirrorForRev(req.ProposalID, prop.PatchRev)
+	if !loadedSnap {
+		mirror, merr := e.loadSnapshotMirrorForProposal(req.ProposalID, prop.PatchRev, prop.PatchSHA)
 		if merr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("load snapshot mirror: %w", merr)
 		}
-		if mirror == nil {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: no pre-write snapshot found for proposal %q", memory.ErrNotFound, req.ProposalID)
+		if mirror != nil {
+			snapID = mirror.SnapshotID
+			rootID = mirror.RootID
+			relPath = mirror.RelPath
+			existed = mirror.Existed
+			preSHA = mirror.PreSHA
+			postSHA = mirror.PostSHA
+			preContent, _ = base64.StdEncoding.DecodeString(mirror.PreContentB64)
+			loadedSnap = true
 		}
-		snapID = mirror.SnapshotID
-		rootID = mirror.RootID
-		relPath = mirror.RelPath
-		existed = mirror.Existed
-		preSHA = mirror.PreSHA
-		postSHA = mirror.PostSHA
-		preContent, _ = base64.StdEncoding.DecodeString(mirror.PreContentB64)
-	} else {
-		return memory.ResolveResponse{}, err
+	}
+	if !loadedSnap {
+		err = e.handles.RO.QueryRowContext(ctx, `
+			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
+			FROM file_snapshots
+			WHERE proposal_id = ? AND snapshot_id NOT LIKE 'snap_prerev_%'
+			ORDER BY created_at DESC LIMIT 1`, req.ProposalID).Scan(
+			&snapID, &rootID, &relPath, &existedInt, &preSHA, &postSHA, &preContent,
+		)
+		if err == nil {
+			existed = existedInt == 1
+			loadedSnap = true
+		} else if errors.Is(err, sql.ErrNoRows) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: no pre-write snapshot found for proposal %q", memory.ErrNotFound, req.ProposalID)
+		} else {
+			return memory.ResolveResponse{}, err
+		}
 	}
 
 	root, err := e.getRootByID(ctx, rootID)
@@ -1309,13 +1306,6 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to revert proposals on auto root %q", memory.ErrForbidden, root.RootID)
 		}
 		isHuman = e.isHumanActor(actor)
-	case "quorum":
-		// Legacy DB row using retired quorum policy: preserve one-step human rollback
-		// of already-applied proposals via file_snapshots + snapshot mirrors.
-		if !e.isHumanActor(actor) {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: legacy retired promotion_policy \"quorum\" on root %q requires a configured governance.human_actors identity to revert (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
-		}
-		isHuman = true
 	default:
 		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 	}
@@ -1384,21 +1374,27 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		)
 	}
 
-	// #101: Honor dry_run on revert too.
+	// #101 & #173c: Honor dry_run on revert too, surfacing live_apply_blocked
+	// when a non-human guardian dry-run runs with guardian_live_apply=false.
 	if req.DryRun {
+		dryMeta := map[string]any{
+			"would_status":     "reverted",
+			"current_sha":      curSHA,
+			"post_sha":         postSHA,
+			"restore_sha":      preSHA,
+			"restored_existed": existed,
+		}
+		if root.PromotionPolicy == "guardian" && !isHuman && !e.cfg.Lifecycle.GuardianLiveApply {
+			dryMeta["live_apply_blocked"] = true
+			dryMeta["live_apply_hint"] = "lifecycle.guardian_live_apply is false; live guardian revert is blocked until enabled or run by a configured human_actors identity"
+		}
 		return memory.ResolveResponse{
 			Status:      "dry_run",
 			DryRun:      true,
 			Proposal:    &prop,
 			WrittenPath: confined,
 			SnapshotID:  snapID,
-			Meta: e.attachConfigMeta(map[string]any{
-				"would_status":     "reverted",
-				"current_sha":      curSHA,
-				"post_sha":         postSHA,
-				"restore_sha":      preSHA,
-				"restored_existed": existed,
-			}),
+			Meta:        e.attachConfigMeta(dryMeta),
 		}, nil
 	}
 

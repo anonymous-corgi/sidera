@@ -86,12 +86,56 @@ path_rules:
 		return *resp.Proposal
 	}
 
-	// 1. read_only writable root: refuses approve (both with & without ApplyWrite) even for configured human;
-	//    allows reject by configured human (and refuses reject by non-human).
-	pRO := makeProp("P-RO-1", "ro:doc.md", "doc.md")
+	// 1. read_only writable root: #174 refuses new proposals up front at Reflect(propose);
+	//    pre-existing proposals (e.g. seeded before root switched to read_only) are flagged
+	//    awaiting_human, refused on approve (with & without ApplyWrite), refused on non-human
+	//    reject, and rejectable by configured human.
+	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-RO-BLOCKED",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ro:doc.md",
+			Summary:    "blocked at propose",
+			BaseSHA:    shaHex(orig),
+			Patch:      "--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line1\n+line2\n",
+		},
+	}); !errors.Is(err, memory.ErrForbidden) {
+		t.Fatalf("#174: expected Reflect(propose) on read_only root to return ErrForbidden, got %v", err)
+	}
+	rawP1DB, err := sql.Open("sqlite", cfg.Database.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawP1DB.Exec(`
+		INSERT INTO proposals (proposal_id, kind, change_kind, scope, target_ref, target_path, base_sha, patch_rev, summary, rationale, payload_json, status, created_by, created_at)
+		VALUES ('P-RO-1', 'file_patch', 'modify', 'docs', 'ro:doc.md', 'doc.md', ?, 1, 'pre-existing ro', 'test', ?, 'pending', 'worker-1', '2026-12-01T00:00:00Z')`,
+		shaHex(orig), `{"patch":"--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line1\n+line2\n"}`,
+	); err != nil {
+		_ = rawP1DB.Close()
+		t.Fatal(err)
+	}
+	_ = rawP1DB.Close()
+
+	// Verify diagnose flags pre-existing read_only AND pr_only proposals as awaiting_human (#174).
+	pPR := makeProp("P-PR-1", "pr:doc.md", "doc.md")
+	diag, err := eng.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byDiag := map[string]memory.Proposal{}
+	for _, dp := range diag.PendingProposals {
+		byDiag[dp.ProposalID] = dp
+	}
+	if !byDiag["P-RO-1"].AwaitingHuman || !byDiag[pPR.ProposalID].AwaitingHuman {
+		t.Fatalf("#174: expected both read_only and pr_only proposals flagged awaiting_human, got ro=%+v pr=%+v", byDiag["P-RO-1"], byDiag[pPR.ProposalID])
+	}
+
 	for _, applyW := range []bool{false, true} {
 		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-			ProposalID: pRO.ProposalID, Decision: "approve", ApplyWrite: applyW, Actor: "alice-op",
+			ProposalID: "P-RO-1", Decision: "approve", ApplyWrite: applyW, Actor: "alice-op",
 		}); err == nil {
 			t.Fatalf("P1: read_only root allowed approve (apply_write=%v)", applyW)
 		}
@@ -100,19 +144,18 @@ path_rules:
 		t.Fatalf("P1: read_only file was modified: %q", string(got))
 	}
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: pRO.ProposalID, Decision: "reject", Actor: "guardian-agent",
+		ProposalID: "P-RO-1", Decision: "reject", Actor: "guardian-agent",
 	}); err == nil {
 		t.Fatalf("P1: read_only root allowed non-human reject")
 	}
 	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: pRO.ProposalID, Decision: "reject", Actor: "alice-op",
+		ProposalID: "P-RO-1", Decision: "reject", Actor: "alice-op",
 	}); err != nil || res.Status != "rejected" {
 		t.Fatalf("P1: read_only root should allow human reject, got err=%v res=%+v", err, res)
 	}
 
 	// 2. pr_only writable root: refuses ApplyWrite=true even for configured human;
 	//    refuses approve by non-human; allows approve (ApplyWrite=false) by configured human.
-	pPR := makeProp("P-PR-1", "pr:doc.md", "doc.md")
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pPR.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "alice-op",
 	}); err == nil {
@@ -645,43 +688,35 @@ path_rules:
 		t.Fatalf("expected ConfigWarnings to flag legacy quorum root, got %v", warns)
 	}
 
-	// approve/apply MUST be hard-forbidden for BOTH guardian and human (never silently adopt writes!).
+	// Quorum compatibility is completely dropped: approve, reject, AND revert on
+	// lingering DB rows with promotion_policy='quorum' are all refused with ErrForbidden
+	// until the root is migrated to a supported policy in memory.yaml.
 	for _, actor := range []string{"guardian-agent", "alice-op"} {
 		if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
 			ProposalID: "P-LEG-OPEN", Decision: "approve", ApplyWrite: true, Actor: actor, SkipSync: true,
 		}); !errors.Is(err, memory.ErrForbidden) {
-			t.Fatalf("expected legacy quorum approve/apply forbidden for %q, got %v", actor, err)
+			t.Fatalf("expected retired quorum approve forbidden for %q, got %v", actor, err)
+		}
+		if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-LEG-OPEN", Decision: "reject", Actor: actor, SkipSync: true,
+		}); !errors.Is(err, memory.ErrForbidden) {
+			t.Fatalf("expected retired quorum reject forbidden for %q, got %v", actor, err)
+		}
+		if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-LEG-APPLIED", Decision: "revert", Actor: actor, SkipSync: true,
+		}); !errors.Is(err, memory.ErrForbidden) {
+			t.Fatalf("expected retired quorum revert forbidden for %q, got %v", actor, err)
 		}
 	}
-	// Non-human CANNOT reject or revert legacy quorum proposals.
-	if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: "P-LEG-OPEN", Decision: "reject", Actor: "guardian-agent", SkipSync: true,
-	}); !errors.Is(err, memory.ErrForbidden) {
-		t.Fatalf("expected non-human reject forbidden on legacy quorum root, got %v", err)
-	}
-	if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: "P-LEG-APPLIED", Decision: "revert", Actor: "guardian-agent", SkipSync: true,
-	}); !errors.Is(err, memory.ErrForbidden) {
-		t.Fatalf("expected non-human revert forbidden on legacy quorum root, got %v", err)
-	}
-
-	// Configured human CAN reject open legacy proposal AND revert already-applied legacy proposal!
-	if res, err := engUp.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: "P-LEG-OPEN", Decision: "reject", Reason: "retiring quorum", Actor: "alice-op", SkipSync: true,
-	}); err != nil || res.Status != "rejected" {
-		t.Fatalf("expected human reject on legacy quorum root to succeed, got err=%v res=%+v", err, res)
-	}
-	if res, err := engUp.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: "P-LEG-APPLIED", Decision: "revert", Reason: "rollback legacy quorum write", Actor: "alice-op", SkipSync: true,
-	}); err != nil || res.Status != "reverted" {
-		t.Fatalf("expected human revert on legacy quorum root to succeed, got err=%v res=%+v", err, res)
-	}
-	if gotB, _ := os.ReadFile(docBPath); string(gotB) != origB {
-		t.Fatalf("legacy quorum revert did not restore original bytes: got %q, want %q", string(gotB), origB)
+	// Diagnose worklist flags legacy quorum proposals as awaiting_human with unsupported policy reason.
+	legDiag, err := engUp.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
+	if err != nil || len(legDiag.PendingProposals) != 1 || !legDiag.PendingProposals[0].AwaitingHuman {
+		t.Fatalf("expected diagnose to flag lingering quorum proposal as awaiting_human, got err=%v props=%+v", err, legDiag.PendingProposals)
 	}
 	_ = engUp.Close()
 
-	// 4. Explicitly migrating legacy-q to guardian in config clears the warning and restores normal workflow!
+	// 4. Explicitly migrating legacy-q to guardian in config clears the warning and restores normal workflow
+	//    (including human revert of the previously-applied snapshot)!
 	migratedCfg := initCfg
 	migratedCfg.Lifecycle.GuardianLiveApply = true
 	migratedCfg.WriteRoots = []config.RootConfig{{
@@ -699,6 +734,359 @@ path_rules:
 	for _, w := range engMig.ConfigWarnings(ctx) {
 		if strings.Contains(w, "legacy-q") {
 			t.Fatalf("expected legacy quorum warning cleared after migrating to guardian, got %v", w)
+		}
+	}
+	if res, err := engMig.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-LEG-APPLIED", Decision: "revert", Reason: "rollback after migration", Actor: "alice-op", SkipSync: true,
+	}); err != nil || res.Status != "reverted" {
+		t.Fatalf("expected human revert after migrating root to guardian to succeed, got err=%v res=%+v", err, res)
+	}
+	if gotB, _ := os.ReadFile(docBPath); string(gotB) != origB {
+		t.Fatalf("revert after migration did not restore original bytes: got %q, want %q", string(gotB), origB)
+	}
+}
+
+func TestReReview_P1_LegacyMarkdownDestinationPreservedAndAmbiguityQuarantined(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	legDir := filepath.Join(tmp, "legacy-ws")
+	guardDir := filepath.Join(tmp, "guard-ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(legDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(guardDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(storeDir, "proposals"), 0o755)
+
+	orig := "# Guide\nv1\n"
+	_ = os.WriteFile(filepath.Join(legDir, "docs", "a.md"), []byte(orig), 0o644)
+	_ = os.WriteFile(filepath.Join(guardDir, "docs", "a.md"), []byte(orig), 0o644)
+	_ = os.WriteFile(filepath.Join(guardDir, "policy.yaml"), []byte(`
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`), 0o644)
+
+	dbPath := filepath.Join(tmp, "p1-dest.db")
+	cfg := config.Default()
+	cfg.Database.Path = dbPath
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.ProposalStore.Dir = storeDir
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "guard-ws", Path: guardDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.Close()
+
+	// Seed a legacy quorum root + DB proposal pointing to legacy-q:docs/a.md,
+	// while Markdown on disk omits target_ref/root_id (only target_path: docs/a.md).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,2 @@\n # Guide\n-v1\n+v2\n"
+	if _, err := rawDB.Exec(`
+		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at)
+		VALUES ('legacy-q', ?, 'read_write', 'knowledge', 'quorum', '', '[]', 'runtime', 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`, legDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO proposals (proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path, base_sha, patch_rev, summary, rationale, payload_json, status, created_by, created_at)
+		VALUES ('P-LEG-OMIT', 'file_patch', 'modify', 'tier1_doc', 'docs', 'legacy-q:docs/a.md', 'docs/a.md', ?, 1, 'legacy omit root', 'test', ?, 'pending', 'worker-1', '2026-11-01T00:00:00Z')`,
+		shaHex(orig), `{"patch":"--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,2 @@\n # Guide\n-v1\n+v2\n"}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// Write root-omitted Markdown for P-LEG-OMIT AND a brand-new root-omitted Markdown P-AMBIG (no DB row).
+	makeOmitMD := func(id string) string {
+		return "---\nid: " + id + "\nkind: modify\nrisk_class: tier1_doc\ntarget_path: docs/a.md\nbase_sha: " + shaHex(orig) + "\npatch_rev: 1\nstatus: pending\ncreated_by: worker-1\ncreated: 2026-11-01T00:00:00Z\n---\n\n## Problem\n\nomit root\n\n## Patch (rev 1)\n\n```diff\n" + patch + "```\n"
+	}
+	_ = os.WriteFile(filepath.Join(storeDir, "proposals", "P-LEG-OMIT.md"), []byte(makeOmitMD("P-LEG-OMIT")), 0o644)
+	_ = os.WriteFile(filepath.Join(storeDir, "proposals", "P-AMBIG.md"), []byte(makeOmitMD("P-AMBIG")), 0o644)
+
+	// Add a second writable root so unambiguousWriteRootID returns "".
+	hrDir := filepath.Join(tmp, "hr-ws")
+	_ = os.MkdirAll(hrDir, 0o755)
+	cfg.WriteRoots = append(cfg.WriteRoots, config.RootConfig{
+		ID: "hr-ws", Path: hrDir, AccessMode: "read_write", PromotionPolicy: "human_review",
+	})
+	eng2, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := eng2.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]memory.Proposal{}
+	for _, p := range cat.Proposals {
+		byID[p.ProposalID] = p
+	}
+	// 1. P-LEG-OMIT MUST keep legacy-q:docs/a.md (NEVER jump to guard-ws:docs/a.md!).
+	if got := byID["P-LEG-OMIT"].TargetRef; got != "legacy-q:docs/a.md" {
+		t.Fatalf("P1: legacy root-omitted proposal jumped destination: got %q, want legacy-q:docs/a.md", got)
+	}
+	// 2. P-AMBIG (no DB row + multiple writable roots) MUST be quarantined as malformed_source!
+	if _, ok := byID["P-AMBIG"].Payload["_malformed_source"]; !ok {
+		t.Fatalf("P1: ambiguous root-omitted Markdown must be quarantined, got %+v", byID["P-AMBIG"])
+	}
+	if _, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-AMBIG", Decision: "approve", ApplyWrite: true, Actor: "alice-op",
+	}); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("P1: expected quarantined ambiguous proposal to be refused, got %v", err)
+	}
+
+	// 3. Changing destination target_ref on an existing proposal at the SAME patch_rev
+	//    MUST clear approvals and quarantine it; bumping patch_rev clears quarantine for fresh review!
+	pMove, err := eng2.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-DEST-SWAP",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			RiskClass:  "tier1_doc",
+			Scope:      "docs",
+			TargetRef:  "guard-ws:docs/a.md",
+			Summary:    "dest swap test",
+			BaseSHA:    shaHex(orig),
+			Patch:      patch,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-DEST-SWAP", Decision: "approve", ApplyWrite: false,
+		ExpectedPatchRev: pMove.Proposal.PatchRev, ExpectedPatchSHA: pMove.Proposal.PatchSHA, Actor: "alice-op",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	swapPath := filepath.Join(storeDir, "proposals", "P-DEST-SWAP.md")
+	swapRaw, _ := os.ReadFile(swapPath)
+	// Swap target_ref to hr-ws:docs/a.md WITHOUT bumping patch_rev!
+	swappedSameRev := strings.Replace(string(swapRaw), "target_ref: guard-ws:docs/a.md", "target_ref: hr-ws:docs/a.md", 1)
+	_ = os.WriteFile(swapPath, []byte(swappedSameRev), 0o644)
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	catSwap, _ := eng2.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	var pSwapped memory.Proposal
+	for _, p := range catSwap.Proposals {
+		if p.ProposalID == "P-DEST-SWAP" {
+			pSwapped = p
+		}
+	}
+	if pSwapped.Status != "pending" || pSwapped.ApprovedPatchRev != 0 {
+		t.Fatalf("P1: destination change at same rev must clear approval, got status=%q appRev=%d", pSwapped.Status, pSwapped.ApprovedPatchRev)
+	}
+	if _, ok := pSwapped.Payload["_malformed_source"]; !ok {
+		t.Fatalf("P1: destination change at same rev must quarantine proposal, got %+v", pSwapped)
+	}
+	// Now bump patch_rev to 2 -> quarantine clears and proposal enters pending review cleanly!
+	swappedNewRev := strings.Replace(swappedSameRev, "patch_rev: 1", "patch_rev: 2", 1)
+	_ = os.WriteFile(swapPath, []byte(swappedNewRev), 0o644)
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	catSwap2, _ := eng2.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	for _, p := range catSwap2.Proposals {
+		if p.ProposalID == "P-DEST-SWAP" {
+			if p.Status != "pending" || p.PatchRev != 2 {
+				t.Fatalf("P1: bumped rev after dest change should be pending rev 2, got %+v", p)
+			}
+			if _, mal := p.Payload["_malformed_source"]; mal {
+				t.Fatalf("P1: bumped rev should clear same-rev destination quarantine, got %+v", p.Payload)
+			}
+		}
+	}
+}
+
+func TestReReview_P2b_EngineUpsertTargetPromotionPolicyGated(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "doc.md"), []byte("# Doc\nbody\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "pol-gate.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "human_review",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Non-curation worker actor MUST be forbidden from mutating target promotion_policy.
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", PromotionPolicy: "auto", Actor: "worker-1",
+	}); !errors.Is(err, memory.ErrForbidden) {
+		t.Fatalf("P2b: expected worker upsert_target(promotion_policy) -> ErrForbidden, got %v", err)
+	}
+	// Guardian/human actor succeeds.
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", PromotionPolicy: "human_review", Actor: "guardian-agent",
+	}); err != nil {
+		t.Fatalf("P2b: expected guardian upsert_target(promotion_policy) to succeed, got %v", err)
+	}
+}
+
+func TestRound9_172And173_SnapshotRevBindingAndDryRunLiveParity(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(storeDir, "proposals"), 0o755)
+	_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
+
+	origX := "# Doc\nsection1: a\nsection2: x\n"
+	afterQ := "# Doc\nsection1: a-from-Q\nsection2: x\n"
+	docPath := filepath.Join(wsDir, "docs", "doc.md")
+	_ = os.WriteFile(docPath, []byte(afterQ), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`), 0o644)
+
+	makeCfg := func(dbName string, live bool) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = live
+		cfg.ProposalStore.Dir = storeDir
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		return cfg
+	}
+
+	// #172: Simulate killed rev1 mirror left in snapshots/P-REV--rev1.json (pre=origX),
+	// followed by Q changing section1 -> afterQ, followed by SUPERSEDE P-REV to rev 2 and applying rev 2!
+	eng1, err := engine.Open(ctx, makeCfg("db1.db", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-REV",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			RiskClass:  "tier1_doc",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/doc.md",
+			BaseSHA:    shaHex(origX),
+			Summary:    "rev 1",
+			Patch:      "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,3 +1,3 @@\n # Doc\n section1: a\n-section2: x\n+section2: y1\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Plant killed rev1 snapshot mirror on disk.
+	rev1Mirror := `{"snapshot_id":"snap_killed_rev1","proposal_id":"P-REV","patch_rev":1,"patch_sha":"` + p1.Proposal.PatchSHA + `","root_id":"ws","rel_path":"docs/doc.md","existed":true,"pre_sha":"` + shaHex(origX) + `","post_sha":"` + shaHex("# Doc\nsection1: a\nsection2: y1\n") + `","pre_content_b64":"` + "IyBEb2MKc2VjdGlvbjE6IGEKc2VjdGlvbjI6IHgK" + `","created_at":"2026-11-01T00:00:00Z"}`
+	_ = os.WriteFile(filepath.Join(storeDir, "snapshots", "P-REV--rev1.json"), []byte(rev1Mirror), 0o644)
+
+	// SUPERSEDE to rev 2 against afterQ and apply live.
+	p2, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Decision:         "SUPERSEDE",
+			TargetProposalID: "P-REV",
+			BaseSHA:          shaHex(afterQ),
+			Summary:          "rev 2 after Q",
+			Patch:            "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,3 +1,3 @@\n # Doc\n section1: a-from-Q\n-section2: x\n+section2: y2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REV", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: p2.Proposal.PatchRev, ExpectedPatchSHA: p2.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("apply rev 2: err=%v res=%+v", err, res)
+	}
+	_ = eng1.Close()
+
+	// Rebuild on fresh DB2 (has ZERO rows initially, snapshots dir has BOTH rev1 and rev2!).
+	// First check #173c: guardian revert --dry-run with guardian_live_apply=false sets live_apply_blocked=true!
+	engNoLive, err := engine.Open(ctx, makeCfg("db2-nolive.db", false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dryNoLive, err := engNoLive.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REV", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	})
+	if err != nil || dryNoLive.Status != "dry_run" || dryNoLive.Meta["live_apply_blocked"] != true {
+		t.Fatalf("#173c: expected revert --dry-run with guardian_live_apply=false to set live_apply_blocked=true, got err=%v res=%+v", err, dryNoLive)
+	}
+	_ = engNoLive.Close()
+
+	// Now on fresh DB3 with live enabled: BOTH dry-run AND live revert MUST bind to rev 2 and restore afterQ (preserving Q's edit)!
+	engRebuilt, err := engine.Open(ctx, makeCfg("db3-rebuilt.db", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engRebuilt.Close()
+	dryRev, err := engRebuilt.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REV", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	})
+	if err != nil || dryRev.Meta["restore_sha"] != shaHex(afterQ) {
+		t.Fatalf("#172: expected dry-run revert to bind rev2 mirror (restore_sha=%s), got err=%v res=%+v", shaHex(afterQ), err, dryRev)
+	}
+	liveRev, err := engRebuilt.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REV", Decision: "revert", Actor: "guardian-agent",
+	})
+	if err != nil || liveRev.Status != "reverted" {
+		t.Fatalf("#172: expected live revert on rebuilt DB to bind rev2 mirror (not rev1), got err=%v res=%+v", err, liveRev)
+	}
+	if got, _ := os.ReadFile(docPath); string(got) != afterQ {
+		t.Fatalf("#172: revert clobbered Q's change! got %q, want %q", string(got), afterQ)
+	}
+
+	// #173a: Deleted .md on disk -> BOTH dry-run AND live return ErrNotFound!
+	_ = os.Remove(filepath.Join(storeDir, "proposals", "P-REV.md"))
+	if _, err := engRebuilt.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REV", Decision: "revert", DryRun: true, Force: true, Actor: "alice-op",
+	}); !errors.Is(err, memory.ErrNotFound) {
+		t.Fatalf("#173a: expected dry-run on pruned .md to return ErrNotFound, got %v", err)
+	}
+	if _, err := engRebuilt.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-REV", Decision: "revert", Force: true, Actor: "alice-op",
+	}); !errors.Is(err, memory.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("#173a: expected live revert on pruned .md to return not found, got %v", err)
+	}
+
+	// #173b: Malformed .md with NO DB row -> BOTH dry-run AND live return ErrNotFound for reject & approve!
+	_ = os.WriteFile(filepath.Join(storeDir, "proposals", "P-MAL-NOROW.md"), []byte("---\nid: [broken\n---\n"), 0o644)
+	for _, dec := range []string{"approve", "reject"} {
+		for _, dry := range []bool{true, false} {
+			_, err := engRebuilt.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-MAL-NOROW", Decision: dec, DryRun: dry, Actor: "alice-op",
+			})
+			if !errors.Is(err, memory.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("#173b: expected ErrNotFound for %s (dry=%v) on malformed .md with no DB row, got %v", dec, dry, err)
+			}
 		}
 	}
 }

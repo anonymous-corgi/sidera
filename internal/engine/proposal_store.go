@@ -503,48 +503,63 @@ func (e *CoreEngine) loadSnapshotMirrorExactRevWithPath(proposalID string, patch
 	return nil, "", nil
 }
 
-// loadSnapshotMirrorExactRev loads only the mirror matching (proposalID, patchRev),
-// plus legacy <id>.json when patchRev <= 1. Used during apply/reconciliation so
-// a SUPERSEDE rev N never collides with an older rev's leftover mirror (#107).
-func (e *CoreEngine) loadSnapshotMirrorExactRev(proposalID string, patchRev int) (*fileSnapshotDisk, error) {
-	snap, _, err := e.loadSnapshotMirrorExactRevWithPath(proposalID, patchRev)
-	return snap, err
+// snapshotMirrorEffectiveRev returns the revision encoded in snap.PatchRev or
+// parsed from a <id>--rev<N>.json filename (0 for legacy unversioned <id>.json).
+func snapshotMirrorEffectiveRev(snap fileSnapshotDisk, fileName string) int {
+	if snap.PatchRev > 0 {
+		return snap.PatchRev
+	}
+	if snap.ProposalID != "" && fileName != "" {
+		prefix := sanitizeFilePart(snap.ProposalID) + "--rev"
+		if r := parseMirrorRev(fileName, prefix); r > 0 {
+			return r
+		}
+	}
+	return 0
 }
 
-func (e *CoreEngine) loadSnapshotMirrorForRev(proposalID string, patchRev int) (*fileSnapshotDisk, error) {
+// snapshotMirrorMatchesProposal checks whether a pre-apply snapshot mirror
+// belongs to (propRev, propPatchSHA) (#172). Pre-revert mirrors never match.
+func snapshotMirrorMatchesProposal(snap fileSnapshotDisk, fileName string, propRev int, propPatchSHA string) (matches bool, exactRev bool) {
+	if strings.Contains(fileName, "--pre-revert-") {
+		return false, false
+	}
+	snapRev := snapshotMirrorEffectiveRev(snap, fileName)
+	if propRev > 0 && snapRev > 0 && snapRev != propRev {
+		return false, false
+	}
+	if snap.PatchSHA != "" && propPatchSHA != "" && !strings.EqualFold(snap.PatchSHA, propPatchSHA) {
+		return false, false
+	}
+	return true, (propRev > 0 && snapRev == propRev)
+}
+
+// loadSnapshotMirrorForProposal loads the pre-apply snapshot mirror matching
+// (proposalID, patchRev, patchSHA), preferring exact rev and falling back to
+// legacy unversioned <id>.json only when compatible (#172).
+func (e *CoreEngine) loadSnapshotMirrorForProposal(proposalID string, patchRev int, patchSHA string) (*fileSnapshotDisk, error) {
 	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return nil, nil
 	}
-	if patchRev > 0 {
-		if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, snapshotMirrorFileName(proposalID, patchRev))); err != nil || snap != nil {
-			return snap, err
+	rev := max(patchRev, 1)
+	exactName := snapshotMirrorFileName(proposalID, rev)
+	if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, exactName)); err != nil {
+		return nil, err
+	} else if snap != nil {
+		if ok, _ := snapshotMirrorMatchesProposal(*snap, exactName, rev, patchSHA); ok {
+			return snap, nil
 		}
 	}
-	// Fall back to any <id>--rev*.json (highest numeric rev first), then legacy <id>.json.
-	prefix := sanitizeFilePart(proposalID) + "--rev"
-	if entries, rerr := os.ReadDir(snapDir); rerr == nil {
-		type revFile struct {
-			name string
-			rev  int
-		}
-		var revMatches []revFile
-		for _, ent := range entries {
-			name := ent.Name()
-			if !ent.IsDir() {
-				if r := parseMirrorRev(name, prefix); r > 0 {
-					revMatches = append(revMatches, revFile{name: name, rev: r})
-				}
-			}
-		}
-		sort.Slice(revMatches, func(i, j int) bool { return revMatches[i].rev > revMatches[j].rev })
-		for _, rf := range revMatches {
-			if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, rf.name)); err == nil && snap != nil {
-				return snap, nil
-			}
+	legacyName := sanitizeFilePart(proposalID) + ".json"
+	if snap, err := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, legacyName)); err != nil {
+		return nil, err
+	} else if snap != nil {
+		if ok, _ := snapshotMirrorMatchesProposal(*snap, legacyName, rev, patchSHA); ok {
+			return snap, nil
 		}
 	}
-	return e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, sanitizeFilePart(proposalID)+".json"))
+	return nil, nil
 }
 
 // retryPendingWriteBacks repairs terminal proposal statuses whose Markdown
@@ -605,14 +620,180 @@ type proposalSyncReport struct {
 	SyncedProposals int
 	SyncedEvidence  int
 	Warnings        []string
-	// SkipSettle maps proposal_id -> reason for proposals that encountered a
-	// sync conflict (e.g. disk rev < DB rev or same-rev divergent patch) and
-	// must not be settled during the current run.
-	SkipSettle map[string]string
 	// NeedsWriteBack lists proposal IDs whose local DB terminal status is ahead
 	// of the Markdown file at the same patch_rev so a future mutating run can
 	// retry writing Markdown back (#36).
 	NeedsWriteBack []string
+}
+
+type mergedProposalResult struct {
+	Prop           memory.Proposal
+	SkipUpdate     bool
+	NeedsWriteBack bool
+	Warnings       []string
+}
+
+// mergeDiskProposal computes the canonical merged proposal view from a parsed
+// Markdown proposal and an optional existing SQLite row. Shared by
+// syncProposalsFromMarkdown, syncSingleProposalFromDisk, and loadProposalReadOnly
+// so dry-run previews and live syncs stay 100% consistent (#173, P1).
+func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWriteRootID string) mergedProposalResult {
+	res := mergedProposalResult{}
+	p := disk
+	incomingRev := max(p.PatchRev, 1)
+	p.PatchRev = incomingRev
+	hasExisting := existing != nil
+
+	// #24: Never lower patch_rev during off-tx sync (protects against a
+	// concurrent local SUPERSEDE between Phase 1 read and Phase 2 upsert).
+	if hasExisting && incomingRev < existing.PatchRev {
+		res.Prop = *existing
+		res.SkipUpdate = true
+		res.Warnings = append(res.Warnings, fmt.Sprintf("sync kept DB row for %q: disk patch_rev %d < DB patch_rev %d", p.ProposalID, incomingRev, existing.PatchRev))
+		return res
+	}
+
+	setMalformed := func(msg string) {
+		if p.Payload == nil {
+			p.Payload = make(map[string]any)
+		}
+		p.Payload["_malformed_source"] = msg
+		res.Warnings = append(res.Warnings, msg)
+	}
+
+	isFileProp := p.Kind == "file_patch" || p.Kind == "promote_to_target"
+	// P1: Preserve existing canonical destination when legacy Markdown omits its root,
+	// and require an explicit destination when multiple or zero writable roots exist.
+	if isFileProp && !strings.Contains(p.TargetRef, ":") && p.TargetPath != "" {
+		if hasExisting {
+			if exRoot, _, ok := splitTargetRef(*existing); ok {
+				p.TargetRef, p.TargetPath = canonicalTargetRefAndPath(exRoot+":"+p.TargetPath, p.TargetPath)
+			} else if singleWriteRootID != "" {
+				p.TargetRef, p.TargetPath = canonicalTargetRefAndPath(singleWriteRootID+":"+p.TargetPath, p.TargetPath)
+			} else {
+				setMalformed(fmt.Sprintf("proposal %q omits target_ref/root_id and no unambiguous writable root exists; specify explicit target_ref '<root_id>:<rel_path>'", p.ProposalID))
+			}
+		} else if singleWriteRootID != "" {
+			p.TargetRef, p.TargetPath = canonicalTargetRefAndPath(singleWriteRootID+":"+p.TargetPath, p.TargetPath)
+		} else {
+			setMalformed(fmt.Sprintf("proposal %q omits target_ref/root_id while zero or multiple writable roots exist; specify explicit target_ref '<root_id>:<rel_path>'", p.ProposalID))
+		}
+	}
+
+	// P1: Treat a changed destination as a new proposal revision requiring review.
+	destChanged := false
+	if hasExisting && isFileProp {
+		exRef, _ := canonicalTargetRefAndPath(existing.TargetRef, existing.TargetPath)
+		if exRef != "" && p.TargetRef != exRef {
+			destChanged = true
+			if incomingRev == existing.PatchRev && !isTerminalProposalStatus(existing.Status) {
+				setMalformed(fmt.Sprintf("proposal %q destination changed from %q to %q at same patch_rev %d; increment patch_rev or supersede for fresh review", p.ProposalID, exRef, p.TargetRef, incomingRev))
+			}
+		}
+	}
+
+	// #24: Warn when patch text diverged from DB at the same patch_rev.
+	if hasExisting && incomingRev == existing.PatchRev && (existing.Status == "pending" || existing.Status == "contested" || existing.Status == "approved") {
+		existingPatch, _ := stringField(existing.Payload, "patch")
+		incomingPatch, _ := stringField(p.Payload, "patch")
+		if strings.TrimSpace(existingPatch) != "" && strings.TrimSpace(incomingPatch) != "" &&
+			strings.TrimRight(existingPatch, "\n") != strings.TrimRight(incomingPatch, "\n") {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("proposal %q patch diverged from DB at same patch_rev %d", p.ProposalID, incomingRev))
+		}
+	}
+
+	diskStatus := p.Status
+	if p.Status == "" {
+		if hasExisting && existing.Status != "" {
+			p.Status = existing.Status
+		} else {
+			p.Status = "pending"
+		}
+		if hasExisting && incomingRev <= existing.PatchRev && isTerminalProposalStatus(existing.Status) {
+			res.NeedsWriteBack = true
+		}
+	} else if hasExisting && incomingRev <= existing.PatchRev && proposalStatusRank(existing.Status) > proposalStatusRank(p.Status) {
+		// #35: Monotonic lifecycle at the same patch_rev (open < applied < reverted/rejected).
+		// Never downgrade applied -> pending or reverted -> applied when Markdown lagged.
+		p.Status = existing.Status
+		if isTerminalProposalStatus(existing.Status) {
+			res.NeedsWriteBack = true
+		}
+	}
+	_ = diskStatus
+
+	if p.SnapshotID == "" && hasExisting {
+		p.SnapshotID = existing.SnapshotID
+	}
+
+	// #99b + P1: Carry forward approved_* pinning fields ONLY while rev, body
+	// patch_sha, AND destination target_ref still match.
+	if hasExisting && p.ApprovedPatchRev == 0 && existing.ApprovedPatchRev > 0 && !destChanged {
+		p.ApprovedPatchRev = existing.ApprovedPatchRev
+		p.ApprovedPatchSHA = existing.ApprovedPatchSHA
+		p.ApprovedBy = existing.ApprovedBy
+	}
+	if destChanged {
+		p.ApprovedPatchRev = 0
+		p.ApprovedPatchSHA = ""
+		p.ApprovedBy = ""
+		if p.Status == "approved" {
+			p.Status = "pending"
+		}
+	} else if p.Status == "approved" {
+		if p.ApprovedPatchRev != incomingRev || (p.PatchSHA != "" && p.ApprovedPatchSHA != p.PatchSHA) {
+			p.Status = "pending"
+			p.ApprovedPatchRev = 0
+			p.ApprovedPatchSHA = ""
+			p.ApprovedBy = ""
+		}
+	}
+
+	if hasExisting {
+		if p.AppliedBy == "" {
+			p.AppliedBy = existing.AppliedBy
+		}
+		if p.CreatedBy == "" {
+			p.CreatedBy = existing.CreatedBy
+		}
+		if p.RevisedBy == "" && incomingRev == existing.PatchRev {
+			p.RevisedBy = existing.RevisedBy
+		}
+		mergedAuthors := collectProposalAuthors(p)
+		if len(mergedAuthors) == 0 && len(existing.Authors) > 0 {
+			mergedAuthors = append([]string(nil), existing.Authors...)
+		}
+		p.Authors = mergedAuthors
+		if p.ResolvedAt == "" {
+			p.ResolvedAt = existing.ResolvedAt
+		}
+		if p.ResolvedBy == "" {
+			p.ResolvedBy = existing.ResolvedBy
+		}
+		if p.ResolutionNote == "" {
+			p.ResolutionNote = existing.ResolutionNote
+		}
+		// #47: Preserve non-internal existing payload keys (e.g. keep_id, supersede_ids,
+		// content) when syncing legacy Markdown files that omit a ## Payload section.
+		if len(existing.Payload) > 0 {
+			if p.Payload == nil {
+				p.Payload = make(map[string]any)
+			}
+			for k, v := range existing.Payload {
+				if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
+					continue
+				}
+				if _, present := p.Payload[k]; !present {
+					p.Payload[k] = v
+				}
+			}
+		}
+	} else {
+		p.Authors = collectProposalAuthors(p)
+	}
+
+	res.Prop = p
+	return res
 }
 
 // syncProposalsFromMarkdown ingests Markdown proposals, per-session evidence
@@ -622,9 +803,7 @@ type proposalSyncReport struct {
 // abort before pruning; malformed or duplicate-ID files emit warnings and
 // quarantine stale open DB rows without blocking healthy proposals.
 func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir string) (proposalSyncReport, error) {
-	rep := proposalSyncReport{
-		SkipSettle: make(map[string]string),
-	}
+	rep := proposalSyncReport{}
 	_, propDir, evDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
 	if err != nil {
 		return rep, err
@@ -633,7 +812,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		return rep, nil
 	}
 
-	defaultRootID := e.defaultWriteRootID(ctx)
+	singleWriteRootID := e.unambiguousWriteRootID(ctx)
 	fallbackNow := e.nowRFC3339()
 
 	// -----------------------------------------------------------------------
@@ -657,7 +836,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			}
 			fullPath := filepath.Clean(filepath.Join(propDir, entry.Name()))
 			seenProposalFiles[fullPath] = true
-			p, perr := parseProposalMarkdown(fullPath, defaultRootID, fallbackNow)
+			p, perr := parseProposalMarkdown(fullPath, fallbackNow)
 			if perr != nil {
 				var pe markdownParseError
 				if errors.As(perr, &pe) {
@@ -803,115 +982,21 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Upsert proposals (preserving monotonic patch_rev and terminal statuses).
+	// 1. Upsert proposals (preserving monotonic patch_rev, destination roots, and terminal statuses).
 	for _, item := range parsedProps {
-		p := item.prop
-		var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote, existingPayloadJSON string
-		var existingAppSHA, existingAppBy, existingAppliedBy, existingAuthorsJSON, existingCreatedBy, existingRevisedBy string
-		var existingPatchRev, existingAppRev int
-		hasExisting := tx.QueryRowContext(ctx, `
-			SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,''), payload_json,
-			       approved_patch_rev, approved_patch_sha, approved_by, applied_by, authors_json, created_by, revised_by
-			FROM proposals WHERE proposal_id = ?`, p.ProposalID).Scan(
-			&existingStatus, &existingPatchRev, &existingSnap, &existingResAt, &existingResBy, &existingResNote, &existingPayloadJSON,
-			&existingAppRev, &existingAppSHA, &existingAppBy, &existingAppliedBy, &existingAuthorsJSON, &existingCreatedBy, &existingRevisedBy,
-		) == nil
-		incomingRev := max(p.PatchRev, 1)
-
-		// #24: Never lower patch_rev during off-tx sync (protects against a
-		// concurrent local SUPERSEDE between Phase 1 read and Phase 2 upsert).
-		if hasExisting && incomingRev < existingPatchRev {
-			msg := fmt.Sprintf("sync kept DB row for %q: disk patch_rev %d < DB patch_rev %d", p.ProposalID, incomingRev, existingPatchRev)
-			rep.Warnings = append(rep.Warnings, msg)
-			rep.SkipSettle[p.ProposalID] = msg
+		var existingPtr *memory.Proposal
+		if exRow, qerr := scanProposal(tx.QueryRowContext(ctx, `SELECT `+proposalSelectCols+` FROM proposals WHERE proposal_id = ?`, item.prop.ProposalID)); qerr == nil {
+			existingPtr = &exRow
+		}
+		merged := mergeDiskProposal(item.prop, existingPtr, singleWriteRootID)
+		rep.Warnings = append(rep.Warnings, merged.Warnings...)
+		if merged.NeedsWriteBack {
+			rep.NeedsWriteBack = append(rep.NeedsWriteBack, merged.Prop.ProposalID)
+		}
+		if merged.SkipUpdate {
 			continue
 		}
-
-		// #24: Same rev with divergent patch on an open proposal -> warn and do
-		// not settle in this run so a concurrent mid-flight edit isn't applied.
-		if hasExisting && incomingRev == existingPatchRev && (existingStatus == "pending" || existingStatus == "contested" || existingStatus == "approved") {
-			existingPM := unmarshalMap(existingPayloadJSON)
-			existingPatch, _ := stringField(existingPM, "patch")
-			incomingPatch, _ := stringField(p.Payload, "patch")
-			if strings.TrimSpace(existingPatch) != "" && strings.TrimSpace(incomingPatch) != "" &&
-				strings.TrimRight(existingPatch, "\n") != strings.TrimRight(incomingPatch, "\n") {
-				msg := fmt.Sprintf("proposal %q patch diverged from DB at same patch_rev %d; synced from disk but skipping settlement in this run", p.ProposalID, incomingRev)
-				rep.Warnings = append(rep.Warnings, msg)
-				rep.SkipSettle[p.ProposalID] = msg
-			}
-		}
-
-		diskStatus := p.Status
-		if p.Status == "" {
-			if existingStatus != "" {
-				p.Status = existingStatus
-			} else {
-				p.Status = "pending"
-			}
-		} else if hasExisting && incomingRev <= existingPatchRev && proposalStatusRank(existingStatus) > proposalStatusRank(p.Status) {
-			// #35: Monotonic lifecycle at the same patch_rev (open < applied < reverted/rejected).
-			// Never downgrade applied -> pending or reverted -> applied when Markdown lagged.
-			p.Status = existingStatus
-			if isTerminalProposalStatus(existingStatus) {
-				rep.NeedsWriteBack = append(rep.NeedsWriteBack, p.ProposalID)
-			}
-		} else if hasExisting && incomingRev <= existingPatchRev && isTerminalProposalStatus(existingStatus) && diskStatus == "" {
-			rep.NeedsWriteBack = append(rep.NeedsWriteBack, p.ProposalID)
-		}
-		if p.SnapshotID == "" {
-			p.SnapshotID = existingSnap
-		}
-
-		// #99b: Carry forward approved_* pinning fields ONLY while rev & body patch_sha
-		// still match. If Markdown was edited (same rev or bumped rev), invalidate approval!
-		appRev := p.ApprovedPatchRev
-		appSHA := p.ApprovedPatchSHA
-		appBy := p.ApprovedBy
-		if hasExisting && appRev == 0 && existingAppRev > 0 {
-			appRev = existingAppRev
-			appSHA = existingAppSHA
-			appBy = existingAppBy
-		}
-		if p.Status == "approved" {
-			if appRev != incomingRev || (p.PatchSHA != "" && appSHA != p.PatchSHA) {
-				p.Status = "pending"
-				appRev = 0
-				appSHA = ""
-				appBy = ""
-			}
-		}
-		appliedBy := p.AppliedBy
-		if appliedBy == "" {
-			appliedBy = existingAppliedBy
-		}
-		mergedAuthors := collectProposalAuthors(p)
-		if len(mergedAuthors) == 0 && existingAuthorsJSON != "" {
-			mergedAuthors = unmarshalStringSlice(existingAuthorsJSON)
-		}
-		if p.CreatedBy == "" {
-			p.CreatedBy = existingCreatedBy
-		}
-		if p.RevisedBy == "" && incomingRev == existingPatchRev {
-			p.RevisedBy = existingRevisedBy
-		}
-
-		// #47: Preserve non-internal existing payload keys (e.g. keep_id, supersede_ids,
-		// content) when syncing legacy Markdown files that omit a ## Payload section.
-		if hasExisting && existingPayloadJSON != "" {
-			if existingPM := unmarshalMap(existingPayloadJSON); len(existingPM) > 0 {
-				if p.Payload == nil {
-					p.Payload = make(map[string]any)
-				}
-				for k, v := range existingPM {
-					if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
-						continue
-					}
-					if _, present := p.Payload[k]; !present {
-						p.Payload[k] = v
-					}
-				}
-			}
-		}
+		p := merged.Prop
 
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO proposals (
@@ -945,11 +1030,11 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				approved_by = excluded.approved_by,
 				applied_by = CASE WHEN excluded.applied_by != '' THEN excluded.applied_by ELSE proposals.applied_by END`,
 			p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
-			p.BaseSHA, incomingRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
+			p.BaseSHA, p.PatchRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
 			marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
 			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.RevisedBy,
-			marshalJSONString(mergedAuthors, "[]"), appRev, appSHA, appBy, appliedBy,
-			p.CreatedAt, existingResAt, existingResBy, existingResNote,
+			marshalJSONString(p.Authors, "[]"), p.ApprovedPatchRev, p.ApprovedPatchSHA, p.ApprovedBy, p.AppliedBy,
+			p.CreatedAt, p.ResolvedAt, p.ResolvedBy, p.ResolutionNote,
 		)
 		if err != nil {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped proposal %q (%q) on upsert: %v", p.ProposalID, item.path, err))
@@ -1099,12 +1184,18 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		}
 	}
 
-	// 3. Ingest mirrored snapshots/<proposal_id>.json so revert survives DB rebuild.
+	// 3. Ingest mirrored snapshots/<proposal_id>--rev<N>.json (or legacy <id>.json)
+	// so revert survives DB rebuild, binding snapshot_id strictly by (patch_rev, patch_sha) (#172).
+	type boundSnapChoice struct {
+		snapshotID string
+		exactRev   bool
+	}
+	chosenSnaps := make(map[string]boundSnapChoice)
 	for _, item := range parsedSnaps {
 		snap := item.snap
-		var exists int
-		_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM proposals WHERE proposal_id = ?`, snap.ProposalID).Scan(&exists)
-		if exists == 0 {
+		var propRev int
+		var propPatchSHA, propSnapID string
+		if err := tx.QueryRowContext(ctx, `SELECT patch_rev, patch_sha, snapshot_id FROM proposals WHERE proposal_id = ?`, snap.ProposalID).Scan(&propRev, &propPatchSHA, &propSnapID); err != nil {
 			continue
 		}
 		preBytes, _ := base64.StdEncoding.DecodeString(snap.PreContentB64)
@@ -1122,9 +1213,18 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			snap.SnapshotID, snap.ProposalID, snap.RootID, snap.RelPath, existedInt,
 			snap.PreSHA, snap.PostSHA, preBytes, snap.CreatedAt,
 		)
-		if !strings.Contains(item.name, "--pre-revert-") {
-			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, snap.SnapshotID, snap.ProposalID)
+		if propSnapID != "" {
+			continue
 		}
+		if matches, exact := snapshotMirrorMatchesProposal(snap, item.name, propRev, propPatchSHA); matches {
+			prev, hasPrev := chosenSnaps[snap.ProposalID]
+			if !hasPrev || (exact && !prev.exactRev) {
+				chosenSnaps[snap.ProposalID] = boundSnapChoice{snapshotID: snap.SnapshotID, exactRev: exact}
+			}
+		}
+	}
+	for pid, choice := range chosenSnaps {
+		_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, choice.snapshotID, pid)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1135,8 +1235,8 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 
 // loadProposalReadOnly builds an up-to-date in-memory view of one proposal
 // (merging SQLite and proposal_store Markdown when checkDisk is true) WITHOUT
-// writing to SQLite, audit_events, or Markdown files. Used by --dry-run
-// previews so dry-run stays strictly read-only.
+// writing to SQLite, audit_events, or Markdown files. Uses the same merge and
+// prune/malformed semantics as live sync so dry-run and live agree (#173).
 func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string, checkDisk bool) (memory.Proposal, error) {
 	dbProp, dbErr := e.getProposalByID(ctx, proposalID)
 	hasDB := dbErr == nil
@@ -1144,7 +1244,10 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 		return memory.Proposal{}, dbErr
 	}
 	if !checkDisk || strings.TrimSpace(proposalID) == "" {
-		return dbProp, dbErr
+		if !hasDB {
+			return memory.Proposal{}, fmt.Errorf("%w: proposal %q", memory.ErrNotFound, proposalID)
+		}
+		return dbProp, nil
 	}
 
 	_, propDir, _, _, enabled, err := e.resolveProposalStoreDirs("")
@@ -1152,25 +1255,46 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 		return memory.Proposal{}, err
 	}
 	if !enabled {
-		return dbProp, dbErr
+		if !hasDB {
+			return memory.Proposal{}, fmt.Errorf("%w: proposal %q", memory.ErrNotFound, proposalID)
+		}
+		return dbProp, nil
 	}
 
 	propPath := filepath.Clean(filepath.Join(propDir, sanitizeFilePart(proposalID)+".md"))
 	if _, statErr := os.Stat(propPath); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return dbProp, dbErr
+			// #173a: Match live sync pruning strictly — if the DB row's source_file
+			// belonged to propDir and no longer exists on disk, treat as pruned (ErrNotFound).
+			if hasDB {
+				if sf, ok := stringField(dbProp.Payload, "source_file"); ok {
+					cleanSF := filepath.Clean(sf)
+					if isUnderDir(propDir, cleanSF) {
+						if _, sfErr := os.Stat(cleanSF); errors.Is(sfErr, os.ErrNotExist) {
+							return memory.Proposal{}, fmt.Errorf("%w: proposal %q (source file pruned from proposal_store)", memory.ErrNotFound, proposalID)
+						}
+					}
+				}
+				return dbProp, nil
+			}
+			return memory.Proposal{}, fmt.Errorf("%w: proposal %q", memory.ErrNotFound, proposalID)
 		}
 		return memory.Proposal{}, fmt.Errorf("stat proposal %q: %w", propPath, statErr)
 	}
 
-	defaultRootID := e.defaultWriteRootID(ctx)
+	singleWriteRootID := e.unambiguousWriteRootID(ctx)
 	fallbackNow := e.nowRFC3339()
 
-	p, perr := parseProposalMarkdown(propPath, defaultRootID, fallbackNow)
+	p, perr := parseProposalMarkdown(propPath, fallbackNow)
 	if perr != nil {
 		var pe markdownParseError
 		if errors.As(perr, &pe) {
-			if hasDB && !isTerminalProposalStatus(dbProp.Status) {
+			// #173b: Match live sync — malformed Markdown with no existing DB row is
+			// skipped (never inserted), so both dry-run and live return ErrNotFound.
+			if !hasDB {
+				return memory.Proposal{}, fmt.Errorf("%w: proposal %q (malformed source not imported: %v)", memory.ErrNotFound, proposalID, pe.err)
+			}
+			if !isTerminalProposalStatus(dbProp.Status) {
 				cp := dbProp
 				pm := make(map[string]any, len(dbProp.Payload)+1)
 				for k, v := range dbProp.Payload {
@@ -1180,94 +1304,23 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 				cp.Payload = pm
 				return cp, nil
 			}
-			if !hasDB {
-				return memory.Proposal{
-					ProposalID: proposalID,
-					Status:     "pending",
-					Payload: map[string]any{
-						"_malformed_source": fmt.Sprintf("malformed proposal %q: %v", propPath, pe.err),
-					},
-				}, nil
-			}
 			return dbProp, nil
 		}
 		return memory.Proposal{}, fmt.Errorf("read proposal %q: %w", propPath, perr)
 	}
 	if p.ProposalID != proposalID {
-		return dbProp, dbErr
-	}
-
-	incomingRev := max(p.PatchRev, 1)
-	p.PatchRev = incomingRev
-	if hasDB && incomingRev < dbProp.PatchRev {
+		if !hasDB {
+			return memory.Proposal{}, fmt.Errorf("%w: proposal %q", memory.ErrNotFound, proposalID)
+		}
 		return dbProp, nil
 	}
-	if p.Status == "" {
-		if hasDB && dbProp.Status != "" {
-			p.Status = dbProp.Status
-		} else {
-			p.Status = "pending"
-		}
-	} else if hasDB && incomingRev <= dbProp.PatchRev && proposalStatusRank(dbProp.Status) > proposalStatusRank(p.Status) {
-		p.Status = dbProp.Status
-	}
-	if p.SnapshotID == "" && hasDB {
-		p.SnapshotID = dbProp.SnapshotID
-	}
-	if hasDB && p.ApprovedPatchRev == 0 && dbProp.ApprovedPatchRev > 0 {
-		p.ApprovedPatchRev = dbProp.ApprovedPatchRev
-		p.ApprovedPatchSHA = dbProp.ApprovedPatchSHA
-		p.ApprovedBy = dbProp.ApprovedBy
-	}
-	if p.Status == "approved" {
-		if p.ApprovedPatchRev != incomingRev || (p.PatchSHA != "" && p.ApprovedPatchSHA != p.PatchSHA) {
-			p.Status = "pending"
-			p.ApprovedPatchRev = 0
-			p.ApprovedPatchSHA = ""
-			p.ApprovedBy = ""
-		}
-	}
-	if p.AppliedBy == "" && hasDB {
-		p.AppliedBy = dbProp.AppliedBy
-	}
+
+	var existingPtr *memory.Proposal
 	if hasDB {
-		if p.CreatedBy == "" {
-			p.CreatedBy = dbProp.CreatedBy
-		}
-		if p.RevisedBy == "" && incomingRev == dbProp.PatchRev {
-			p.RevisedBy = dbProp.RevisedBy
-		}
-		if len(collectProposalAuthors(p)) == 0 && len(dbProp.Authors) > 0 {
-			p.Authors = append([]string(nil), dbProp.Authors...)
-		} else {
-			p.Authors = collectProposalAuthors(p)
-		}
-		if p.ResolvedAt == "" {
-			p.ResolvedAt = dbProp.ResolvedAt
-		}
-		if p.ResolvedBy == "" {
-			p.ResolvedBy = dbProp.ResolvedBy
-		}
-		if p.ResolutionNote == "" {
-			p.ResolutionNote = dbProp.ResolutionNote
-		}
-		if len(dbProp.Payload) > 0 {
-			if p.Payload == nil {
-				p.Payload = make(map[string]any)
-			}
-			for k, v := range dbProp.Payload {
-				if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
-					continue
-				}
-				if _, present := p.Payload[k]; !present {
-					p.Payload[k] = v
-				}
-			}
-		}
-	} else {
-		p.Authors = collectProposalAuthors(p)
+		existingPtr = &dbProp
 	}
-	return p, nil
+	merged := mergeDiskProposal(p, existingPtr, singleWriteRootID)
+	return merged.Prop, nil
 }
 
 // syncSingleProposalFromDisk refreshes one proposal (and its evidence subdir)
@@ -1286,15 +1339,28 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	propPath := filepath.Clean(filepath.Join(propDir, sanitizeFilePart(proposalID)+".md"))
 	if _, statErr := os.Stat(propPath); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
+			// #173a: Match full sync pruning — if a DB row's source_file belonged
+			// to propDir and was deleted from disk, prune it here too.
+			var pJSON string
+			if e.handles.RO.QueryRowContext(ctx, `SELECT payload_json FROM proposals WHERE proposal_id = ?`, proposalID).Scan(&pJSON) == nil {
+				if sf, ok := stringField(unmarshalMap(pJSON), "source_file"); ok {
+					cleanSF := filepath.Clean(sf)
+					if isUnderDir(propDir, cleanSF) {
+						if _, sfErr := os.Stat(cleanSF); errors.Is(sfErr, os.ErrNotExist) {
+							_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM proposals WHERE proposal_id = ?`, proposalID)
+						}
+					}
+				}
+			}
 			return nil
 		}
 		return fmt.Errorf("stat proposal %q: %w", propPath, statErr)
 	}
 
-	defaultRootID := e.defaultWriteRootID(ctx)
+	singleWriteRootID := e.unambiguousWriteRootID(ctx)
 	fallbackNow := e.nowRFC3339()
 
-	p, perr := parseProposalMarkdown(propPath, defaultRootID, fallbackNow)
+	p, perr := parseProposalMarkdown(propPath, fallbackNow)
 	if perr != nil {
 		var pe markdownParseError
 		if errors.As(perr, &pe) {
@@ -1341,87 +1407,15 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var existingStatus, existingSnap, existingResAt, existingResBy, existingResNote, existingPayloadJSON string
-	var existingAppSHA, existingAppBy, existingAppliedBy, existingAuthorsJSON, existingCreatedBy, existingRevisedBy string
-	var existingPatchRev, existingAppRev int
-	hasExisting := tx.QueryRowContext(ctx, `
-		SELECT status, patch_rev, snapshot_id, COALESCE(resolved_at,''), COALESCE(resolved_by,''), COALESCE(resolution_note,''), payload_json,
-		       approved_patch_rev, approved_patch_sha, approved_by, applied_by, authors_json, created_by, revised_by
-		FROM proposals WHERE proposal_id = ?`, p.ProposalID).Scan(
-		&existingStatus, &existingPatchRev, &existingSnap, &existingResAt, &existingResBy, &existingResNote, &existingPayloadJSON,
-		&existingAppRev, &existingAppSHA, &existingAppBy, &existingAppliedBy, &existingAuthorsJSON, &existingCreatedBy, &existingRevisedBy,
-	) == nil
-	incomingRev := max(p.PatchRev, 1)
+	var existingPtr *memory.Proposal
+	if exRow, qerr := scanProposal(tx.QueryRowContext(ctx, `SELECT `+proposalSelectCols+` FROM proposals WHERE proposal_id = ?`, p.ProposalID)); qerr == nil {
+		existingPtr = &exRow
+	}
+	merged := mergeDiskProposal(p, existingPtr, singleWriteRootID)
+	needsWriteBack := merged.NeedsWriteBack
 
-	// #106: Track when local DB terminal status is ahead of disk Markdown so
-	// Resolve can immediately retry write-back without needing curator run.
-	needsWriteBack := false
-	if !(hasExisting && incomingRev < existingPatchRev) {
-		diskStatus := p.Status
-		if p.Status == "" {
-			if existingStatus != "" {
-				p.Status = existingStatus
-			} else {
-				p.Status = "pending"
-			}
-			if hasExisting && incomingRev <= existingPatchRev && isTerminalProposalStatus(existingStatus) {
-				needsWriteBack = true
-			}
-		} else if hasExisting && incomingRev <= existingPatchRev && proposalStatusRank(existingStatus) > proposalStatusRank(p.Status) {
-			p.Status = existingStatus
-			if isTerminalProposalStatus(existingStatus) {
-				needsWriteBack = true
-			}
-		}
-		_ = diskStatus
-		if p.SnapshotID == "" {
-			p.SnapshotID = existingSnap
-		}
-		appRev := p.ApprovedPatchRev
-		appSHA := p.ApprovedPatchSHA
-		appBy := p.ApprovedBy
-		if hasExisting && appRev == 0 && existingAppRev > 0 {
-			appRev = existingAppRev
-			appSHA = existingAppSHA
-			appBy = existingAppBy
-		}
-		if p.Status == "approved" {
-			if appRev != incomingRev || (p.PatchSHA != "" && appSHA != p.PatchSHA) {
-				p.Status = "pending"
-				appRev = 0
-				appSHA = ""
-				appBy = ""
-			}
-		}
-		appliedBy := p.AppliedBy
-		if appliedBy == "" {
-			appliedBy = existingAppliedBy
-		}
-		mergedAuthors := collectProposalAuthors(p)
-		if len(mergedAuthors) == 0 && existingAuthorsJSON != "" {
-			mergedAuthors = unmarshalStringSlice(existingAuthorsJSON)
-		}
-		if p.CreatedBy == "" {
-			p.CreatedBy = existingCreatedBy
-		}
-		if p.RevisedBy == "" && incomingRev == existingPatchRev {
-			p.RevisedBy = existingRevisedBy
-		}
-		if hasExisting && existingPayloadJSON != "" {
-			if existingPM := unmarshalMap(existingPayloadJSON); len(existingPM) > 0 {
-				if p.Payload == nil {
-					p.Payload = make(map[string]any)
-				}
-				for k, v := range existingPM {
-					if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
-						continue
-					}
-					if _, present := p.Payload[k]; !present {
-						p.Payload[k] = v
-					}
-				}
-			}
-		}
+	if !merged.SkipUpdate {
+		mp := merged.Prop
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO proposals (
 				proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
@@ -1453,12 +1447,12 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 				approved_patch_sha = excluded.approved_patch_sha,
 				approved_by = excluded.approved_by,
 				applied_by = CASE WHEN excluded.applied_by != '' THEN excluded.applied_by ELSE proposals.applied_by END`,
-			p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
-			p.BaseSHA, incomingRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
-			marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
-			marshalJSONString(p.Discussion, "[]"), p.SnapshotID, p.Status, p.CreatedBy, p.RevisedBy,
-			marshalJSONString(mergedAuthors, "[]"), appRev, appSHA, appBy, appliedBy,
-			p.CreatedAt, existingResAt, existingResBy, existingResNote,
+			mp.ProposalID, mp.Kind, mp.ChangeKind, mp.RiskClass, mp.Scope, mp.TargetRef, mp.TargetPath,
+			mp.BaseSHA, mp.PatchRev, mp.PatchSHA, mp.Signature, mp.Summary, mp.Rationale,
+			marshalJSONString(mp.Payload, "{}"), marshalJSONString(mp.EvidenceIDs, "[]"),
+			marshalJSONString(mp.Discussion, "[]"), mp.SnapshotID, mp.Status, mp.CreatedBy, mp.RevisedBy,
+			marshalJSONString(mp.Authors, "[]"), mp.ApprovedPatchRev, mp.ApprovedPatchSHA, mp.ApprovedBy, mp.AppliedBy,
+			mp.CreatedAt, mp.ResolvedAt, mp.ResolvedBy, mp.ResolutionNote,
 		); err != nil {
 			return fmt.Errorf("sync single proposal %q: %w", proposalID, err)
 		}
@@ -1493,23 +1487,34 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	return nil
 }
 
-func (e *CoreEngine) defaultWriteRootID(ctx context.Context) string {
-	var id string
-	_ = e.handles.RO.QueryRowContext(ctx, `
+// unambiguousWriteRootID returns the sole active writable root_id if and only
+// if exactly one exists; returns "" when zero or multiple writable roots exist
+// so root-omitted Markdown files never silently jump across workspaces (P1).
+func (e *CoreEngine) unambiguousWriteRootID(ctx context.Context) string {
+	rows, err := e.handles.RO.QueryContext(ctx, `
 		SELECT root_id FROM knowledge_roots
-		WHERE status = 'active' AND promotion_policy = 'guardian'
-		ORDER BY root_id ASC LIMIT 1`).Scan(&id)
-	if id != "" {
-		return id
+		WHERE status = 'active'
+		  AND access_mode IN ('write_target', 'read_write')
+		  AND promotion_policy IN ('guardian', 'human_review', 'pr_only', 'auto')
+		ORDER BY root_id ASC LIMIT 2`)
+	if err != nil {
+		return ""
 	}
-	_ = e.handles.RO.QueryRowContext(ctx, `
-		SELECT root_id FROM knowledge_roots
-		WHERE status = 'active' AND access_mode IN ('write_target', 'read_write')
-		ORDER BY root_id ASC LIMIT 1`).Scan(&id)
-	return id
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 1 {
+		return ids[0]
+	}
+	return ""
 }
 
-func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Proposal, error) {
+func parseProposalMarkdown(path, fallbackNow string) (memory.Proposal, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return memory.Proposal{}, err
@@ -1559,9 +1564,6 @@ func parseProposalMarkdown(path, defaultRootID, fallbackNow string) (memory.Prop
 	targetRef := strings.TrimSpace(fm.TargetRef)
 	if targetRef == "" {
 		rootID := strings.TrimSpace(fm.RootID)
-		if rootID == "" {
-			rootID = defaultRootID
-		}
 		if rootID != "" && targetPath != "" {
 			targetRef = rootID + ":" + targetPath
 		} else {

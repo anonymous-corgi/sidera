@@ -220,16 +220,23 @@ func isValidSHA256Hex(s string) bool {
 }
 
 // IsPrivilegedDiscoverRequest reports whether a DiscoverRequest mutates
-// privileged governance/curation state (curation overlay fields, root
-// registration/retirement, or destructive target removal). Shared by the MCP
-// and HTTP adapters so worker sessions/tokens cannot bypass guardian/admin
-// gates by self-declaring an actor name.
+// privileged governance/curation state (curation overlay fields on upsert_target,
+// root registration/retirement, ad-hoc presaturate root registration, or
+// destructive target removal). Shared by the MCP and HTTP adapters so worker
+// sessions/tokens cannot bypass guardian/admin gates by self-declaring an actor
+// name, while preserving worker read/crawl filters such as check_drift(scope=...)
+// and presaturate(role=...).
 func IsPrivilegedDiscoverRequest(req memory.DiscoverRequest) bool {
 	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
 	case "remove_curation", "rename_curation", "mark_missing", "retire_root", "register_root":
 		return true
+	case "upsert_target":
+		return HasCurationFields(req)
+	case "presaturate":
+		return len(req.RootPaths) > 0
+	default:
+		return false
 	}
-	return HasCurationFields(req)
 }
 
 // IsPrivilegedReflectRequest reports whether a ReflectRequest mutates
@@ -260,6 +267,7 @@ func HasCurationFields(req memory.DiscoverRequest) bool {
 		strings.TrimSpace(req.Title) != "" ||
 		strings.TrimSpace(req.Summary) != "" ||
 		len(req.Tags) > 0 ||
+		strings.TrimSpace(req.PromotionPolicy) != "" ||
 		strings.TrimSpace(req.KnowledgeKind) != "" ||
 		strings.TrimSpace(req.Volatility) != "" ||
 		strings.TrimSpace(req.CanonicalStatus) != "" ||

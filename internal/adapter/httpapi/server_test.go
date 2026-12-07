@@ -266,19 +266,33 @@ func TestArchReview_HTTPPrivilegeBindingToAdminToken(t *testing.T) {
 		return r
 	}
 
-	// 1. Worker user-token CANNOT spoof guardian-agent on privileged /v1/discover mutations.
+	// 1. Worker user-token CANNOT spoof guardian-agent on privileged /v1/discover mutations
+	//    (including target promotion_policy and ad-hoc presaturate root_paths), while
+	//    check_drift(scope=...) and presaturate(role=...) remain allowed (#177, Re-review P2b).
 	for _, req := range []memory.DiscoverRequest{
 		{Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", Role: "rule", Actor: "guardian-agent"},
+		{Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", PromotionPolicy: "auto", Actor: "guardian-agent"},
 		{Mode: "remove_curation", RootID: "ws", RelPath: "doc.md", Actor: "guardian-agent"},
 		{Mode: "rename_curation", RootID: "ws", RelPath: "doc.md", RenameTo: "doc2.md", Actor: "guardian-agent"},
 		{Mode: "mark_missing", RootID: "ws", RelPath: "doc.md", Actor: "guardian-agent"},
 		{Mode: "retire_root", RootID: "ws", Actor: "guardian-agent"},
 		{Mode: "register_root", Root: &memory.RootSpec{RootID: "rogue", Path: tmp, AccessMode: "read_write"}, Actor: "guardian-agent"},
+		{Mode: "presaturate", RootPaths: []string{tmp}, Actor: "guardian-agent"},
 	} {
 		r := post("/v1/discover", "user-token", req)
 		r.Body.Close()
 		if r.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for worker token on privileged discover %q, got %d", req.Mode, r.StatusCode)
+		}
+	}
+	for _, req := range []memory.DiscoverRequest{
+		{Mode: "check_drift", Scope: "root:ws", Actor: "worker-1"},
+		{Mode: "presaturate", Role: "knowledge", Actor: "worker-1"},
+	} {
+		r := post("/v1/discover", "user-token", req)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("#177: expected 200 for worker token on non-privileged discover %+v, got %d", req, r.StatusCode)
 		}
 	}
 

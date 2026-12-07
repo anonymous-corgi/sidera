@@ -432,8 +432,8 @@ func TestReflectReadOnlyWorklistAndResolveWriteRootGate(t *testing.T) {
 		t.Fatalf("reflect diagnose must NOT mutate memory status, got %+v", checkStale.Memories)
 	}
 
-	// Queue a proposal targeting scan_only root -> Resolve MUST refuse!
-	badProp, err := eng.Reflect(ctx, memory.ReflectRequest{
+	// #174: Submitting a proposal targeting scan_only root MUST be refused up front at Reflect(propose)!
+	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
 			Kind:      "promote_to_target",
@@ -443,16 +443,8 @@ func TestReflectReadOnlyWorklistAndResolveWriteRootGate(t *testing.T) {
 			Rationale: "Should be blocked",
 			Payload:   map[string]any{"content": "forbidden"},
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: badProp.Proposal.ProposalID,
-		Decision:   "approve",
-		ApplyWrite: true,
 	}); err == nil {
-		t.Fatalf("expected Resolve to refuse promoting into scan_only root")
+		t.Fatalf("expected Reflect(propose) to refuse targeting scan_only root")
 	}
 
 	// Queue a valid proposal targeting write_root -> Resolve writes file and marks memory promoted!

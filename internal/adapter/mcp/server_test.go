@@ -163,13 +163,17 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("expected 5 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
 
-	// Opus B1 + #132 + #135: restricted MCP MUST block curation, role/title, mark_missing, retire_root, and register_root mutations.
+	// Opus B1 + #132 + #135 + #177 + Re-review P2b: restricted MCP MUST block curation,
+	// role/title/promotion_policy on upsert_target, mark_missing, retire_root, register_root,
+	// and ad-hoc presaturate root_paths, while ALLOWING check_drift(scope=...) and presaturate(role=...).
 	for _, args := range []map[string]any{
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "canonical_status": "canonical", "authority_weight": 2.0},
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "role": "rule"},
+		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "promotion_policy": "auto"},
 		{"mode": "mark_missing", "root_id": "docs", "rel_path": "foo.md"},
 		{"mode": "retire_root", "root_id": "docs"},
 		{"mode": "register_root", "root": map[string]any{"root_id": "rogue", "path": "/tmp"}},
+		{"mode": "presaturate", "root_paths": []string{"/tmp"}},
 	} {
 		curateAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "sidera_discover",
@@ -177,6 +181,18 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		})
 		if err == nil && (curateAttempt == nil || !curateAttempt.IsError) {
 			t.Fatalf("expected restricted MCP to reject %v on sidera_discover, got %+v", args, curateAttempt)
+		}
+	}
+	for _, args := range []map[string]any{
+		{"mode": "check_drift", "scope": "root:docs"},
+		{"mode": "presaturate", "role": "knowledge"},
+	} {
+		okAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "sidera_discover",
+			Arguments: args,
+		})
+		if err != nil || okAttempt == nil || okAttempt.IsError {
+			t.Fatalf("#177: expected restricted MCP to allow %v on sidera_discover, got err=%v res=%+v", args, err, okAttempt)
 		}
 	}
 
