@@ -1520,3 +1520,282 @@ path_rules:
 		t.Fatalf("#171: expected diagnose pending_proposals awaiting_human reason starting with 'human inspection required:', got %+v", diag.PendingProposals)
 	}
 }
+
+func TestRound9_179_SyncPrunesEvidenceDuplicateAndGuardianGuardMatrix(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "proposal-store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "unmatched"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+
+	origDoc := "# Doc\nline 1\n"
+	docPath := filepath.Join(wsDir, "docs", "doc.md")
+	_ = os.WriteFile(docPath, []byte(origDoc), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "unmatched", "secret.md"), []byte("# Unmatched\nline 1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, ".sidera-policy.yaml"), []byte(`
+max_diff_lines_default: 50
+risk_classes:
+  small_doc:
+    max_added_lines: 2
+    max_diff_lines: 20
+path_rules:
+  - glob: "docs/**"
+    risk_class: small_doc
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ProposalStore.Dir = storeDir
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// --- Part A: Restore 3 lost behaviors (proposal prune, evidence prune, duplicate evidence) ---
+	p1, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-SYNC-PRUNE",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/doc.md",
+			Summary:    "Add one line",
+			BaseSHA:    shaHex(origDoc),
+			Patch:      "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line 1\n+line 2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate evidence submission MUST return status "duplicate" and not create a second row.
+	ev1, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "evidence", Actor: "worker-2",
+		Evidence: &memory.EvidenceInput{
+			ProposalID: "P-SYNC-PRUNE",
+			Kind:       "verified",
+			PatchRev:   1,
+			RootConvID: "conv-1",
+			TaskID:     "task-1",
+			Note:       "first verification",
+		},
+	})
+	if err != nil || ev1.Status != "applied" || ev1.EvidenceFile == "" {
+		t.Fatalf("#179: expected first evidence applied with EvidenceFile, got err=%v resp=%+v", err, ev1)
+	}
+	evDup, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "evidence", Actor: "worker-2",
+		Evidence: &memory.EvidenceInput{
+			ProposalID: "P-SYNC-PRUNE",
+			Kind:       "verified",
+			PatchRev:   1,
+			RootConvID: "conv-1",
+			TaskID:     "task-1",
+			Note:       "repeated verification",
+		},
+	})
+	if err != nil || evDup.Status != "duplicate" {
+		t.Fatalf("#179: expected duplicate evidence status, got err=%v resp=%+v", err, evDup)
+	}
+
+	// Delete evidence .md from disk -> sync_proposals MUST prune evidence DB row!
+	if err := os.Remove(ev1.EvidenceFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	evCat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-SYNC-PRUNE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evCat.Evidence) != 0 {
+		t.Fatalf("#179: deleted evidence .md was not pruned by sync_proposals: %+v", evCat.Evidence)
+	}
+
+	// Delete proposal .md from disk -> sync_proposals MUST prune proposal DB row!
+	if err := os.Remove(filepath.Join(storeDir, "proposals", "P-SYNC-PRUNE.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	pCat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pCat.Proposals {
+		if p.ProposalID == "P-SYNC-PRUNE" {
+			t.Fatalf("#179: deleted proposal .md was not pruned by sync_proposals")
+		}
+	}
+
+	// --- Part B: Guardian guard matrix ---
+	// 1. Default-deny unmatched path: refused up front at Reflect(propose) AND at Resolve if dropped via Markdown.
+	unmatchedPatch := "--- a/unmatched/secret.md\n+++ b/unmatched/secret.md\n@@ -1,2 +1,3 @@\n # Unmatched\n line 1\n+line 2\n"
+	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-UNMATCHED",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "unmatched",
+			TargetRef:  "ws:unmatched/secret.md",
+			Summary:    "Edit unmatched path",
+			BaseSHA:    shaHex("# Unmatched\nline 1\n"),
+			Patch:      unmatchedPatch,
+		},
+	}); !errors.Is(err, memory.ErrForbidden) {
+		t.Fatalf("#179: expected default-deny ErrForbidden at propose for unmatched path, got %v", err)
+	}
+	unmatchedMD := "---\nproposal_id: P-UNMATCHED-DISK\nkind: file_patch\nchange_kind: modify\nstatus: pending\nscope: unmatched\ntarget_ref: ws:unmatched/secret.md\ntarget_path: unmatched/secret.md\nbase_sha: " + shaHex("# Unmatched\nline 1\n") + "\npatch_rev: 1\ncreated_by: worker-1\n---\n\n## Summary\nUnmatched disk drop\n\n## Patch\n```diff\n" + unmatchedPatch + "```\n"
+	_ = os.WriteFile(filepath.Join(storeDir, "proposals", "P-UNMATCHED-DISK.md"), []byte(unmatchedMD), 0o644)
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	pCatUnm, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unmSHA string
+	for _, p := range pCatUnm.Proposals {
+		if p.ProposalID == "P-UNMATCHED-DISK" {
+			unmSHA = p.PatchSHA
+		}
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-UNMATCHED-DISK", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: unmSHA, Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrForbidden) {
+		t.Fatalf("#179: expected default-deny ErrForbidden at Resolve for unmatched disk proposal, got %v", err)
+	}
+
+	// 2. --rev required on guardian root
+	pGood, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-GOOD",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/doc.md",
+			Summary:    "Add line 2",
+			BaseSHA:    shaHex(origDoc),
+			Patch:      "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line 1\n+line 2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 0, ExpectedPatchSHA: pGood.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrInvalidInput) {
+		t.Fatalf("#179: expected ErrInvalidInput when --rev omitted on guardian root, got %v", err)
+	}
+
+	// 3. Missing base_sha on guardian root for existing file
+	pNoBase, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-NO-BASE",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/doc.md",
+			Summary:    "Missing base_sha",
+			Patch:      "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line 1\n+line 2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-NO-BASE", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pNoBase.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrInvalidInput) || !strings.Contains(err.Error(), "missing_base_sha") {
+		t.Fatalf("#179: expected missing_base_sha ErrInvalidInput on guardian root, got %v", err)
+	}
+
+	// 4. max_added_lines policy limit (small_doc caps max_added_lines=2; patch adds 3 lines)
+	pBig, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-MAX-ADDED",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/doc.md",
+			Summary:    "Exceed max_added_lines",
+			BaseSHA:    shaHex(origDoc),
+			Patch:      "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,5 @@\n # Doc\n line 1\n+a\n+b\n+c\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-MAX-ADDED", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pBig.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "max_added_lines") {
+		t.Fatalf("#179: expected max_added_lines refusal, got %v", err)
+	}
+
+	// 5. approved pin invalidation on body edit on disk
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: false,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pGood.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "approved" {
+		t.Fatalf("#179: expected approve without apply-write to succeed, got err=%v res=%+v", err, res)
+	}
+	// Mutate the patch body in P-GOOD.md on disk (same rev=1, altered line) -> sync clears approval / pin invalidates!
+	goodMDPath := filepath.Join(storeDir, "proposals", "P-GOOD.md")
+	rawGoodMD, _ := os.ReadFile(goodMDPath)
+	tamperedMD := strings.Replace(string(rawGoodMD), "+line 2", "+line 2 tampered", 1)
+	_ = os.WriteFile(goodMDPath, []byte(tamperedMD), 0o644)
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pGood.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("#179: expected ErrConflict on tampered approved proposal body, got %v", err)
+	}
+	// Restore original P-GOOD.md so we can test human apply -> already applied -> revert guards.
+	_ = os.WriteFile(goodMDPath, rawGoodMD, 0o644)
+	_ = p1
+
+	// 6. Revert of non-applied proposal refused without --force
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-NO-BASE", Decision: "revert", Actor: "alice-op",
+	}); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("#179: expected ErrConflict reverting non-applied proposal, got %v", err)
+	}
+
+	// 7. Human applies P-GOOD -> re-approving already applied proposal fails with ErrConflict
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pGood.Proposal.PatchSHA, Actor: "alice-op",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("#179: human apply P-GOOD failed: err=%v res=%+v", err, res)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pGood.Proposal.PatchSHA, Actor: "alice-op",
+	}); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("#179: expected ErrConflict approving already-applied proposal, got %v", err)
+	}
+
+	// 8. Guardian CANNOT revert a human-applied proposal (ErrForbidden)!
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-GOOD", Decision: "revert", Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrForbidden) {
+		t.Fatalf("#179: expected ErrForbidden when guardian attempts to revert human-applied proposal, got %v", err)
+	}
+}

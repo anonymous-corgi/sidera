@@ -393,7 +393,7 @@ func (p QuorumPolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeK
 	for _, cname := range matchedClasses {
 		rule, ok := p.RiskClasses[cname]
 		if !ok {
-			return EffectiveRule{}, fmt.Errorf("unknown risk_class %q in quorum policy", cname)
+			return EffectiveRule{}, fmt.Errorf("unknown risk_class %q in policy", cname)
 		}
 
 		reqVer := 1

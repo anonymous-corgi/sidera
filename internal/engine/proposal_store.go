@@ -563,7 +563,7 @@ func (e *CoreEngine) loadSnapshotMirrorForProposal(proposalID string, patchRev i
 }
 
 // retryPendingWriteBacks repairs terminal proposal statuses whose Markdown
-// mirror lagged behind local SQLite (#106), independent of quorum_live_apply.
+// mirror lagged behind local SQLite (#106), independent of guardian_live_apply.
 func (e *CoreEngine) retryPendingWriteBacks(ctx context.Context, proposalIDs []string) (repaired int, warnings []string) {
 	seen := make(map[string]bool)
 	for _, pid := range proposalIDs {

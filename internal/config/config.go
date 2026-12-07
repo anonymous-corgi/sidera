@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
 	"gopkg.in/yaml.v3"
 )
 
@@ -250,23 +251,23 @@ func Load(path string) (Config, error) {
 	}
 
 	if path == "" && (strings.EqualFold(os.Getenv("SIDERA_REQUIRE_CONFIG"), "true") || os.Getenv("SIDERA_REQUIRE_CONFIG") == "1") {
-		return cfg, fmt.Errorf("SIDERA_REQUIRE_CONFIG is set but no memory.yaml config file was found (pass -c or set SIDERA_CONFIG)")
+		return cfg, fmt.Errorf("%w: SIDERA_REQUIRE_CONFIG is set but no memory.yaml config file was found (pass -c or set SIDERA_CONFIG)", memory.ErrInvalidInput)
 	}
 
 	if path != "" {
 		expanded, err := ExpandPath(path)
 		if err != nil {
-			return cfg, fmt.Errorf("expand config path: %w", err)
+			return cfg, fmt.Errorf("%w: expand config path: %v", memory.ErrInvalidInput, err)
 		}
 		data, err := os.ReadFile(expanded)
 		if err != nil {
-			return cfg, fmt.Errorf("read config %q: %w", expanded, err)
+			return cfg, fmt.Errorf("%w: read config %q: %v", memory.ErrInvalidInput, expanded, err)
 		}
 		if len(bytes.TrimSpace(data)) > 0 {
 			dec := yaml.NewDecoder(bytes.NewReader(data))
 			dec.KnownFields(true)
 			if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-				return cfg, fmt.Errorf("parse config %q: %w", expanded, err)
+				return cfg, fmt.Errorf("%w: parse config %q: %v", memory.ErrInvalidInput, expanded, err)
 			}
 		}
 		if abs, aerr := filepath.Abs(expanded); aerr == nil {
@@ -304,13 +305,17 @@ func (c Config) Validate() error {
 		"read_only":    true,
 		"auto":         true,
 	}
+	srcPrefix := ""
+	if strings.TrimSpace(c.LoadedFrom) != "" {
+		srcPrefix = fmt.Sprintf("config %q: ", c.LoadedFrom)
+	}
 	for _, r := range append(append([]RootConfig{}, c.ScanRoots...), c.WriteRoots...) {
 		p := strings.ToLower(strings.TrimSpace(r.PromotionPolicy))
 		if p == "quorum" {
-			return fmt.Errorf("promotion_policy \"quorum\" on root %q has been retired; explicitly choose guardian, human_review, pr_only, read_only, or auto", r.ID)
+			return fmt.Errorf("%w: %spromotion_policy \"quorum\" on root %q has been retired; explicitly choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput, srcPrefix, r.ID)
 		}
 		if p != "" && !validPolicies[p] {
-			return fmt.Errorf("invalid promotion_policy %q on root %q (expected guardian, human_review, pr_only, read_only, or auto)", r.PromotionPolicy, r.ID)
+			return fmt.Errorf("%w: %sinvalid promotion_policy %q on root %q (expected guardian, human_review, pr_only, read_only, or auto)", memory.ErrInvalidInput, srcPrefix, r.PromotionPolicy, r.ID)
 		}
 	}
 	return nil

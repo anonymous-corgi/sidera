@@ -60,24 +60,27 @@ go build -o sidera ./cmd/sidera
 # Sync Markdown proposals & per-session evidence into local SQLite index
 ./sidera discover --sync-proposals
 
-# Preview a proposal apply without mutating SQLite, Markdown, or target files (strictly read-only)
-./sidera resolve P-20261129-fix --approve --apply-write --dry-run \
+# Preview a Tier 1 proposal apply without mutating SQLite, Markdown, or target files
+# (CLI --dry-run opens SQLite strictly read-only; run `sidera doctor` first after editing memory.yaml)
+./sidera resolve P-20261129-doc-fix --approve --apply-write --dry-run \
   --rev 1 --patch-sha <patch_sha> --actor guardian-agent
 
 # Record independent per-session typed evidence (hit | verified | failed | objection)
-./sidera reflect evidence --proposal-id P-20261129-fix --kind verified \
+./sidera reflect evidence --proposal-id P-20261129-doc-fix --kind verified \
   --root-conv-id conv-1 --task-id task-42 --note "Verified fix cleanly"
 
-# Approve a Tier 2 / protected proposal explicitly (on guardian roots,
+# Preview or approve a Tier 2 / protected proposal explicitly (on guardian roots,
 # pin --rev and --patch-sha from `sidera reflect` pending_proposals[] and pass
 # an explicit --actor listed in governance.human_actors; never export a human
 # identity in $SIDERA_ACTOR)
-./sidera resolve P-20261129-fix --approve --allow-protected --apply-write \
+./sidera resolve P-20261129-rule-fix --approve --allow-protected --apply-write --dry-run \
+  --rev 1 --patch-sha <patch_sha> --actor your-handle
+./sidera resolve P-20261129-rule-fix --approve --allow-protected --apply-write \
   --rev 1 --patch-sha <patch_sha> --actor your-handle
 
 # Roll back any applied file write in one step using its pre-write snapshot
-# (captures a pre-revert safety snapshot; --force overrides status/post_sha guards after human review)
-./sidera revert P-20261129-fix --actor your-handle
+# (captures a pre-revert safety snapshot; --force overrides status/post_sha guards on guardian/human_review roots for human operators)
+./sidera revert P-20261129-doc-fix --actor your-handle
 ```
 *(Live Tier 1 writes are disabled by default via `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded. All relative paths in `memory.yaml` — including `database.path`, `curation.file`, `proposal_store.dir`, root `path`, and `policy_file` — resolve against `memory.yaml`'s directory, not the caller's working directory.)*
 
@@ -86,9 +89,13 @@ For single-operator or small-team setups where an explicitly launched **Guardian
 
 1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml).
 2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human; set `SIDERA_ACTOR` only to agent identities like `guardian-agent` or `worker-1`, never a `human_actors` handle). Non-human actor names containing the reserved words `guardian` or `maintenance` are treated as Guardian identities (and `governance.human_actors` is always checked first, so a configured human handle such as `maintenance-lead` still counts as human).
-3. **Upgrading legacy `quorum` deployments (retired):** Quorum automatic settlement (`promotion_policy: quorum`, `lifecycle.quorum_live_apply`, `sidera curator run`) has been retired.
+3. **Upgrading legacy `quorum` deployments (retired):** Quorum automatic settlement (`promotion_policy: quorum`, `lifecycle.quorum_live_apply`, `sidera curator run`) has been retired and is strictly rejected on config load (exit code `2`).
    - Remove `lifecycle.quorum_live_apply` from `memory.yaml` and replace `promotion_policy: quorum` with `guardian`, `human_review`, `pr_only`, or `read_only`.
-   - Existing SQLite databases with legacy `promotion_policy = 'quorum'` rows continue to open cleanly (emitting a `ConfigWarnings` notice); approvals/applies on those legacy rows are hard-blocked until explicitly migrated in `memory.yaml`, while configured `governance.human_actors` can still `reject` open legacy proposals and `revert` already-applied legacy writes via preserved `file_snapshots`.
+   - **Shared `memory.yaml` multi-host upgrade order:** When multiple hosts share one `memory.yaml` on a synced volume, upgrade in two steps so older strict binaries and newer binaries do not collide:
+     1. Edit the shared `memory.yaml` first to a cross-compatible baseline — remove `lifecycle.quorum_live_apply` and set affected roots to `human_review` (or `read_only`), without adding newer keys (`governance:`, `curation:`, `guardian_live_apply:`) yet.
+     2. Upgrade the `sidera` binary on every host sharing that `memory.yaml`.
+     3. Switch `memory.yaml` to `promotion_policy: guardian`, `governance.human_actors`, `curation.file`, and `lifecycle.guardian_live_apply`, then run `sidera doctor` on each host.
+   - Existing SQLite databases with lingering `promotion_policy = 'quorum'` rows still open cleanly (emitting a `ConfigWarnings` notice), but all proposal actions on lingering `quorum` roots are refused until migrated in `memory.yaml` and synced with `sidera doctor`.
    - **Switching to `guardian`:** Add explicit default-deny `path_rules` globs for Tier 1 paths (`docs/**`, `skills/**`) and `protected: true` for Tier 2 paths (`rules/**`, `standards/**`, `INDEX.md`). Keep existing `risk_classes` names (or supersede/reject old proposals) and note that unattributed/adapter-default open proposals surface as `awaiting_human: true`.
 4. Run `sidera doctor` to verify all resolved paths and every root's `policy_file`, test strictly read-only shadow dry-runs (`resolve ... --approve --apply-write --dry-run`), and then set `lifecycle.guardian_live_apply: true`.
 5. Keep `curation.file` versioned as your durable Tier 0 overlay. When unset, Sidera keeps using `<config_dir>/curation.yaml` if it already exists, and otherwise defaults to `curation.yaml` next to `memory.db`. If you share one `memory.yaml` across machines with local per-machine DBs, set `curation.file` explicitly (relative values resolve against `memory.yaml`'s directory).
@@ -120,8 +127,8 @@ Sidera returns semantic exit codes for scripting and agent automation: `0` succe
 
 ### 8. Recovery Boundary, Schema Upgrades & Rollback
 **Recovery boundary (what can be rebuilt vs. what must be backed up):**
-- **Rebuildable from disk/config:** `knowledge_roots` (from `memory.yaml`), `knowledge_targets` + `knowledge_links` (from workspace files + `curation.yaml` via `sidera discover`), and `proposals` / `proposal_evidence` / `file_snapshots` (from `proposal_store` via `sidera discover --mode sync_proposals`).
-- **SQLite-only source of truth (back up `memory.db`!):** L1 `memories` (including supersession history), `source_registry`, `recall_logs` / `recall_impressions`, `target_stats`, `diagnose_dismissals`, and `audit_events` live solely in `memory.db`. Back up `memory.db` periodically using SQLite online backup (`sqlite3 memory.db "VACUUM INTO 'memory.backup.db';"`).
+- **Rebuildable from disk/config:** config-declared `knowledge_roots` (from `memory.yaml`), `knowledge_targets` + `knowledge_links` (from workspace files + `curation.yaml` via `sidera discover`), and `proposals` / `proposal_evidence` / `file_snapshots` (from `proposal_store` via `sidera discover --sync-proposals`).
+- **SQLite-only source of truth (back up `memory.db`!):** L1 `memories` (including supersession history), runtime-registered `knowledge_roots` (added via `--register-root` or `discover --presaturate <path>` outside `memory.yaml`), `source_registry`, `recall_logs` / `recall_impressions`, `target_stats`, `target_feedback_events`, `diagnose_dismissals`, and `audit_events` live solely in `memory.db`. Back up `memory.db` periodically using SQLite online backup (`sqlite3 memory.db "VACUUM INTO 'memory.backup.db';"`).
 
 Sidera tracks SQLite schema versions via `PRAGMA user_version` (currently `v6`) and refuses to open a database created by a newer binary (no silent downgrade). Before any destructive schema upgrade (e.g. upgrading a pre-v4 DB where `knowledge_targets` is rebuilt), Sidera automatically creates a consistent SQLite backup next to the database via `VACUUM INTO '<db>.pre-v4.bak'` and sets `needs_presaturate` until an unfiltered clean `sidera discover` completes.
 
@@ -145,7 +152,8 @@ cp ~/.local/share/sidera/memory.db.pre-v4.bak ~/.local/share/sidera/memory.db
 # 1. Stop any running sidera serve / mcp processes using memory.db
 # 2. Copy the current memory.db aside first (this path restores no backup)
 cp ~/.local/share/sidera/memory.db ~/.local/share/sidera/memory.db.v6-aside
-# 3. Restore your v5-compatible memory.yaml (removing newer config keys such as `governance:` if the v5 binary rejects them)
+# 3. Restore your v5-compatible memory.yaml (removing newer config keys such as `governance:` if the v5 binary rejects them).
+#    Note: policy files omitting `quorum:` on `risk_classes` entries require adding `quorum: 1` back if rolling back to older binaries (e.g. `c2b238d`).
 # 4. Step user_version back to 5 in place (v6 only adds a defaulted column)
 sqlite3 ~/.local/share/sidera/memory.db "PRAGMA user_version = 5;"
 # 5. Verify with the v5 sidera binary

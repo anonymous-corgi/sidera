@@ -899,3 +899,51 @@ write_roots:
 		t.Fatalf("P2a: resolve --dry-run mutated user_version from 5 to %d", uv)
 	}
 }
+
+func TestRound9_175_ConfigLoadAndValidationExitCode2(t *testing.T) {
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+
+	runCLI := func(args ...string) (string, error) {
+		cmd := cli.NewRootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	// 1. Retired lifecycle.quorum_live_apply -> ExitUsage (2) with config path & line.
+	cfgQuorumFlag := filepath.Join(tmp, "quorum-flag.yaml")
+	_ = os.WriteFile(cfgQuorumFlag, []byte("version: 1\nlifecycle:\n  quorum_live_apply: true\n"), 0o644)
+	_, err := runCLI("--config", cfgQuorumFlag, "doctor")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage || !strings.Contains(err.Error(), cfgQuorumFlag) || !strings.Contains(err.Error(), "quorum_live_apply") {
+		t.Fatalf("#175: expected ExitUsage (2) with config path for quorum_live_apply, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+
+	// 2. Retired promotion_policy: quorum -> ExitUsage (2) with config path & root ID.
+	cfgQuorumPol := filepath.Join(tmp, "quorum-pol.yaml")
+	_ = os.WriteFile(cfgQuorumPol, []byte(fmt.Sprintf("version: 1\nwrite_roots:\n  - id: legacy-root\n    path: %s\n    promotion_policy: quorum\n", wsDir)), 0o644)
+	_, err = runCLI("--config", cfgQuorumPol, "doctor")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage || !strings.Contains(err.Error(), cfgQuorumPol) || !strings.Contains(err.Error(), "legacy-root") {
+		t.Fatalf("#175: expected ExitUsage (2) with config path & root id for promotion_policy: quorum, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+
+	// 3. Unknown YAML key -> ExitUsage (2).
+	cfgBadKey := filepath.Join(tmp, "bad-key.yaml")
+	_ = os.WriteFile(cfgBadKey, []byte("version: 1\nunknown_top_key: true\n"), 0o644)
+	_, err = runCLI("--config", cfgBadKey, "doctor")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage {
+		t.Fatalf("#175: expected ExitUsage (2) for unknown config key, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+
+	// 4. SIDERA_REQUIRE_CONFIG=1 with no config -> ExitUsage (2).
+	t.Setenv("SIDERA_REQUIRE_CONFIG", "1")
+	t.Setenv("SIDERA_CONFIG", "")
+	_, err = runCLI("doctor")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage {
+		t.Fatalf("#175: expected ExitUsage (2) for SIDERA_REQUIRE_CONFIG=1 without config, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+}
