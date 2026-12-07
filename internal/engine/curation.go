@@ -1854,9 +1854,21 @@ func (e *CoreEngine) recomputeSingleTargetAndFamilyWithHash(ctx context.Context,
 		if changedAt == "" {
 			changedAt = nowStr
 		}
+		var curHash string
+		_ = tx.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(&curHash)
 		if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET content_hash = ?, content_changed_at = ?, updated_at = ? WHERE target_key = ?`,
 			commitHash, changedAt, nowStr, targetKey); err != nil {
 			return err
+		}
+		// #120 + #195 + Arch P3: Auto-clear stale misleading feedback tied to the
+		// previous content_hash inside the same transaction that advances the hash.
+		if curHash != "" && !strings.EqualFold(curHash, commitHash) {
+			if _, err := tx.ExecContext(ctx, `UPDATE target_stats SET negative_count = 0 WHERE target_key = ?`, targetKey); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE target_feedback_events SET cleared_at = ? WHERE target_key = ? AND signal = 'misleading' AND cleared_at = ''`, nowStr, targetKey); err != nil {
+				return err
+			}
 		}
 	}
 

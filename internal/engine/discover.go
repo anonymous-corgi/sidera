@@ -428,11 +428,18 @@ func (e *CoreEngine) adoptRootID(
 		}
 	}
 
-	// Rewrite cross-target references, links, stats, impressions, feedback, snapshots, and proposals.
+	// Rewrite cross-target references, derived scopes (#194), links, stats, impressions, feedback, snapshots, and proposals.
+	oldScopePrefix := "root:" + oldID
+	newScopePrefix := "root:" + newID
+	oldScopeLen := len(oldScopePrefix)
 	rewriteStmts := []struct {
 		sql  string
 		args []any
 	}{
+		{
+			`UPDATE knowledge_targets SET scope = ? || SUBSTR(scope, ?) WHERE root_id = ? AND (scope = ? OR SUBSTR(scope, 1, ?) = ?)`,
+			[]any{newScopePrefix, oldScopeLen + 1, newID, oldScopePrefix, oldScopeLen + 1, oldScopePrefix + ":"},
+		},
 		{
 			`UPDATE knowledge_targets SET parent_skill_key = ? || SUBSTR(parent_skill_key, ?) WHERE SUBSTR(parent_skill_key, 1, ?) = ?`,
 			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
@@ -1513,8 +1520,15 @@ func (e *CoreEngine) reindexSingleTargetWithPre(
 		}
 		isLegacy := legacyAudit[targetKey]
 
+		// #190 & Arch P2b: Diff existing SQLite columns against pre-write bytes
+		// ONLY when the existing row was actually indexed from those exact pre-write
+		// bytes (prevHash == sha256(preBytes)). If the row lags two or more writes
+		// behind (or frontmatter was hand-edited before apply), its history relative
+		// to preBytes is unknown — merge trusted audit_events + SQLite-only enriched
+		// fields and let all other columns follow the new file.
+		preMatchesIndexed := hasExisting && hasPre && preExisted && prevHash != "" && strings.EqualFold(prevHash, sha256Hex(preBytes))
 		switch {
-		case hasExisting && hasPre && preExisted:
+		case preMatchesIndexed:
 			preMeta, preHash := extractFileMetadataFromBytes(preBytes, "", relPath, root)
 			preBase := mergeTargetPrecedence(root, relPath, preMeta, preHash, CurationEntry{}, nil)
 			prevAliasesSlice := unmarshalStringSlice(prevAliases)
@@ -1563,10 +1577,18 @@ func (e *CoreEngine) reindexSingleTargetWithPre(
 			if (isLegacy || ae.Volatility != "") && prevVolatility != "" && prevVolatility != preBase.Volatility {
 				ovEntry.Volatility = prevVolatility
 			}
-		case hasAudit:
-			ovEntry = ae
-		case hasPre && !preExisted:
-			// Newly created file with no curation audit: follow new file metadata.
+		case hasAudit || hasPre:
+			if hasAudit {
+				ovEntry = ae
+			}
+			if hasExisting {
+				if ovEntry.EnrichedSummary == "" && strings.TrimSpace(prevEnrichedSummary) != "" {
+					ovEntry.EnrichedSummary = strings.TrimSpace(prevEnrichedSummary)
+				}
+				if ovEntry.EnrichedHash == "" && strings.TrimSpace(prevEnrichedHash) != "" {
+					ovEntry.EnrichedHash = strings.TrimSpace(prevEnrichedHash)
+				}
+			}
 		default:
 			preserveCurated = true
 		}

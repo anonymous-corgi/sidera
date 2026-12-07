@@ -2771,3 +2771,348 @@ path_rules:
 		t.Fatalf("#192: expected origC restored, got %q", string(got))
 	}
 }
+
+func TestRound11_190_194_195_TwoAppliesBehindAdoptedScopeAndFeedbackClear(t *testing.T) {
+	ctx := context.Background()
+
+	// --- #190 & Arch P2b: Two applies behind (two hosts) + hand-edit before apply (one host) ---
+	t.Run("190_two_applies_behind_and_hand_edit_before_apply", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		v0 := "---\ntitle: Runbook V0\ndescription: Old summary v0\nstatus: archived\nauthority_weight: 1.5\naliases:\n  - old-alias\n---\n# Runbook V0\nbody line 1\n"
+		docPath := filepath.Join(wsDir, "docs", "runbook.md")
+		_ = os.WriteFile(docPath, []byte(v0), 0o644)
+		handDocPath := filepath.Join(wsDir, "docs", "hand.md")
+		handV0 := "---\ndescription: Hand old desc\nauthority_weight: 1.4\n---\n# Hand\nline 1\n"
+		_ = os.WriteFile(handDocPath, []byte(handV0), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+		makeCfg := func(sub string) config.Config {
+			d := filepath.Join(tmp, sub)
+			_ = os.MkdirAll(d, 0o755)
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(d, "memory.db")
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			cfg.WriteRoots = []config.RootConfig{{
+				ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+				PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			}}
+			return cfg
+		}
+
+		cfg1, cfg2 := makeCfg("h1"), makeCfg("h2")
+		eng1, err := engine.Open(ctx, cfg1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng1.Close()
+		eng2, err := engine.Open(ctx, cfg2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng2.Close()
+
+		if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Repro A: Host 1 applies P1 (changes description, unarchives, resets weight & aliases),
+		// then applies P2 (body-only change) BEFORE Host 2 syncs!
+		p1, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-190-1", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+				Scope: "docs", TargetRef: "ws:docs/runbook.md", BaseSHA: shaHex(v0), Summary: "update frontmatter",
+				Patch: "--- a/docs/runbook.md\n+++ b/docs/runbook.md\n@@ -1,10 +1,6 @@\n ---\n title: Runbook V0\n-description: Old summary v0\n-status: archived\n-authority_weight: 1.5\n-aliases:\n-  - old-alias\n+description: Fresh summary v1\n ---\n # Runbook V0\n body line 1\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-190-1", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p1.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#190 apply P1: err=%v res=%+v", err, res)
+		}
+		v1Bytes, _ := os.ReadFile(docPath)
+		p2, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-190-2", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+				Scope: "docs", TargetRef: "ws:docs/runbook.md", BaseSHA: shaHex(string(v1Bytes)), Summary: "update body",
+				Patch: "--- a/docs/runbook.md\n+++ b/docs/runbook.md\n@@ -3,4 +3,4 @@\n description: Fresh summary v1\n ---\n # Runbook V0\n-body line 1\n+body line 2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-190-2", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p2.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#190 apply P2: err=%v res=%+v", err, res)
+		}
+
+		// Host 2 (still at v0 — two applies behind!) runs sync_proposals -> check_drift -> bare discover.
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", IncludeUntracked: true, Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, serr := os.Stat(filepath.Join(filepath.Dir(cfg2.Database.Path), "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("#190 Repro A: two-applies-behind host created spurious curation.yaml!")
+		}
+		cat2, _ := eng2.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		for _, tgt := range cat2.Targets {
+			if tgt.TargetKey == "ws:docs/runbook.md" {
+				if tgt.Summary != "Fresh summary v1" || tgt.CanonicalStatus != "active" || tgt.AuthorityWeight != 1.0 || len(tgt.Aliases) != 0 {
+					t.Fatalf("#190 Repro A: stale v0 frontmatter pinned on Host 2! got %+v", tgt)
+				}
+			}
+		}
+
+		// Repro B (one host): hand-edit frontmatter on hand.md, then apply a body patch BEFORE any discover!
+		handEdited := "---\ndescription: Hand new desc\nauthority_weight: 1.0\n---\n# Hand\nline 1\n"
+		_ = os.WriteFile(handDocPath, []byte(handEdited), 0o644)
+		pHand, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-190-HAND", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+				Scope: "docs", TargetRef: "ws:docs/hand.md", BaseSHA: shaHex(handEdited), Summary: "body edit after hand frontmatter edit",
+				Patch: "--- a/docs/hand.md\n+++ b/docs/hand.md\n@@ -4,3 +4,3 @@\n ---\n # Hand\n-line 1\n+line 2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-190-HAND", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pHand.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#190 Repro B apply: err=%v res=%+v", err, res)
+		}
+		if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, serr := os.Stat(filepath.Join(filepath.Dir(cfg1.Database.Path), "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("#190 Repro B: hand-edit before apply created spurious curation.yaml!")
+		}
+		cat1, _ := eng1.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		for _, tgt := range cat1.Targets {
+			if tgt.TargetKey == "ws:docs/hand.md" {
+				if tgt.Summary != "Hand new desc" || tgt.AuthorityWeight != 1.0 {
+					t.Fatalf("#190 Repro B: old frontmatter pinned after hand-edit + body apply! got %+v", tgt)
+				}
+			}
+		}
+	})
+
+	// --- #194: Adopting an ad-hoc root rewrites derived scopes without creating curation.yaml ---
+	t.Run("194_adopt_root_rewrites_derived_scopes", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.WriteFile(filepath.Join(wsDir, "docs", "one.md"), []byte("# One\nAlpha doc.\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "top.md"), []byte("# Top\nTop level doc.\n"), 0o644)
+
+		dbDir := filepath.Join(tmp, "db")
+		_ = os.MkdirAll(dbDir, 0o755)
+		dbPath := filepath.Join(dbDir, "memory.db")
+
+		cfg0 := config.Default()
+		cfg0.Database.Path = dbPath
+		eng0, err := engine.Open(ctx, cfg0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng0.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", RootPaths: []string{wsDir}, Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = eng0.Close()
+
+		// Adopt ad-hoc root as id="notes" with no overlay file!
+		cfg1 := config.Default()
+		cfg1.Database.Path = dbPath
+		cfg1.ScanRoots = []config.RootConfig{{ID: "notes", Path: wsDir, AccessMode: "scan_only"}}
+		eng1, err := engine.Open(ctx, cfg1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng1.Close()
+
+		pres, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, serr := os.Stat(filepath.Join(dbDir, "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("#194: adopted root created spurious curation.yaml! meta=%+v", pres.Meta)
+		}
+		cat, _ := eng1.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		for _, tgt := range cat.Targets {
+			if tgt.TargetKey == "notes:docs/one.md" && tgt.Scope != "root:notes:docs" {
+				t.Fatalf("#194: expected derived scope root:notes:docs, got %q", tgt.Scope)
+			}
+			if tgt.TargetKey == "notes:top.md" && tgt.Scope != "root:notes" {
+				t.Fatalf("#194: expected derived scope root:notes, got %q", tgt.Scope)
+			}
+		}
+		rec, err := eng1.Recall(ctx, memory.RecallRequest{Query: "Alpha doc", Scope: "root:notes:docs", Include: []string{"targets"}, SkipTelemetry: true})
+		if err != nil || len(rec.Targets) != 1 || rec.Targets[0].TargetKey != "notes:docs/one.md" {
+			t.Fatalf("#194: scope-filtered recall on adopted root missed target: err=%v targets=%+v", err, rec.Targets)
+		}
+	})
+
+	// --- #195 & Arch P3: Guardian apply & remote drift refresh clear misleading feedback atomically ---
+	t.Run("195_apply_and_drift_clear_misleading_feedback_atomically", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		orig := "# Flaky Doc\nWrong port 1234.\n"
+		docPath := filepath.Join(wsDir, "docs", "flaky.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "docs", "ref.md"), []byte("# Ref\nLinked target.\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+		makeCfg := func(dbName string) config.Config {
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(tmp, dbName)
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			cfg.WriteRoots = []config.RootConfig{{
+				ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			}}
+			return cfg
+		}
+
+		engA, err := engine.Open(ctx, makeCfg("a.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engA.Close()
+		engB, err := engine.Open(ctx, makeCfg("b.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engB.Close()
+
+		if _, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Worker marks ws:docs/flaky.md misleading on BOTH hosts!
+		for _, e := range []*engine.CoreEngine{engA, engB} {
+			if _, err := e.Reflect(ctx, memory.ReflectRequest{
+				Mode: "feedback", Actor: "worker-1",
+				Feedback: &memory.TargetFeedbackInput{TargetKey: "ws:docs/flaky.md", Signal: "misleading", Note: "port changed"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Host A applies fix (also linking ref.md so tx 2 inserts into knowledge_links).
+		pResp, err := engA.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-195", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+				Scope: "docs", TargetRef: "ws:docs/flaky.md", BaseSHA: shaHex(orig), Summary: "fix port",
+				Patch: "--- a/docs/flaky.md\n+++ b/docs/flaky.md\n@@ -1,2 +1,2 @@\n # Flaky Doc\n-Wrong port 1234.\n+Right port 5678 (see [Ref](ref.md)).\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := engA.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-195", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pResp.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#195 apply: err=%v res=%+v", err, res)
+		}
+
+		// Verify Host A immediately cleared negative_count, cleared_at, and diagnose search_telemetry!
+		checkFeedbackCleared := func(label, dbFile string, eng *engine.CoreEngine, wantNeg, wantOpen int) {
+			t.Helper()
+			raw, err := sql.Open("sqlite", dbFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			var neg, openCnt int
+			_ = raw.QueryRow(`SELECT negative_count FROM target_stats WHERE target_key = 'ws:docs/flaky.md'`).Scan(&neg)
+			_ = raw.QueryRow(`SELECT COUNT(*) FROM target_feedback_events WHERE target_key = 'ws:docs/flaky.md' AND signal = 'misleading' AND cleared_at = ''`).Scan(&openCnt)
+			if neg != wantNeg || openCnt != wantOpen {
+				t.Fatalf("#195 (%s): got negative_count=%d open_events=%d, want neg=%d open=%d", label, neg, openCnt, wantNeg, wantOpen)
+			}
+			if wantNeg == 0 {
+				diag, err := eng.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"search_telemetry"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if diag.SearchTelemetry != nil && len(diag.SearchTelemetry.LowAdoptionTargets) > 0 {
+					t.Fatalf("#195 (%s): expected cleared doc removed from LowAdoptionTargets, got %+v", label, diag.SearchTelemetry.LowAdoptionTargets)
+				}
+			}
+		}
+		checkFeedbackCleared("hostA-after-apply", filepath.Join(tmp, "a.db"), engA, 0, 0)
+
+		// Host B: sync proposals, inject tx 2 failure -> feedback MUST stay intact (not prematurely cleared)!
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		rawB, err := sql.Open("sqlite", filepath.Join(tmp, "b.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawB.Close()
+		if _, err := rawB.Exec(`CREATE TRIGGER fail_links_195 BEFORE INSERT ON knowledge_links BEGIN SELECT RAISE(ABORT, 'tx2 fail'); END;`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		checkFeedbackCleared("hostB-after-failed-tx2", filepath.Join(tmp, "b.db"), engB, 1, 1)
+
+		// Drop trigger -> retry check_drift -> advances hash AND clears misleading feedback atomically!
+		if _, err := rawB.Exec(`DROP TRIGGER fail_links_195;`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		checkFeedbackCleared("hostB-after-retry-drift", filepath.Join(tmp, "b.db"), engB, 0, 0)
+	})
+}
