@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -2545,5 +2546,228 @@ func TestRound10_185_DisabledRootProposalsMarkedAwaitingHuman(t *testing.T) {
 		},
 	}); !errors.Is(err, memory.ErrInvalidInput) || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "beta") {
 		t.Fatalf("#188: expected ambiguous writable roots error naming alpha & beta, got %v", err)
+	}
+}
+
+func TestRound11_ArchP1And192_SnapshotIntegrityAndPostApplyEdits(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+
+	origA := "# Doc A\noriginal-a\n"
+	origB := "# Doc B\noriginal-b\n"
+	origC := "# Doc C\noriginal-c\n"
+	docA := filepath.Join(wsDir, "docs", "a.md")
+	docB := filepath.Join(wsDir, "docs", "b.md")
+	docC := filepath.Join(wsDir, "docs", "c.md")
+	_ = os.WriteFile(docA, []byte(origA), 0o644)
+	_ = os.WriteFile(docB, []byte(origB), 0o644)
+	_ = os.WriteFile(docC, []byte(origC), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`), 0o644)
+
+	makeCfg := func(dbName string) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		return cfg
+	}
+
+	eng1, err := engine.Open(ctx, makeCfg("m1.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng1.Close()
+
+	// --- Arch P1: Corrupt mirror payload (valid base64, wrong bytes) ---
+	pA, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-CORRUPT", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+			Scope: "docs", TargetRef: "ws:docs/a.md", BaseSHA: shaHex(origA), Summary: "edit a",
+			Patch: "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,2 @@\n # Doc A\n-original-a\n+updated-a\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-CORRUPT", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pA.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("apply P-CORRUPT: err=%v res=%+v", err, res)
+	}
+	// Corrupt pre_content_b64 in P-CORRUPT--rev1.json (valid base64 of "CORRUPTED!", does not match pre_sha).
+	mirrorAPath := filepath.Join(storeDir, "snapshots", "P-CORRUPT--rev1.json")
+	rawMirrorA, err := os.ReadFile(mirrorAPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace pre_content_b64 value with valid base64 of wrong bytes ("Q09SUlVQVEVEIQ==" = "CORRUPTED!").
+	var mMap map[string]any
+	if err := json.Unmarshal(rawMirrorA, &mMap); err != nil {
+		t.Fatal(err)
+	}
+	mMap["pre_content_b64"] = "Q09SUlVQVEVEIQ=="
+	damagedMirrorA, _ := json.Marshal(mMap)
+	if err := os.WriteFile(mirrorAPath, damagedMirrorA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) On fresh DB2 (no intact SQLite snapshot), sync MUST warn & skip corrupt mirror,
+	//     and BOTH dry-run AND live revert MUST return ErrConflict without touching docs/a.md!
+	engFresh, err := engine.Open(ctx, makeCfg("fresh-corrupt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engFresh.Close()
+	syncRep, err := engFresh.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	warns, _ := syncRep.Meta["warnings"].([]string)
+	sawCorruptWarn := false
+	for _, w := range warns {
+		if strings.Contains(w, "corrupt snapshot mirror") {
+			sawCorruptWarn = true
+		}
+	}
+	if !sawCorruptWarn {
+		t.Fatalf("Arch P1: expected sync_proposals warning for corrupt mirror, got %+v", syncRep.Meta)
+	}
+	if _, err := engFresh.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-CORRUPT", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("Arch P1: dry-run revert with only corrupt mirror must fail with ErrConflict, got %v", err)
+	}
+	if _, err := engFresh.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-CORRUPT", Decision: "revert", Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrConflict) {
+		t.Fatalf("Arch P1: live revert with only corrupt mirror must fail with ErrConflict, got %v", err)
+	}
+	if got, _ := os.ReadFile(docA); string(got) != "# Doc A\nupdated-a\n" {
+		t.Fatalf("Arch P1: target file was modified despite corrupt mirror! got %q", string(got))
+	}
+
+	// (b) On Machine 1 (which HAS an intact SQLite snapshot row for rev 1), BOTH dry-run
+	//     and live revert MUST skip the damaged mirror, verify the SQLite snapshot, and restore origA!
+	dryM1, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-CORRUPT", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	})
+	if err != nil || dryM1.Meta["restore_sha"] != shaHex(origA) {
+		t.Fatalf("Arch P1: dry-run on M1 should fall back to intact SQLite snapshot, got err=%v res=%+v", err, dryM1)
+	}
+	liveM1, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-CORRUPT", Decision: "revert", Actor: "guardian-agent",
+	})
+	if err != nil || liveM1.Status != "reverted" {
+		t.Fatalf("Arch P1: live revert on M1 should fall back to intact SQLite snapshot, got err=%v res=%+v", err, liveM1)
+	}
+	if got, _ := os.ReadFile(docA); string(got) != origA {
+		t.Fatalf("Arch P1: expected exact origA restored, got %q", string(got))
+	}
+
+	// --- #192 (a): Applied proposal whose .md has patch_rev edited 1 -> 2 post-apply ---
+	pB, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-192-REV", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+			Scope: "docs", TargetRef: "ws:docs/b.md", BaseSHA: shaHex(origB), Summary: "edit b",
+			Patch: "--- a/docs/b.md\n+++ b/docs/b.md\n@@ -1,2 +1,2 @@\n # Doc B\n-original-b\n+updated-b\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-192-REV", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pB.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("#192 apply P-192-REV: err=%v res=%+v", err, res)
+	}
+	pBPath := filepath.Join(storeDir, "proposals", "P-192-REV.md")
+	rawPB, _ := os.ReadFile(pBPath)
+	_ = os.WriteFile(pBPath, []byte(strings.Replace(string(rawPB), "patch_rev: 1", "patch_rev: 2", 1)), 0o644)
+	// Sync on M1 so DB advances to patch_rev 2, then test BOTH while edited AND after putting .md back!
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if dryB, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-192-REV", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	}); err != nil || dryB.Meta["restore_sha"] != shaHex(origB) {
+		t.Fatalf("#192: dry-run revert with edited patch_rev=2 must recover via post_sha match, got err=%v res=%+v", err, dryB)
+	}
+	// Put .md back to patch_rev: 1 (sync still keeps DB rev=2) and run live revert!
+	_ = os.WriteFile(pBPath, rawPB, 0o644)
+	if liveB, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-192-REV", Decision: "revert", Actor: "guardian-agent",
+	}); err != nil || liveB.Status != "reverted" {
+		t.Fatalf("#192: live revert after restoring .md patch_rev=1 must succeed, got err=%v res=%+v", err, liveB)
+	}
+	if got, _ := os.ReadFile(docB); string(got) != origB {
+		t.Fatalf("#192: expected origB restored, got %q", string(got))
+	}
+
+	// --- #192 (b): Applied proposal whose .md destination is edited post-apply (fresh DB) ---
+	pC, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-192-DEST", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+			Scope: "docs", TargetRef: "ws:docs/c.md", BaseSHA: shaHex(origC), Summary: "edit c",
+			Patch: "--- a/docs/c.md\n+++ b/docs/c.md\n@@ -1,2 +1,2 @@\n # Doc C\n-original-c\n+updated-c\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-192-DEST", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pC.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("#192 apply P-192-DEST: err=%v res=%+v", err, res)
+	}
+	pCPath := filepath.Join(storeDir, "proposals", "P-192-DEST.md")
+	rawPC, _ := os.ReadFile(pCPath)
+	editedPC := strings.Replace(string(rawPC), "target_ref: ws:docs/c.md", "target_ref: ws:docs/a.md", 1)
+	editedPC = strings.Replace(editedPC, "target_path: docs/c.md", "target_path: docs/a.md", 1)
+	_ = os.WriteFile(pCPath, []byte(editedPC), 0o644)
+
+	// Fresh DB2 syncs P-192-DEST AFTER the destination edit; dry-run & live revert MUST still restore docs/c.md!
+	eng2, err := engine.Open(ctx, makeCfg("m2-192-dest.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if dryC, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-192-DEST", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+	}); err != nil || dryC.Meta["restore_sha"] != shaHex(origC) {
+		t.Fatalf("#192: fresh DB dry-run revert with edited destination must recover via post_sha match, got err=%v res=%+v", err, dryC)
+	}
+	// Restore original .md and run live revert on fresh DB2 too.
+	_ = os.WriteFile(pCPath, rawPC, 0o644)
+	if liveC, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-192-DEST", Decision: "revert", Actor: "guardian-agent",
+	}); err != nil || liveC.Status != "reverted" {
+		t.Fatalf("#192: fresh DB live revert must restore docs/c.md, got err=%v res=%+v", err, liveC)
+	}
+	if got, _ := os.ReadFile(docC); string(got) != origC {
+		t.Fatalf("#192: expected origC restored, got %q", string(got))
 	}
 }

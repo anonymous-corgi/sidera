@@ -451,6 +451,86 @@ func snapshotMirrorMatchesProposal(snap fileSnapshotDisk, fileName string, propR
 	return true, (propRev > 0 && snapRev == propRev)
 }
 
+// verifySnapshotIntegrity validates that preContent matches the snapshot's
+// existed flag and recorded pre_sha digest (Arch P1). Prevents corrupted or
+// truncated snapshots from silently restoring wrong bytes during revert.
+func verifySnapshotIntegrity(existed bool, preSHA string, preContent []byte) error {
+	preSHA = strings.TrimSpace(preSHA)
+	if existed {
+		if preSHA == "" {
+			return fmt.Errorf("snapshot marked existed=true has empty pre_sha")
+		}
+		actual := sha256Hex(preContent)
+		if !strings.EqualFold(actual, preSHA) {
+			return fmt.Errorf("snapshot pre_content sha256 %q does not match recorded pre_sha %q", actual, preSHA)
+		}
+		return nil
+	}
+	if len(preContent) > 0 {
+		return fmt.Errorf("snapshot marked existed=false has non-empty pre_content (%d bytes)", len(preContent))
+	}
+	if preSHA != "" {
+		return fmt.Errorf("snapshot marked existed=false has non-empty pre_sha %q", preSHA)
+	}
+	return nil
+}
+
+// decodeAndVerifySnapshotMirror strictly base64-decodes a disk snapshot mirror
+// and verifies its digest against snap.PreSHA (Arch P1).
+func decodeAndVerifySnapshotMirror(snap fileSnapshotDisk) ([]byte, error) {
+	preBytes, err := base64.StdEncoding.DecodeString(snap.PreContentB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode snapshot mirror %q pre_content_b64: %w", snap.SnapshotID, err)
+	}
+	if preBytes == nil {
+		preBytes = []byte{}
+	}
+	if err := verifySnapshotIntegrity(snap.Existed, snap.PreSHA, preBytes); err != nil {
+		return nil, fmt.Errorf("snapshot mirror %q integrity check failed: %w", snap.SnapshotID, err)
+	}
+	return preBytes, nil
+}
+
+// listPreApplySnapshotMirrorsForProposal returns all non-pre-revert snapshot
+// mirrors on disk belonging to proposalID (for #192 post_sha recovery).
+func (e *CoreEngine) listPreApplySnapshotMirrorsForProposal(proposalID string) ([]fileSnapshotDisk, []error) {
+	if strings.TrimSpace(proposalID) == "" {
+		return nil, nil
+	}
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return nil, nil
+	}
+	prefix := sanitizeFilePart(proposalID)
+	var out []fileSnapshotDisk
+	var errs []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".json") || strings.Contains(name, "--pre-revert-") {
+			continue
+		}
+		if name != prefix+".json" && !strings.HasPrefix(name, prefix+"--rev") {
+			continue
+		}
+		snap, lerr := e.loadSnapshotMirrorAtPath(filepath.Join(snapDir, name))
+		if lerr != nil {
+			errs = append(errs, fmt.Errorf("load snapshot mirror %q: %w", name, lerr))
+			continue
+		}
+		if snap != nil && snap.ProposalID == proposalID {
+			if snap.PatchRev <= 0 {
+				snap.PatchRev = snapshotMirrorEffectiveRev(*snap, name)
+			}
+			out = append(out, *snap)
+		}
+	}
+	return out, errs
+}
+
 // snapshotMatchesDestination verifies that a snapshot's (root_id, rel_path)
 // matches the proposal's canonical destination when the proposal specifies one.
 func snapshotMatchesDestination(rootID, relPath string, prop memory.Proposal) bool {
@@ -1045,9 +1125,10 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		if err := tx.QueryRowContext(ctx, `SELECT patch_rev, patch_sha, snapshot_id, status, target_ref, target_path FROM proposals WHERE proposal_id = ?`, snap.ProposalID).Scan(&propRev, &propPatchSHA, &propSnapID, &propStatus, &propTargetRef, &propTargetPath); err != nil {
 			continue
 		}
-		preBytes, _ := base64.StdEncoding.DecodeString(snap.PreContentB64)
-		if preBytes == nil {
-			preBytes = []byte{}
+		preBytes, derr := decodeAndVerifySnapshotMirror(snap)
+		if derr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped corrupt snapshot mirror %q: %v", item.name, derr))
+			continue
 		}
 		existedInt := 0
 		if snap.Existed {
