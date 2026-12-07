@@ -3314,3 +3314,312 @@ path_rules:
 		}
 	})
 }
+
+func TestRound12_ArchP1And199_DurableAppliedProofAndCorruptMirrorMessage(t *testing.T) {
+	ctx := context.Background()
+
+	// --- Arch P1: Fallback revert requires durable proof that snapshot was applied ---
+	t.Run("arch_p1_never_selects_unapplied_or_ambiguous_snapshot", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(filepath.Join(storeDir, "proposals"), 0o755)
+		_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
+
+		origX := "# Doc\nsection1: a\nsection2: x\n"
+		afterQ := "# Doc\nsection1: a-from-Q\nsection2: x\n"
+		rev1Post := "# Doc\nsection1: a\nsection2: y1\n"
+		rev2Post := "# Doc\nsection1: a-from-Q\nsection2: y2\n"
+		docPath := filepath.Join(wsDir, "docs", "doc.md")
+		_ = os.WriteFile(docPath, []byte(afterQ), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "docs", "other.md"), []byte("# Other\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`), 0o644)
+
+		makeCfg := func(dbName string) config.Config {
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(tmp, dbName)
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			cfg.WriteRoots = []config.RootConfig{{
+				ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			}}
+			return cfg
+		}
+
+		eng1, err := engine.Open(ctx, makeCfg("m1.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng1.Close()
+
+		p1, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-ARCH-P1", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/doc.md", BaseSHA: shaHex(origX), Summary: "rev 1",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,3 +1,3 @@\n # Doc\n section1: a\n-section2: x\n+section2: y1\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Plant interrupted (NEVER applied) rev 1 mirror on disk (no applied_at).
+		rev1Mirror, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_unapplied_rev1",
+			"proposal_id":     "P-ARCH-P1",
+			"patch_rev":       1,
+			"patch_sha":       p1.Proposal.PatchSHA,
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(origX),
+			"post_sha":        shaHex(rev1Post),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(origX)),
+			"created_at":      "2026-11-01T00:00:00Z",
+		})
+		_ = os.WriteFile(filepath.Join(storeDir, "snapshots", "P-ARCH-P1--rev1.json"), rev1Mirror, 0o644)
+
+		// SUPERSEDE to rev 2 and apply rev 2 successfully.
+		p2, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				Decision: "SUPERSEDE", TargetProposalID: "P-ARCH-P1", BaseSHA: shaHex(afterQ), Summary: "rev 2",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,3 +1,3 @@\n # Doc\n section1: a-from-Q\n-section2: x\n+section2: y2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-ARCH-P1", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: p2.Proposal.PatchRev, ExpectedPatchSHA: p2.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("apply rev 2: err=%v res=%+v", err, res)
+		}
+
+		// Independent edit writes rev1Post onto docs/doc.md (matching NEVER-APPLIED rev 1's post_sha!)
+		// AND proposal .md metadata is edited (patch_rev: 2 -> 3, target_ref -> ws:docs/other.md).
+		_ = os.WriteFile(docPath, []byte(rev1Post), 0o644)
+		mdPath := filepath.Join(storeDir, "proposals", "P-ARCH-P1.md")
+		origMD, _ := os.ReadFile(mdPath)
+		editedMD := strings.Replace(string(origMD), "patch_rev: 2", "patch_rev: 3", 1)
+		editedMD = strings.Replace(editedMD, "target_ref: ws:docs/doc.md", "target_ref: ws:docs/other.md", 1)
+		editedMD = strings.Replace(editedMD, "target_path: docs/doc.md", "target_path: docs/other.md", 1)
+		_ = os.WriteFile(mdPath, []byte(editedMD), 0o644)
+
+		// (a) Existing DB (eng1): sync edited .md -> durable _applied_binding survives;
+		//     dry-run AND live revert MUST refuse with ErrConflict and preserve rev1Post!
+		if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, dry := range []bool{true, false} {
+			if _, err := eng1.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-ARCH-P1", Decision: "revert", DryRun: dry, Actor: "guardian-agent",
+			}); !errors.Is(err, memory.ErrConflict) {
+				t.Fatalf("Arch P1 (existing DB, dry=%v): expected ErrConflict protecting independent edit, got %v", dry, err)
+			}
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != rev1Post {
+			t.Fatalf("Arch P1 (existing DB): independent edit was clobbered! got %q", string(got))
+		}
+
+		// (b) Fresh rebuilt DB (both rev1 unapplied + rev2 applied mirrors present):
+		//     dry-run AND live revert MUST refuse with ErrConflict and preserve rev1Post!
+		eng2, err := engine.Open(ctx, makeCfg("m2-fresh.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng2.Close()
+		for _, dry := range []bool{true, false} {
+			if _, err := eng2.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-ARCH-P1", Decision: "revert", DryRun: dry, Actor: "guardian-agent",
+			}); !errors.Is(err, memory.ErrConflict) {
+				t.Fatalf("Arch P1 (rebuilt DB, dry=%v): expected ErrConflict protecting independent edit, got %v", dry, err)
+			}
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != rev1Post {
+			t.Fatalf("Arch P1 (rebuilt DB): independent edit was clobbered! got %q", string(got))
+		}
+
+		// (c) Rebuilt DB where rev2 applied mirror is removed, leaving ONLY unapplied rev1 mirror:
+		//     dry-run AND live revert MUST STILL refuse with ErrConflict and NEVER select rev1!
+		rev2Path := filepath.Join(storeDir, "snapshots", "P-ARCH-P1--rev2.json")
+		rev2Raw, err := os.ReadFile(rev2Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(rev2Path)
+		eng3, err := engine.Open(ctx, makeCfg("m3-only-unapplied.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng3.Close()
+		for _, dry := range []bool{true, false} {
+			if _, err := eng3.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-ARCH-P1", Decision: "revert", DryRun: dry, Actor: "guardian-agent",
+			}); !errors.Is(err, memory.ErrConflict) {
+				t.Fatalf("Arch P1 (only unapplied rev1 mirror, dry=%v): expected ErrConflict, got %v", dry, err)
+			}
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != rev1Post {
+			t.Fatalf("Arch P1 (only unapplied rev1): independent edit was clobbered! got %q", string(got))
+		}
+		_ = os.WriteFile(rev2Path, rev2Raw, 0o644)
+
+		// (d) Ambiguous applied mirrors (two conflicting applied mirrors at max rev 2):
+		//     dry-run AND live revert MUST refuse with ErrConflict even if live file equals rev2Post!
+		_ = os.WriteFile(docPath, []byte(rev2Post), 0o644)
+		var dupMap map[string]any
+		_ = json.Unmarshal(rev2Raw, &dupMap)
+		dupMap["snapshot_id"] = "snap_conflicting_rev2"
+		dupBytes, _ := json.Marshal(dupMap)
+		dupPath := filepath.Join(storeDir, "snapshots", "P-ARCH-P1--rev2-dup.json")
+		_ = os.WriteFile(dupPath, dupBytes, 0o644)
+		eng4, err := engine.Open(ctx, makeCfg("m4-ambiguous.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng4.Close()
+		for _, dry := range []bool{true, false} {
+			if _, err := eng4.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-ARCH-P1", Decision: "revert", DryRun: dry, Actor: "guardian-agent",
+			}); !errors.Is(err, memory.ErrConflict) {
+				t.Fatalf("Arch P1 (ambiguous applied mirrors, dry=%v): expected ErrConflict, got %v", dry, err)
+			}
+		}
+		_ = os.Remove(dupPath)
+
+		// (e) Control (#192 preserved): with rev2Post intact on disk and unambiguous rev2 applied proof,
+		//     rebuilt DB recovers and reverts cleanly to afterQ despite edited .md!
+		if live, err := eng4.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-ARCH-P1", Decision: "revert", Actor: "guardian-agent",
+		}); err != nil || live.Status != "reverted" {
+			t.Fatalf("Arch P1/#192 control: expected clean revert via durable applied proof, got err=%v res=%+v", err, live)
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != afterQ {
+			t.Fatalf("Arch P1/#192 control: expected afterQ restored, got %q", string(got))
+		}
+	})
+
+	// --- #199: Killed-apply corrupt mirror at post_sha must NOT blame patch_sha or advise base64-decode ---
+	t.Run("199_corrupt_mirror_at_post_sha_reports_integrity_not_patch_sha", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
+
+		orig := "# Doc 199\nline 1\n"
+		after := "# Doc 199\nline 1\nline 2\n"
+		docPath := filepath.Join(wsDir, "docs", "doc.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`), 0o644)
+
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, "memory.db")
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		eng, err := engine.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+
+		pResp, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-199", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "append line 2",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,3 @@\n # Doc 199\n line 1\n+line 2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate killed apply: file is at post_sha, mirror has truncated pre_content_b64!
+		_ = os.WriteFile(docPath, []byte(after), 0o644)
+		corruptMirror, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_corrupt_199",
+			"proposal_id":     "P-199",
+			"patch_rev":       1,
+			"patch_sha":       pResp.Proposal.PatchSHA,
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(orig),
+			"post_sha":        shaHex(after),
+			"pre_content_b64": "IyBEb2M=", // truncated valid base64 (wrong sha256)
+			"created_at":      "2026-12-01T00:00:00Z",
+		})
+		mirrorPath := filepath.Join(storeDir, "snapshots", "P-199--rev1.json")
+		_ = os.WriteFile(mirrorPath, corruptMirror, 0o644)
+
+		dryResp, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-199", Decision: "approve", ApplyWrite: true, DryRun: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pResp.Proposal.PatchSHA, Actor: "guardian-agent",
+		})
+		if err != nil {
+			t.Fatalf("#199 dry-run err: %v", err)
+		}
+		reason, _ := dryResp.Meta["reason"].(string)
+		if dryResp.Meta["would_status"] != "blocked" || !strings.Contains(reason, "corrupt") ||
+			strings.Contains(reason, "base64-decode") || strings.Contains(reason, "patch_sha mismatch") {
+			t.Fatalf("#199 dry-run reason wrong: meta=%+v", dryResp.Meta)
+		}
+		_, liveErr := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-199", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pResp.Proposal.PatchSHA, Actor: "guardian-agent",
+		})
+		if !errors.Is(liveErr, memory.ErrConflict) || !strings.Contains(liveErr.Error(), "corrupt") ||
+			strings.Contains(liveErr.Error(), "base64-decode") || strings.Contains(liveErr.Error(), "patch_sha mismatch") {
+			t.Fatalf("#199 live err wrong: got %v", liveErr)
+		}
+
+		// Control: intact mirror with different patch_sha STILL reports patch_sha mismatch!
+		mismatchMirror, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_mismatch_199",
+			"proposal_id":     "P-199",
+			"patch_rev":       1,
+			"patch_sha":       "0000000000000000000000000000000000000000000000000000000000000000",
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(orig),
+			"post_sha":        shaHex(after),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(orig)),
+			"created_at":      "2026-12-01T00:00:00Z",
+		})
+		_ = os.WriteFile(mirrorPath, mismatchMirror, 0o644)
+		dryMis, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-199", Decision: "approve", ApplyWrite: true, DryRun: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pResp.Proposal.PatchSHA, Actor: "guardian-agent",
+		})
+		if err != nil {
+			t.Fatalf("#199 mismatch control dry-run err: %v", err)
+		}
+		misReason, _ := dryMis.Meta["reason"].(string)
+		if dryMis.Meta["would_status"] != "blocked" || !strings.Contains(misReason, "patch_sha mismatch") {
+			t.Fatalf("#199 mismatch control: expected patch_sha mismatch, got %+v", dryMis.Meta)
+		}
+	})
+}

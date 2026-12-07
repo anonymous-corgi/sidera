@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
@@ -845,6 +844,9 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 						mirrorPath, merr = e.writeSnapshotMirror(snapDisk)
 					}
 				} else if (!isDelete && existed && preSHA == existing.PostSHA) || (isDelete && !existed && existing.PostSHA == "") {
+					if _, verr := decodeAndVerifySnapshotMirror(*existing); verr != nil {
+						return "", fmt.Errorf("%w: pre-apply snapshot mirror %q is corrupt (%v); do not restore from pre_content_b64 — move mirror aside and re-apply or reject", memory.ErrConflict, existing.SnapshotID, verr)
+					}
 					if !mirrorMatchesProposalPatch(*existing, propPatchSHA, propPD, prop.BaseSHA) {
 						return "", fmt.Errorf("%w: pre-apply snapshot mirror %q was created for a different patch body (patch_sha mismatch); refusing to reconcile", memory.ErrConflict, existing.SnapshotID)
 					}
@@ -967,10 +969,21 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		return "", fmt.Errorf("insert file_snapshot: %w", err)
 	}
 
+	binding := appliedProposalBinding{
+		SnapshotID: snapID,
+		PatchRev:   max(prop.PatchRev, 1),
+		PatchSHA:   propPatchSHA,
+		RootID:     root.RootID,
+		RelPath:    relPath,
+		PostSHA:    postSHA,
+		AppliedAt:  nowStr,
+		AppliedBy:  actor,
+	}
+	boundPayload := withAppliedBinding(prop.Payload, binding)
 	res, err := tx.ExecContext(ctx, `
-		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
+		UPDATE proposals SET status = 'applied', snapshot_id = ?, payload_json = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
-		snapID, nowStr, actor, actor, prop.ProposalID, prop.PatchRev,
+		snapID, marshalJSONString(boundPayload, "{}"), nowStr, actor, actor, prop.ProposalID, prop.PatchRev,
 	)
 	if err != nil {
 		rollbackDisk()
@@ -1000,6 +1013,9 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		rollbackDisk()
 		return "", err
 	}
+
+	// Arch P1: Stamp durable applied proof onto the snapshot mirror ONLY after commit.
+	_ = e.markSnapshotMirrorApplied(prop.ProposalID, binding.PatchRev, snapID, nowStr, actor)
 
 	// 4. Refresh the modified/deleted target in the index ONCE (preserving true
 	//    scope & curation overlay — #108, #112, #113) before writing Markdown back.
@@ -1045,6 +1061,13 @@ func (e *CoreEngine) evaluateSnapshotMirror(
 	}
 	isDelMirror := (pd != nil && pd.IsDelete) || strings.EqualFold(effectiveKind, "delete")
 	if (!isDelMirror && existed && curSHA == m.PostSHA) || (isDelMirror && !existed && m.PostSHA == "") {
+		// #199: Verify mirror integrity BEFORE checking patch_sha so a corrupt mirror
+		// is never misreported as a patch_sha mismatch and never advises restoring
+		// from the corrupt pre_content_b64 payload.
+		if _, verr := decodeAndVerifySnapshotMirror(*m); verr != nil {
+			return nil, fmt.Sprintf("human inspection required: pre-apply snapshot mirror %q for (proposal=%q, rev=%d) shows the killed write is on disk matching mirror post_sha, but this mirror is corrupt (%v); do not restore from pre_content_b64 — move the corrupt mirror aside, inspect the target file, then re-apply or reject",
+				m.SnapshotID, prop.ProposalID, prop.PatchRev, verr), mpath
+		}
 		if !mirrorMatchesProposalPatch(*m, actualPatchSHA, pd, prop.BaseSHA) {
 			return nil, fmt.Sprintf("human inspection required: pre-apply snapshot mirror %q for (proposal=%q, rev=%d) shows the killed write is on disk matching mirror post_sha, but does not match current patch body (patch_sha mismatch); base64-decode mirror pre_content_b64 to restore target file and move mirror aside before re-applying or rejecting",
 				m.SnapshotID, prop.ProposalID, prop.PatchRev), mpath
@@ -1134,22 +1157,22 @@ type revertSnapshot struct {
 
 // selectRevertSnapshot resolves the rollback snapshot for prop using ONE
 // shared selection rule across both dry-run and live revert (Arch P1, Arch P2a, #172, #184, #192):
-//  1. Exact (patch_rev, patch_sha) + destination-matched mirror in proposal_store/snapshots/
-//     (overrides any stale cached snapshot_id from an earlier revision).
-//  2. Explicit prop.SnapshotID in SQLite file_snapshots, verified against destination
-//     and NOT contradicted by a different-rev mirror on disk.
-//  3. For applied/reverted proposals whose .md patch body was edited post-apply (#184),
-//     exact patch_rev + destination-matched mirror ignoring patch_sha.
-//  4. Newest compatible non-pre-revert SQLite file_snapshots row matching destination
-//     and not contradicted by a different-rev mirror on disk.
-//  5. (#192) ONLY when steps 1-4 find nothing, prop.Status == "applied", and !force:
-//     newest verified non-pre-revert mirror or DB snapshot for prop.ProposalID whose
-//     post_sha matches the current on-disk bytes of its own (root_id, rel_path).
+//   0. Durable SQLite "_applied_binding" (preserved across edited proposal Markdown
+//      imports — Arch P1, #192), or a strictly newer applied disk mirror matching prop.
+//   0b. Durable applied mirror(s) on disk carrying AppliedAt != "" (surviving DB
+//       rebuild — Arch P1, #192); multiple conflicting applied mirrors at the
+//       highest rev fail closed with ErrConflict.
+//   1-4. Legacy exact (patch_rev, destination) mirror / SQLite lookup when no
+//        durable applied binding exists (back-compat with mirrors written by older
+//        binaries whose proposal .md was not edited).
+//   5. Unapplied snapshots with no durable applied record are NEVER auto-selected
+//      when proposal metadata diverges: preview and live revert both fail closed
+//      with ErrConflict (Arch P1).
 //
 // Every candidate is verified for strict base64 decoding (mirrors) and SHA-256
-// pre_content == pre_sha integrity (Arch P1). If a candidate is corrupt, selection
-// tries remaining separately verified candidates for the same applied revision; if
-// none verifies, ErrConflict is returned before touching disk or reporting a valid preview.
+// pre_content == pre_sha integrity (Arch P1). If a mirror is corrupt, selection
+// falls back to an intact SQLite row for the same snapshot_id (and vice versa);
+// otherwise ErrConflict is returned before touching disk or reporting a valid preview.
 func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Proposal, force bool) (revertSnapshot, error) {
 	propRev := max(prop.PatchRev, 1)
 	var corruptErr error
@@ -1167,12 +1190,175 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		return revertSnapshot{
 			SnapshotID: m.SnapshotID,
 			RootID:     m.RootID,
-			RelPath:    m.RelPath,
+			RelPath:    cleanRelPath(m.RelPath),
 			Existed:    m.Existed,
 			PreSHA:     m.PreSHA,
 			PostSHA:    m.PostSHA,
 			PreContent: pre,
 		}, nil
+	}
+
+	loadVerifiedDBSnapByID := func(snapID, wantRoot, wantRel string) (revertSnapshot, bool, error) {
+		if strings.TrimSpace(snapID) == "" {
+			return revertSnapshot{}, false, nil
+		}
+		var s revertSnapshot
+		var existedInt int
+		err := e.handles.RO.QueryRowContext(ctx, `
+			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
+			FROM file_snapshots
+			WHERE snapshot_id = ?`, snapID).Scan(
+			&s.SnapshotID, &s.RootID, &s.RelPath, &existedInt, &s.PreSHA, &s.PostSHA, &s.PreContent,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return revertSnapshot{}, false, nil
+		}
+		if err != nil {
+			return revertSnapshot{}, false, err
+		}
+		s.Existed = existedInt == 1
+		s.RelPath = cleanRelPath(s.RelPath)
+		if wantRoot != "" && s.RootID != wantRoot {
+			return revertSnapshot{}, false, nil
+		}
+		if wantRel != "" && s.RelPath != cleanRelPath(wantRel) {
+			return revertSnapshot{}, false, nil
+		}
+		if verr := verifySnapshotIntegrity(s.Existed, s.PreSHA, s.PreContent); verr != nil {
+			recordCorrupt(fmt.Errorf("sqlite snapshot %q integrity check failed: %w", s.SnapshotID, verr))
+			return revertSnapshot{}, false, nil
+		}
+		return s, true, nil
+	}
+
+	loadVerifiedBoundSnapshot := func(snapID string, rev int, wantRoot, wantRel string, mirrorHint *fileSnapshotDisk) (revertSnapshot, bool, error) {
+		if mirrorHint != nil && (snapID == "" || mirrorHint.SnapshotID == snapID) &&
+			(wantRoot == "" || mirrorHint.RootID == wantRoot) &&
+			(wantRel == "" || cleanRelPath(mirrorHint.RelPath) == cleanRelPath(wantRel)) {
+			if s, verr := mirrorToVerifiedSnap(mirrorHint); verr == nil {
+				return s, true, nil
+			} else {
+				recordCorrupt(verr)
+			}
+		} else {
+			if m, mpath, merr := e.loadSnapshotMirrorExactRevWithPath(prop.ProposalID, rev); merr != nil {
+				recordCorrupt(fmt.Errorf("load snapshot mirror: %w", merr))
+			} else if m != nil && !strings.Contains(filepath.Base(mpath), "--pre-revert-") &&
+				(snapID == "" || m.SnapshotID == snapID) &&
+				(wantRoot == "" || m.RootID == wantRoot) &&
+				(wantRel == "" || cleanRelPath(m.RelPath) == cleanRelPath(wantRel)) {
+				if s, verr := mirrorToVerifiedSnap(m); verr == nil {
+					return s, true, nil
+				} else {
+					recordCorrupt(verr)
+				}
+			}
+		}
+		return loadVerifiedDBSnapByID(snapID, wantRoot, wantRel)
+	}
+
+	// Inspect pre-apply mirrors on disk once for durable applied proof (AppliedAt != "").
+	allMirrors, mirrorLoadErrs := e.listPreApplySnapshotMirrorsForProposal(prop.ProposalID)
+	for _, me := range mirrorLoadErrs {
+		recordCorrupt(me)
+	}
+	var appliedMirrors []fileSnapshotDisk
+	for _, m := range allMirrors {
+		if strings.TrimSpace(m.AppliedAt) != "" {
+			appliedMirrors = append(appliedMirrors, m)
+		}
+	}
+
+	var authAppliedMirror *fileSnapshotDisk
+	ambiguousAppliedMirrors := false
+	if len(appliedMirrors) > 0 {
+		maxRev := 0
+		for _, m := range appliedMirrors {
+			if r := max(m.PatchRev, 1); r > maxRev {
+				maxRev = r
+			}
+		}
+		var top []fileSnapshotDisk
+		for _, m := range appliedMirrors {
+			if max(m.PatchRev, 1) == maxRev {
+				top = append(top, m)
+			}
+		}
+		if len(top) == 1 {
+			m := top[0]
+			authAppliedMirror = &m
+		} else if len(top) > 1 {
+			sameID := true
+			for i := 1; i < len(top); i++ {
+				if top[i].SnapshotID != top[0].SnapshotID {
+					sameID = false
+					break
+				}
+			}
+			if sameID {
+				m := top[0]
+				authAppliedMirror = &m
+			} else {
+				ambiguousAppliedMirrors = true
+			}
+		}
+	}
+
+	// 0. Durable SQLite "_applied_binding" (preserved across edited proposal .md).
+	if binding, hasBinding := extractAppliedBinding(prop.Payload); hasBinding {
+		if ambiguousAppliedMirrors {
+			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: multiple conflicting applied snapshot mirrors exist", memory.ErrConflict, prop.ProposalID)
+		}
+		if authAppliedMirror != nil && max(authAppliedMirror.PatchRev, 1) > binding.PatchRev &&
+			max(authAppliedMirror.PatchRev, 1) == propRev &&
+			snapshotMatchesDestination(authAppliedMirror.RootID, authAppliedMirror.RelPath, prop) {
+			if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, max(authAppliedMirror.PatchRev, 1), authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror); err != nil {
+				return revertSnapshot{}, err
+			} else if ok {
+				return s, nil
+			}
+			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: applied snapshot %q failed verification (%v)", memory.ErrConflict, prop.ProposalID, authAppliedMirror.SnapshotID, corruptErr)
+		}
+		matchesProp := binding.PatchRev == propRev && snapshotMatchesDestination(binding.RootID, binding.RelPath, prop)
+		if !matchesProp && (force || prop.Status != "applied") {
+			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: proposal metadata (rev=%d, target=%q) conflicts with durable applied record (rev=%d, target=%s:%s)",
+				memory.ErrConflict, prop.ProposalID, propRev, prop.TargetRef, binding.PatchRev, binding.RootID, binding.RelPath)
+		}
+		var hint *fileSnapshotDisk
+		if authAppliedMirror != nil && authAppliedMirror.SnapshotID == binding.SnapshotID {
+			hint = authAppliedMirror
+		}
+		if s, ok, err := loadVerifiedBoundSnapshot(binding.SnapshotID, binding.PatchRev, binding.RootID, binding.RelPath, hint); err != nil {
+			return revertSnapshot{}, err
+		} else if ok {
+			return s, nil
+		}
+		if corruptErr != nil {
+			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: %v", memory.ErrConflict, prop.ProposalID, corruptErr)
+		}
+		return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: durable applied snapshot %q is missing", memory.ErrConflict, prop.ProposalID, binding.SnapshotID)
+	}
+
+	// 0b. Durable applied mirror(s) on disk (AppliedAt != "") on fresh/rebuilt DBs.
+	if ambiguousAppliedMirrors {
+		return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: multiple conflicting applied snapshot mirrors exist", memory.ErrConflict, prop.ProposalID)
+	}
+	if authAppliedMirror != nil {
+		mRev := max(authAppliedMirror.PatchRev, 1)
+		matchesProp := mRev == propRev && snapshotMatchesDestination(authAppliedMirror.RootID, authAppliedMirror.RelPath, prop)
+		if !matchesProp && (force || prop.Status != "applied") {
+			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: proposal metadata (rev=%d, target=%q) conflicts with durable applied snapshot mirror %q (rev=%d, target=%s:%s)",
+				memory.ErrConflict, prop.ProposalID, propRev, prop.TargetRef, authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath)
+		}
+		if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror); err != nil {
+			return revertSnapshot{}, err
+		} else if ok {
+			return s, nil
+		}
+		if corruptErr != nil {
+			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: %v", memory.ErrConflict, prop.ProposalID, corruptErr)
+		}
+		return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: durable applied snapshot %q failed verification", memory.ErrConflict, prop.ProposalID, authAppliedMirror.SnapshotID)
 	}
 
 	dbSnapValid := func(snapID, rootID, relPath string) bool {
@@ -1185,7 +1371,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		return true
 	}
 
-	// 1. Authoritative exact (patch_rev, patch_sha) mirror on disk.
+	// 1. Legacy exact (patch_rev, patch_sha) mirror on disk.
 	if mirror, merr := e.loadSnapshotMirrorForProposal(prop.ProposalID, propRev, prop.PatchSHA); merr != nil {
 		recordCorrupt(fmt.Errorf("load snapshot mirror: %w", merr))
 	} else if mirror != nil && snapshotMatchesDestination(mirror.RootID, mirror.RelPath, prop) {
@@ -1221,7 +1407,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 	}
 
 	// 3. #184: For applied/reverted proposals whose Markdown diff body was edited
-	// after apply, fall back to the exact patch_rev mirror (revert still checks post_sha).
+	// after apply (same rev + destination), fall back to the exact patch_rev mirror.
 	if prop.Status == "applied" || prop.Status == "reverted" {
 		if mirror, mirrorPath, merr := e.loadSnapshotMirrorExactRevWithPath(prop.ProposalID, propRev); merr != nil {
 			recordCorrupt(fmt.Errorf("load snapshot mirror: %w", merr))
@@ -1237,7 +1423,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		}
 	}
 
-	// 4. Fallback to newest compatible non-pre-revert SQLite snapshot row.
+	// 4. Fallback to newest compatible non-pre-revert SQLite snapshot row matching destination & rev.
 	rows, err := e.handles.RO.QueryContext(ctx, `
 		SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content
 		FROM file_snapshots
@@ -1247,6 +1433,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		return revertSnapshot{}, err
 	}
 	defer rows.Close()
+	hasUnmatchedDBSnap := false
 	for rows.Next() {
 		var s revertSnapshot
 		var existedInt int
@@ -1260,100 +1447,20 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 			} else {
 				recordCorrupt(fmt.Errorf("sqlite snapshot %q integrity check failed: %w", s.SnapshotID, verr))
 			}
-		}
-	}
-
-	// 5. #192: Recovery fallback when an applied proposal's .md had its patch_rev
-	// or destination accidentally edited post-apply (non-force only): select the
-	// newest verified non-pre-revert mirror or DB snapshot of this proposal whose
-	// post_sha matches the live on-disk bytes of its own (root_id, rel_path).
-	if prop.Status == "applied" && !force {
-		type postSHACand struct {
-			snap      revertSnapshot
-			createdAt string
-			patchRev  int
-		}
-		var cands []postSHACand
-		seenID := make(map[string]bool)
-
-		mirrors, mErrs := e.listPreApplySnapshotMirrorsForProposal(prop.ProposalID)
-		for _, me := range mErrs {
-			recordCorrupt(me)
-		}
-		for i := range mirrors {
-			m := mirrors[i]
-			s, verr := mirrorToVerifiedSnap(&m)
-			if verr != nil {
-				recordCorrupt(verr)
-				continue
-			}
-			if seenID[s.SnapshotID] {
-				continue
-			}
-			seenID[s.SnapshotID] = true
-			cands = append(cands, postSHACand{snap: s, createdAt: m.CreatedAt, patchRev: m.PatchRev})
-		}
-
-		if dRows, derr := e.handles.RO.QueryContext(ctx, `
-			SELECT snapshot_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at
-			FROM file_snapshots
-			WHERE proposal_id = ? AND snapshot_id NOT LIKE 'snap_prerev_%'
-			ORDER BY created_at DESC`, prop.ProposalID); derr == nil {
-			for dRows.Next() {
-				var s revertSnapshot
-				var existedInt int
-				var createdAt string
-				if serr := dRows.Scan(&s.SnapshotID, &s.RootID, &s.RelPath, &existedInt, &s.PreSHA, &s.PostSHA, &s.PreContent, &createdAt); serr != nil {
-					continue
-				}
-				s.Existed = existedInt == 1
-				if seenID[s.SnapshotID] {
-					continue
-				}
-				if verr := verifySnapshotIntegrity(s.Existed, s.PreSHA, s.PreContent); verr != nil {
-					recordCorrupt(fmt.Errorf("sqlite snapshot %q integrity check failed: %w", s.SnapshotID, verr))
-					continue
-				}
-				seenID[s.SnapshotID] = true
-				cands = append(cands, postSHACand{snap: s, createdAt: createdAt})
-			}
-			dRows.Close()
-		}
-
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].createdAt != cands[j].createdAt {
-				return cands[i].createdAt > cands[j].createdAt
-			}
-			if cands[i].patchRev != cands[j].patchRev {
-				return cands[i].patchRev > cands[j].patchRev
-			}
-			return cands[i].snap.SnapshotID > cands[j].snap.SnapshotID
-		})
-
-		for _, c := range cands {
-			root, rerr := e.getRootByID(ctx, c.snap.RootID)
-			if rerr != nil || root.Status != "active" || root.AccessMode == "scan_only" {
-				continue
-			}
-			confined, _, _, cerr := confinedPathWithRel(root.AbsPath, c.snap.RelPath, true)
-			if cerr != nil {
-				continue
-			}
-			curBytes, rerr := os.ReadFile(confined)
-			curSHA := ""
-			if rerr == nil {
-				curSHA = sha256Hex(curBytes)
-			} else if !errors.Is(rerr, os.ErrNotExist) {
-				continue
-			}
-			if curSHA == c.snap.PostSHA {
-				return c.snap, nil
-			}
+		} else {
+			hasUnmatchedDBSnap = true
 		}
 	}
 
 	if corruptErr != nil {
 		return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: %v", memory.ErrConflict, prop.ProposalID, corruptErr)
+	}
+	// 5. Arch P1: When proposal metadata no longer matches any snapshot and only
+	// unapplied/unproven snapshot(s) exist without a durable applied record,
+	// fail closed with ErrConflict rather than guessing by live-file hash.
+	if prop.Status == "applied" && !force && (len(allMirrors) > 0 || hasUnmatchedDBSnap) {
+		return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: proposal metadata (rev=%d, target=%q) does not match any snapshot and existing snapshot(s) lack a durable applied record",
+			memory.ErrConflict, prop.ProposalID, propRev, prop.TargetRef)
 	}
 	return revertSnapshot{}, fmt.Errorf("%w: no pre-write snapshot found for proposal %q", memory.ErrNotFound, prop.ProposalID)
 }
@@ -2046,10 +2153,21 @@ func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory
 	); err != nil {
 		return err
 	}
+	binding := appliedProposalBinding{
+		SnapshotID: mirror.SnapshotID,
+		PatchRev:   max(prop.PatchRev, 1),
+		PatchSHA:   strings.TrimSpace(mirror.PatchSHA),
+		RootID:     mirror.RootID,
+		RelPath:    cleanRelPath(mirror.RelPath),
+		PostSHA:    mirror.PostSHA,
+		AppliedAt:  nowStr,
+		AppliedBy:  actor,
+	}
+	boundPayload := withAppliedBinding(prop.Payload, binding)
 	res, err := tx.ExecContext(ctx, `
-		UPDATE proposals SET status = 'applied', snapshot_id = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
+		UPDATE proposals SET status = 'applied', snapshot_id = ?, payload_json = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
-		mirror.SnapshotID, nowStr, actor, actor, prop.ProposalID, prop.PatchRev,
+		mirror.SnapshotID, marshalJSONString(boundPayload, "{}"), nowStr, actor, actor, prop.ProposalID, prop.PatchRev,
 	)
 	if err != nil {
 		return err
@@ -2071,6 +2189,9 @@ func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+
+	// Arch P1: Stamp durable applied proof onto the reconciled mirror after commit.
+	_ = e.markSnapshotMirrorApplied(prop.ProposalID, binding.PatchRev, mirror.SnapshotID, nowStr, actor)
 
 	// Refresh target index for the reconciled write (best-effort, matching applyPatchWithSnapshot).
 	if root, rerr := e.getRootByID(ctx, mirror.RootID); rerr == nil {

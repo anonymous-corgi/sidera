@@ -47,6 +47,8 @@ type proposalFrontmatter struct {
 
 // fileSnapshotDisk is the portable snapshot mirror written to proposal_store/snapshots/
 // so one-step revert survives a full local SQLite DB drop & rebuild.
+// AppliedAt / AppliedBy are written ONLY after the apply transaction commits
+// (Arch P1) so interrupted pre-apply mirrors can never be mistaken for applied snapshots.
 type fileSnapshotDisk struct {
 	SnapshotID    string `json:"snapshot_id"`
 	ProposalID    string `json:"proposal_id"`
@@ -59,6 +61,75 @@ type fileSnapshotDisk struct {
 	PostSHA       string `json:"post_sha"`
 	PreContentB64 string `json:"pre_content_b64"`
 	CreatedAt     string `json:"created_at"`
+	AppliedAt     string `json:"applied_at,omitempty"`
+	AppliedBy     string `json:"applied_by,omitempty"`
+}
+
+// appliedProposalBinding is the durable record stored under internal payload key
+// "_applied_binding" binding an applied proposal to the exact revision, destination,
+// post_sha, and snapshot_id that actually committed (Arch P1).
+type appliedProposalBinding struct {
+	SnapshotID string `json:"snapshot_id"`
+	PatchRev   int    `json:"patch_rev"`
+	PatchSHA   string `json:"patch_sha,omitempty"`
+	RootID     string `json:"root_id"`
+	RelPath    string `json:"rel_path"`
+	PostSHA    string `json:"post_sha"`
+	AppliedAt  string `json:"applied_at,omitempty"`
+	AppliedBy  string `json:"applied_by,omitempty"`
+}
+
+const appliedBindingPayloadKey = "_applied_binding"
+
+func extractAppliedBinding(payload map[string]any) (appliedProposalBinding, bool) {
+	if len(payload) == 0 {
+		return appliedProposalBinding{}, false
+	}
+	raw, ok := payload[appliedBindingPayloadKey]
+	if !ok || raw == nil {
+		return appliedProposalBinding{}, false
+	}
+	var b appliedProposalBinding
+	switch v := raw.(type) {
+	case appliedProposalBinding:
+		b = v
+	case *appliedProposalBinding:
+		if v == nil {
+			return appliedProposalBinding{}, false
+		}
+		b = *v
+	default:
+		enc, err := json.Marshal(v)
+		if err != nil {
+			return appliedProposalBinding{}, false
+		}
+		if err := json.Unmarshal(enc, &b); err != nil {
+			return appliedProposalBinding{}, false
+		}
+	}
+	b.SnapshotID = strings.TrimSpace(b.SnapshotID)
+	b.RootID = strings.TrimSpace(b.RootID)
+	b.RelPath = cleanRelPath(b.RelPath)
+	if b.SnapshotID == "" || b.RootID == "" || b.RelPath == "" || b.RelPath == "." {
+		return appliedProposalBinding{}, false
+	}
+	if b.PatchRev <= 0 {
+		b.PatchRev = 1
+	}
+	return b, true
+}
+
+func withAppliedBinding(payload map[string]any, b appliedProposalBinding) map[string]any {
+	out := make(map[string]any, len(payload)+1)
+	for k, v := range payload {
+		out[k] = v
+	}
+	b.RelPath = cleanRelPath(b.RelPath)
+	if b.PatchRev <= 0 {
+		b.PatchRev = 1
+	}
+	out[appliedBindingPayloadKey] = b
+	return out
 }
 
 var (
@@ -605,6 +676,38 @@ func (e *CoreEngine) loadSnapshotMirrorForProposal(proposalID string, patchRev i
 	return nil, nil
 }
 
+// markSnapshotMirrorApplied atomically stamps durable applied proof (applied_at,
+// applied_by) onto the exact pre-apply snapshot mirror after the SQLite apply
+// transaction commits (Arch P1). It verifies both snapshot_id and payload digest
+// before rewriting so a mismatched or corrupt mirror is never marked applied.
+func (e *CoreEngine) markSnapshotMirrorApplied(proposalID string, patchRev int, snapshotID, appliedAt, appliedBy string) error {
+	if strings.TrimSpace(proposalID) == "" || strings.TrimSpace(snapshotID) == "" || strings.TrimSpace(appliedAt) == "" {
+		return nil
+	}
+	snap, mirrorPath, err := e.loadSnapshotMirrorExactRevWithPath(proposalID, max(patchRev, 1))
+	if err != nil || snap == nil || mirrorPath == "" {
+		return err
+	}
+	if snap.SnapshotID != snapshotID {
+		return nil
+	}
+	if _, verr := decodeAndVerifySnapshotMirror(*snap); verr != nil {
+		return verr
+	}
+	if snap.AppliedAt == appliedAt && snap.AppliedBy == appliedBy {
+		return nil
+	}
+	snap.AppliedAt = appliedAt
+	if strings.TrimSpace(appliedBy) != "" {
+		snap.AppliedBy = strings.TrimSpace(appliedBy)
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(mirrorPath, data, 0o644)
+}
+
 // retryPendingWriteBacks repairs terminal proposal statuses whose Markdown
 // mirror lagged behind local SQLite (#106), independent of guardian_live_apply.
 func (e *CoreEngine) retryPendingWriteBacks(ctx context.Context, proposalIDs []string) (repaired int, warnings []string) {
@@ -618,6 +721,11 @@ func (e *CoreEngine) retryPendingWriteBacks(ctx context.Context, proposalIDs []s
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("retry markdown write-back load %q failed: %v", pid, err))
 			continue
+		}
+		if p.Status == "applied" {
+			if b, ok := extractAppliedBinding(p.Payload); ok {
+				_ = e.markSnapshotMirrorApplied(p.ProposalID, b.PatchRev, b.SnapshotID, b.AppliedAt, p.AppliedBy)
+			}
 		}
 		if _, werr := e.writeProposalMarkdown(p); werr != nil {
 			warnings = append(warnings, fmt.Sprintf("retry markdown write-back for %q failed: %v", pid, werr))
@@ -830,6 +938,8 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 		}
 		// #47: Preserve non-internal existing payload keys (e.g. keep_id, supersede_ids,
 		// content) when syncing legacy Markdown files that omit a ## Payload section.
+		// Arch P1: Also preserve durable "_applied_binding" for applied/reverted rows
+		// even when Markdown metadata (patch_rev or destination) was edited post-apply!
 		if len(existing.Payload) > 0 {
 			if p.Payload == nil {
 				p.Payload = make(map[string]any)
@@ -840,6 +950,12 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 				}
 				if _, present := p.Payload[k]; !present {
 					p.Payload[k] = v
+				}
+			}
+			if (existing.Status == "applied" || existing.Status == "reverted") &&
+				(p.Status == "applied" || p.Status == "reverted") {
+				if b, ok := extractAppliedBinding(existing.Payload); ok {
+					p.Payload[appliedBindingPayloadKey] = b
 				}
 			}
 		}
@@ -1118,6 +1234,12 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		rank       int // 3 = exactRev+patchSHA, 2 = legacy+patchSHA, 1 = exactRev only (#184)
 	}
 	chosenSnaps := make(map[string]boundSnapChoice)
+	// Arch P1: Track verified mirrors carrying durable applied proof (AppliedAt != "")
+	// so DB rebuilds persist "_applied_binding" when unambiguous.
+	type appliedMirrorEntry struct {
+		binding appliedProposalBinding
+	}
+	appliedMirrorsByProp := make(map[string][]appliedMirrorEntry)
 	for _, item := range parsedSnaps {
 		snap := item.snap
 		var propRev int
@@ -1146,6 +1268,24 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		}
 		if strings.Contains(item.name, "--pre-revert-") {
 			continue
+		}
+		if strings.TrimSpace(snap.AppliedAt) != "" {
+			effRev := snapshotMirrorEffectiveRev(snap, item.name)
+			if effRev <= 0 {
+				effRev = max(snap.PatchRev, 1)
+			}
+			appliedMirrorsByProp[snap.ProposalID] = append(appliedMirrorsByProp[snap.ProposalID], appliedMirrorEntry{
+				binding: appliedProposalBinding{
+					SnapshotID: snap.SnapshotID,
+					PatchRev:   effRev,
+					PatchSHA:   strings.TrimSpace(snap.PatchSHA),
+					RootID:     snap.RootID,
+					RelPath:    cleanRelPath(snap.RelPath),
+					PostSHA:    snap.PostSHA,
+					AppliedAt:  strings.TrimSpace(snap.AppliedAt),
+					AppliedBy:  strings.TrimSpace(snap.AppliedBy),
+				},
+			})
 		}
 		if !snapshotMatchesDestination(snap.RootID, snap.RelPath, memory.Proposal{TargetRef: propTargetRef, TargetPath: propTargetPath}) {
 			continue
@@ -1178,6 +1318,36 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		} else {
 			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET snapshot_id = ? WHERE proposal_id = ? AND snapshot_id = ''`, choice.snapshotID, pid)
 		}
+	}
+	for pid, entries := range appliedMirrorsByProp {
+		// Pick the unique highest-rev applied mirror (skip if multiple distinct
+		// mirrors tie at the highest rev, leaving ambiguity for revert to refuse).
+		maxRev := 0
+		for _, ent := range entries {
+			if ent.binding.PatchRev > maxRev {
+				maxRev = ent.binding.PatchRev
+			}
+		}
+		var top []appliedProposalBinding
+		for _, ent := range entries {
+			if ent.binding.PatchRev == maxRev {
+				top = append(top, ent.binding)
+			}
+		}
+		if len(top) != 1 {
+			continue
+		}
+		best := top[0]
+		var payloadJSON string
+		if qerr := tx.QueryRowContext(ctx, `SELECT payload_json FROM proposals WHERE proposal_id = ?`, pid).Scan(&payloadJSON); qerr != nil {
+			continue
+		}
+		pm := unmarshalMap(payloadJSON)
+		if existingB, ok := extractAppliedBinding(pm); ok && existingB.PatchRev >= best.PatchRev {
+			continue
+		}
+		pm = withAppliedBinding(pm, best)
+		_, _ = tx.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(pm, "{}"), pid)
 	}
 
 	if err := tx.Commit(); err != nil {
