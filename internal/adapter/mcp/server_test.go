@@ -106,7 +106,7 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	}
 
 	// Verify optional fields on ProposalDraft (e.g. SUPERSEDE without scope/target_ref/summary)
-	// and nested EvidenceInput pass MCP JSON Schema validation.
+	// pass MCP JSON Schema validation.
 	addPropRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "sidera_reflect",
 		Arguments: map[string]any{
@@ -130,15 +130,12 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 			"proposal": map[string]any{
 				"decision":           "REINFORCE",
 				"target_proposal_id": "P-mcp-schema",
-				"evidence": map[string]any{
-					"root_conv_id": "conv-mcp",
-					"task_id":      "task-mcp",
-				},
+				"rationale":          "confirmed across a second session",
 			},
 		},
 	})
 	if err != nil || supRes.IsError {
-		t.Fatalf("sidera_reflect REINFORCE with partial ProposalDraft/EvidenceInput failed MCP schema: err=%v res=%+v", err, supRes)
+		t.Fatalf("sidera_reflect REINFORCE with partial ProposalDraft failed MCP schema: err=%v res=%+v", err, supRes)
 	}
 
 	// Verify DisableResolve hides sidera_resolve.

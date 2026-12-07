@@ -196,20 +196,13 @@ func TestHTTPAPIAllSixVerbsAndAdminGate(t *testing.T) {
 	}
 	rArch404.Body.Close()
 
-	rObj400 := post("/v1/reflect", "user-token", memory.ReflectRequest{
+	rEv400 := post("/v1/reflect", "user-token", memory.ReflectRequest{
 		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID:    propOut.Proposal.ProposalID,
-			Kind:          "objection",
-			ObjectionType: "bogus_objection_type",
-			RootConvID:    "conv-1",
-			TaskID:        "task-1",
-		},
 	})
-	if rObj400.StatusCode != http.StatusBadRequest {
-		t.Fatalf("#153: expected 400 for invalid objection_type, got %d", rObj400.StatusCode)
+	if rEv400.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for removed reflect mode=evidence, got %d", rEv400.StatusCode)
 	}
-	rObj400.Body.Close()
+	rEv400.Body.Close()
 
 	rKind400 := post("/v1/reflect", "user-token", memory.ReflectRequest{
 		Mode: "propose",

@@ -35,10 +35,7 @@ You are running a **Sidera Guardian Maintenance Session** (`--actor guardian-age
    - **Never self-approve:** Guardian cannot approve proposals authored or revised by `guardian*` (or unattributed adapter defaults like `cli`/`mcp`/`http`). If Guardian drafts a proposal (e.g. from `promotion_candidates`), leave it `pending` (`awaiting_human: true`) and include it in the human digest.
 3. **Tier 2 — Protected / Human-Only (`rules/**`, `standards/**`, `**/space-charter.md`, `INDEX.md`, and ALL `delete` changes):**
    - **Hard-blocked in code:** Only identities listed in `governance.human_actors` may pass `--allow-protected` or approve Tier 2 / `delete` proposals (with explicit `--actor <your-handle>`, `--rev`, and `--patch-sha`).
-   - Review the proposal, optionally attach a typed recommendation note, and surface it in your final human digest:
-     ```bash
-     sidera reflect evidence --proposal-id <proposal_id> --kind hit --root-conv-id <session_id> --task-id <task_id> --actor guardian-agent --note "<verification assessment>"
-     ```
+   - Review the proposal and surface your verification verdict plus the exact human approval command in your final digest.
 
 ### Step-by-Step Procedure
 

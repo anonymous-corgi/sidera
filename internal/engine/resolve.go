@@ -23,9 +23,6 @@ var ErrMarkdownWriteBack = errors.New("markdown write-back failed after commit")
 // policy bounds, and (3) One-step snapshot rollback (decision="revert").
 func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (memory.ResolveResponse, error) {
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode == "settle_quorum" {
-		return memory.ResolveResponse{}, fmt.Errorf("%w: mode \"settle_quorum\" has been removed (Quorum settlement was retired); use single-proposal guardian or human_review workflows", memory.ErrInvalidInput)
-	}
 	if mode != "" && mode != "single" {
 		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported resolve mode %q (expected single)", memory.ErrInvalidInput, req.Mode)
 	}
@@ -415,7 +412,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 	// declarative path_rules on BOTH lexical and symlink-resolved rel paths
 	// (default-deny on guardian roots, P0-b), protected/human_only guard, lint, and base_sha.
 	if root.PromotionPolicy == "guardian" || root.PolicyFile != "" {
-		pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
+		pol, perr := LoadPolicy(root.AbsPath, root.PolicyFile)
 		if perr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("load policy for root %q: %w", root.RootID, perr)
 		}
@@ -1334,7 +1331,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	// #100: On guardian roots, non-human revert runs full policy evaluation
 	// (default-deny, path_rules, protected/human_only).
 	if root.PromotionPolicy == "guardian" && !isHuman {
-		pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
+		pol, perr := LoadPolicy(root.AbsPath, root.PolicyFile)
 		if perr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("load policy for root %q: %w", root.RootID, perr)
 		}
@@ -1352,7 +1349,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing guardian revert on Tier 2 protected/human_only path %q: human operator required", memory.ErrForbidden, relPath)
 		}
 	} else if hasSymlink && root.PolicyFile != "" {
-		if pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile); perr == nil {
+		if pol, perr := LoadPolicy(root.AbsPath, root.PolicyFile); perr == nil {
 			rule, rerr := pol.ResolveRuleForDualPaths(relPath, resolvedRel, prop.RiskClass, "modify", root.PromotionPolicy == "guardian")
 			if rerr != nil || ((rule.Protected || rule.HumanOnly) && !isHuman) {
 				return memory.ResolveResponse{}, fmt.Errorf("%w: refusing revert through symlink %q -> %q into protected/disallowed policy path", memory.ErrForbidden, relPath, resolvedRel)

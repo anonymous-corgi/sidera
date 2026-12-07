@@ -3,7 +3,6 @@ package engine_test
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,19 +39,21 @@ func TestGroupBStrictPolicyAndConfigValidation(t *testing.T) {
 		}
 	}
 
-	// 3. Policy YAML typos and invalid values rejected.
+	// 3. Policy YAML typos, removed quorum keys, and invalid values rejected.
 	badPolicies := map[string]string{
-		"unknown top-level key": "---\npath_rule:\n  - glob: \"**/CONSTITUTION.md\"\n---\n",
-		"unknown path_rule key": "---\nrisk_classes:\n  ok:\n    quorum: 1\npath_rules:\n  - glob: \"**/CONSTITUTION.md\"\n    protect: true\n---\n",
-		"negative quorum":         "---\nrisk_classes:\n  broken:\n    quorum: -1\n---\n",
-		"unknown path risk_class": "---\nrisk_classes:\n  pitfall:\n    quorum: 2\npath_rules:\n  - glob: \"**/ROLE.md\"\n    risk_class: nonexistent\n---\n",
-		"invalid glob pattern": "---\nrisk_classes:\n  pitfall:\n    quorum: 2\npath_rules:\n  - glob: \"[unclosed\"\n    risk_class: pitfall\n---\n",
+		"unknown top-level key":    "---\npath_rule:\n  - glob: \"**/CONSTITUTION.md\"\n---\n",
+		"removed quorum key":       "---\nrisk_classes:\n  ok:\n    quorum: 1\n---\n",
+		"removed rolling_window":   "---\nrolling_window_days: 30\n---\n",
+		"unknown path_rule key":    "---\nrisk_classes:\n  ok:\n    max_diff_lines: 10\npath_rules:\n  - glob: \"**/CONSTITUTION.md\"\n    protect: true\n---\n",
+		"negative max_diff_lines":  "---\nrisk_classes:\n  broken:\n    max_diff_lines: -1\n---\n",
+		"unknown path risk_class":  "---\nrisk_classes:\n  pitfall:\n    max_diff_lines: 20\npath_rules:\n  - glob: \"**/ROLE.md\"\n    risk_class: nonexistent\n---\n",
+		"invalid glob pattern":     "---\nrisk_classes:\n  pitfall:\n    max_diff_lines: 20\npath_rules:\n  - glob: \"[unclosed\"\n    risk_class: pitfall\n---\n",
 	}
 	for name, body := range badPolicies {
 		pFile := filepath.Join(tmp, strings.ReplaceAll(name, " ", "_")+".md")
 		_ = os.WriteFile(pFile, []byte(body), 0o644)
-		if _, err := engine.LoadQuorumPolicy(tmp, filepath.Base(pFile)); err == nil {
-			t.Fatalf("expected LoadQuorumPolicy to reject %q", name)
+		if _, err := engine.LoadPolicy(tmp, filepath.Base(pFile)); err == nil {
+			t.Fatalf("expected LoadPolicy to reject %q", name)
 		}
 	}
 }
@@ -60,28 +61,19 @@ func TestGroupBStrictPolicyAndConfigValidation(t *testing.T) {
 func TestGroupBRuleComponentWiseMergeAndGroupCKnobs(t *testing.T) {
 	tmp := t.TempDir()
 	policyMD := `---
-rolling_window_days: 30
-objection_timeout_days: 14
 max_diff_lines_default: 200
 risk_classes:
   fact_fix:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 100
   skill:
-    quorum: 3
-    require_verified: 1
     max_diff_lines: 50
   role:
-    quorum: 2
-    require_verified: 2
-    cooldown_days: 60
     max_diff_lines: 3
     max_added_lines: 2
     max_removed_lines: 1
-    min_distinct_task_types: 2
   delete:
-    quorum: 4
-    require_verified: 1
+    human_only: true
+    max_diff_lines: 500
 path_rules:
   - glob: "./**/ROLE.md"
     risk_class: role
@@ -89,30 +81,27 @@ path_rules:
 # Policy
 `
 	_ = os.WriteFile(filepath.Join(tmp, "policy.md"), []byte(policyMD), 0o644)
-	pol, err := engine.LoadQuorumPolicy(tmp, "policy.md")
+	pol, err := engine.LoadPolicy(tmp, "policy.md")
 	if err != nil {
-		t.Fatalf("LoadQuorumPolicy: %v", err)
+		t.Fatalf("LoadPolicy: %v", err)
 	}
 
-	// 1. Component-wise merge: skill (quorum=3, max_diff=50) + role path_rule
-	//    (quorum=2, req_ver=2, cooldown=60, max_diff=3, max_added=2, max_removed=1, min_task_types=2).
+	// 1. Component-wise merge: skill (max_diff=50) + role path_rule (max_diff=3, max_added=2, max_removed=1).
 	rule, err := pol.ResolveRuleForChange("agents/a/ROLE.md", "skill", "modify")
 	if err != nil {
 		t.Fatalf("ResolveRuleForChange: %v", err)
 	}
-	if rule.Quorum != 3 || rule.RequireVerified != 2 || rule.CooldownDays != 60 ||
-		rule.MaxDiffLines != 3 || rule.MaxAddedLines != 2 || rule.MaxRemovedLines != 1 ||
-		rule.MinDistinctTaskTypes != 2 {
+	if rule.MaxDiffLines != 3 || rule.MaxAddedLines != 2 || rule.MaxRemovedLines != 1 {
 		t.Fatalf("component-wise merge failed: got %+v", rule)
 	}
 
-	// 2. Group C #18: delete change_kind floor elevates mislabelled fact_fix -> quorum=4, req_ver=1!
+	// 2. Group C #18: delete change_kind floor elevates mislabelled fact_fix -> human_only=true!
 	delRule, err := pol.ResolveRuleForChange("skills/old.md", "fact_fix", "delete")
 	if err != nil {
 		t.Fatalf("ResolveRuleForChange delete floor: %v", err)
 	}
-	if delRule.Quorum != 4 || delRule.RequireVerified != 1 {
-		t.Fatalf("expected delete floor (quorum=4, req_ver=1), got %+v", delRule)
+	if !delRule.HumanOnly {
+		t.Fatalf("expected delete floor (human_only=true), got %+v", delRule)
 	}
 
 	// 3. Group C #19 end-to-end on single approve: max_removed_lines lint enforcement.
@@ -253,50 +242,37 @@ func TestGroupBEvidencePatchRevMigrationAndReverify(t *testing.T) {
 	}}
 	eng, err := engine.Open(ctx, cfg)
 	if err != nil {
-		t.Fatalf("open upgraded v3 db: %v", err)
+		t.Fatalf("open upgraded v7 db: %v", err)
 	}
 	defer eng.Close()
+
+	// Verify v7 migration dropped legacy proposal_evidence table and proposals.last_evidence_at while preserving P-mig!
+	checkDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evTblCnt int
+	_ = checkDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evTblCnt)
+	_ = checkDB.Close()
+	if evTblCnt != 0 {
+		t.Fatalf("expected v7 migration to drop proposal_evidence table, got count=%d", evTblCnt)
+	}
 
 	cur := time.Date(2026, 11, 29, 10, 10, 0, 0, time.UTC)
 	eng.SetClock(func() time.Time { return cur })
 
-	// Same session records failed on rev 1.
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-mig", Kind: "failed", PatchRev: 1, RootConvID: "c1", TaskID: "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// SUPERSEDE to rev 2.
+	// SUPERSEDE to rev 2 succeeds cleanly on migrated proposal!
 	cur = cur.Add(time.Minute)
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+	sup, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
 			Decision:         "SUPERSEDE",
 			TargetProposalID: "P-mig",
 			Patch:            "--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,2 @@\n # Doc\n-- a\n+- c\n",
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// SAME session (c1, t1) re-verifies on rev 2 -> MUST succeed (NOT duplicate)!
-	cur = cur.Add(time.Minute)
-	ev2, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-mig", Kind: "verified", PatchRev: 2, RootConvID: "c1", TaskID: "t1",
-		},
 	})
-	if err != nil || ev2.Status != "applied" || !strings.HasSuffix(ev2.EvidenceFile, "c1--t1--rev2--verified.md") {
-		t.Fatalf("expected rev2 re-verify to succeed with rev2 filename, got err=%v resp=%+v", err, ev2)
-	}
-	evCat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-mig"})
-	if err != nil || len(evCat.Evidence) != 3 {
-		t.Fatalf("expected 3 evidence rows across rev1+rev2, got err=%v count=%d", err, len(evCat.Evidence))
+	if err != nil || sup.Proposal == nil || sup.Proposal.PatchRev != 2 {
+		t.Fatalf("expected supersede on migrated proposal to advance to rev 2, got err=%v resp=%+v", err, sup)
 	}
 }
 
@@ -307,9 +283,8 @@ func TestGroupBMalformedMarkdownIsolationAndDiscussionRoundTrip(t *testing.T) {
 	evoDir := filepath.Join(tmp, "evo")
 	_ = os.MkdirAll(rootDir, 0o755)
 	_ = os.MkdirAll(filepath.Join(evoDir, "proposals"), 0o755)
-	_ = os.MkdirAll(filepath.Join(evoDir, "evidence", "P-good"), 0o755)
 
-	// 1. Write 1 malformed proposal (invalid kind + broken yaml), 1 valid proposal with uppercase Status & Discussion note, 1 bad evidence.
+	// 1. Write 2 malformed proposals (broken yaml + invalid kind) and 1 valid proposal with uppercase Status & Discussion note.
 	_ = os.WriteFile(filepath.Join(evoDir, "proposals", "P-bad-yaml.md"), []byte("---\nid: [broken\n---\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(evoDir, "proposals", "P-bad-enum.md"), []byte("---\nid: P-bad-enum\nkind: update\nstatus: pending\n---\n"), 0o644)
 	goodMD := strings.Join([]string{
@@ -345,7 +320,6 @@ func TestGroupBMalformedMarkdownIsolationAndDiscussionRoundTrip(t *testing.T) {
 		"",
 	}, "\n")
 	_ = os.WriteFile(filepath.Join(evoDir, "proposals", "P-good.md"), []byte(goodMD), 0o644)
-	_ = os.WriteFile(filepath.Join(evoDir, "evidence", "P-good", "bad.md"), []byte("---\nproposal_id: P-good\nkind: bogus\nroot_conv_id: c1\ntask_id: t1\n---\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "sidera.db")
@@ -366,8 +340,8 @@ func TestGroupBMalformedMarkdownIsolationAndDiscussionRoundTrip(t *testing.T) {
 		t.Fatalf("expected 1 synced proposal, got %d", syncResp.SyncedProposals)
 	}
 	warns, _ := syncResp.Meta["warnings"].([]string)
-	if len(warns) < 3 {
-		t.Fatalf("expected >=3 warnings for malformed files, got: %+v", syncResp.Meta)
+	if len(warns) < 2 {
+		t.Fatalf("expected >=2 warnings for malformed files, got: %+v", syncResp.Meta)
 	}
 
 	// Discussion round-trip via SUPERSEDE -> sync -> verify no duplicate "- [] (): " prefixes!
@@ -411,9 +385,9 @@ func TestGroupBStartupNoOpRootMoveSanitizeDriftAndEvidenceCap(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(rootA, "docs"), 0o755)
 	_ = os.MkdirAll(filepath.Join(rootA, "other"), 0o755)
 	_ = os.MkdirAll(rootB, 0o755)
-	_ = os.WriteFile(filepath.Join(rootA, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootA, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 100\n---\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(rootA, "docs", "tracked.md"), []byte("# Tracked\nhello\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(rootB, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootB, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 100\n---\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = dbPath
@@ -479,106 +453,8 @@ func TestGroupBStartupNoOpRootMoveSanitizeDriftAndEvidenceCap(t *testing.T) {
 		}
 	}
 
-	// 3. sanitizeFilePart collision resistance: cl/456 vs cl_456 and >80-char shared prefix.
-	orig := "# Doc\n- a\n"
-	_ = os.WriteFile(filepath.Join(rootA, "doc.md"), []byte(orig), 0o644)
-	if _, err := eng2.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			ProposalID: "P-col",
-			ChangeKind: "modify",
-			RiskClass:  "fact_fix",
-			Scope:      "docs",
-			TargetRef:  "r1:doc.md",
-			BaseSHA:    shaHex(orig),
-			Summary:    "collision & >500 evidence test",
-			Patch:      "--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,2 @@\n # Doc\n-- a\n+- b\n",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	evSlash, err := eng2.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{ProposalID: "P-col", Kind: "hit", PatchRev: 1, RootConvID: "c1", TaskID: "cl/456"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	evUnder, err := eng2.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{ProposalID: "P-col", Kind: "hit", PatchRev: 1, RootConvID: "c1", TaskID: "cl_456"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if evSlash.EvidenceFile == evUnder.EvidenceFile {
-		t.Fatalf("cl/456 and cl_456 collided on disk: %s", evSlash.EvidenceFile)
-	}
-	longPrefix := strings.Repeat("a", 85)
-	evLong1, err := eng2.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{ProposalID: "P-col", Kind: "hit", PatchRev: 1, RootConvID: "c1", TaskID: longPrefix + "-1"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	evLong2, err := eng2.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{ProposalID: "P-col", Kind: "hit", PatchRev: 1, RootConvID: "c1", TaskID: longPrefix + "-2"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if evLong1.EvidenceFile == evLong2.EvidenceFile {
-		t.Fatalf(">80-char shared-prefix task IDs collided: %s", evLong1.EvidenceFile)
-	}
-
-	// 4. listProposalEvidence > 500 rows: curator MUST see row #510 (objection) and Catalog(limit=5) returns newest rows!
-	rawDB, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseT := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
-	tx, _ := rawDB.Begin()
-	for i := 0; i < 505; i++ {
-		_, err := tx.Exec(`
-			INSERT INTO proposal_evidence (evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id, created_at)
-			VALUES (?, 'P-col', 'hit', 1, ?, ?, ?)`,
-			fmt.Sprintf("evi_bulk_%04d", i), fmt.Sprintf("bulk_%04d", i), "t", baseT.Add(time.Duration(i)*time.Second).Format(time.RFC3339),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Row #506+ is the crucial objection with the newest timestamp!
-	objTime := baseT.Add(1000 * time.Second).Format(time.RFC3339)
-	if _, err := tx.Exec(`
-		INSERT INTO proposal_evidence (evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id, objection_type, created_at)
-		VALUES ('evi_obj_last', 'P-col', 'objection', 1, 'conv_last', 'task_last', 'wrong', ?)`, objTime); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	_ = rawDB.Close()
-
-	eng2.SetClock(func() time.Time { return baseT.Add(1100 * time.Second) })
-	evTop, err := eng2.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-col", Limit: 5})
-	if err != nil || len(evTop.Evidence) != 5 {
-		t.Fatalf("catalog evidence limit=5 failed: err=%v len=%d", err, len(evTop.Evidence))
-	}
-	sawLastObj := false
-	for _, ev := range evTop.Evidence {
-		if ev.EvidenceID == "evi_obj_last" {
-			sawLastObj = true
-		}
-	}
-	if !sawLastObj {
-		t.Fatalf("expected Catalog(evidence, limit=5) to include newest objection row, got: %+v", evTop.Evidence)
-	}
+	// 3. Changing a root's path while keeping the same root_id succeeds cleanly on engine.Open!
 	_ = eng2.Close()
-
-	// 5. Changing a root's path while keeping the same root_id succeeds cleanly on engine.Open!
 	cfg.WriteRoots[0].Path = rootB
 	eng3, err := engine.Open(ctx, cfg)
 	if err != nil {

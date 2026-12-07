@@ -32,7 +32,7 @@ func TestRound4_139_RelativePathsDefaultOverlayDoctorAndMissingOverlayExport(t *
 	polBody := `max_diff_lines_default: 100
 risk_classes:
   doc_update:
-    quorum: 1
+    max_diff_lines: 100
 path_rules:
   - glob: "**/*.md"
     risk_class: doc_update
@@ -262,7 +262,7 @@ func TestRound4_141_PolicyMarkdownAndConfigVisibleToCrawlRecallAndDriftButWriteW
 max_diff_lines_default: 100
 risk_classes:
   doc_update:
-    quorum: 1
+    max_diff_lines: 100
 path_rules:
   - glob: "**/*.md"
     risk_class: doc_update
@@ -434,7 +434,7 @@ func TestRound4_143_BrokenYAMLPreservationInboundLinksAndHeuristicCycle(t *testi
 	_ = os.WriteFile(filepath.Join(rootDir, "docs", "referrer.md"), []byte("# Referrer\nSee future-guide.md for setup.\n"), 0o644)
 
 	polPath := filepath.Join(tmp, "policy.yaml")
-	_ = os.WriteFile(polPath, []byte("max_diff_lines_default: 100\nrisk_classes:\n  doc_update:\n    quorum: 1\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: doc_update\n"), 0o644)
+	_ = os.WriteFile(polPath, []byte("max_diff_lines_default: 100\nrisk_classes:\n  doc_update:\n    max_diff_lines: 100\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: doc_update\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")

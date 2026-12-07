@@ -241,7 +241,6 @@ func statusForEngineError(err error) int {
 		strings.Contains(msg, "permission denied") ||
 		strings.Contains(msg, "input/output error") ||
 		strings.Contains(msg, "write proposal markdown") ||
-		strings.Contains(msg, "write evidence markdown") ||
 		strings.Contains(msg, "write snapshot mirror"):
 		return http.StatusInternalServerError
 	default:

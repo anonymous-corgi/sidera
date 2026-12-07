@@ -1,30 +1,20 @@
 # Sidera Guardian Governance Policy — ai-space (Shared Cross-Model Knowledge Space)
 # Default-deny is enforced in Go on promotion_policy: guardian roots:
 # unmatched paths are REFUSED even if the proposer declares a risk_class.
-rolling_window_days: 30
-objection_timeout_days: 14
 max_diff_lines_default: 300
 
 risk_classes:
   doc_update:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 300
     max_added_lines: 250
     max_removed_lines: 150
   skill_update:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 250
     max_added_lines: 200
     max_removed_lines: 100
   fact_fix:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 120
   pitfall:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 150
   delete:
     human_only: true

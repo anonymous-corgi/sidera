@@ -30,7 +30,7 @@ func TestRound4_148_MirrorReconcileRequiresMatchingPatchSHA(t *testing.T) {
 	_ = os.WriteFile(docPath, []byte(orig), 0o644)
 
 	polPath := filepath.Join(tmp, "policy.yaml")
-	_ = os.WriteFile(polPath, []byte("max_diff_lines_default: 100\nrisk_classes:\n  doc_update:\n    quorum: 1\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: doc_update\n"), 0o644)
+	_ = os.WriteFile(polPath, []byte("max_diff_lines_default: 100\nrisk_classes:\n  doc_update:\n    max_diff_lines: 100\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: doc_update\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")
@@ -278,7 +278,7 @@ func TestRound4_151_FastDuplicatesPinPreservationFuzzyPreviewAndProposeAddOrder(
 	_ = os.WriteFile(docPath, []byte(orig), 0o644)
 
 	polPath := filepath.Join(tmp, "policy.yaml")
-	_ = os.WriteFile(polPath, []byte("max_diff_lines_default: 100\nrisk_classes:\n  doc_update:\n    quorum: 1\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: doc_update\n"), 0o644)
+	_ = os.WriteFile(polPath, []byte("max_diff_lines_default: 100\nrisk_classes:\n  doc_update:\n    max_diff_lines: 100\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: doc_update\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")

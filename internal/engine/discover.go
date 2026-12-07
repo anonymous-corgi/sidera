@@ -113,7 +113,6 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		return memory.DiscoverResponse{
 			Status:          "ok",
 			SyncedProposals: rep.SyncedProposals,
-			SyncedEvidence:  rep.SyncedEvidence,
 			Meta:            meta,
 		}, nil
 	case "register_source":
@@ -161,9 +160,6 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		} else {
 			policy = "human_review"
 		}
-	}
-	if strings.EqualFold(strings.TrimSpace(policy), "quorum") {
-		return memory.RootEntry{}, fmt.Errorf("%w: promotion_policy \"quorum\" has been retired; choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput)
 	}
 	if !validPolicies[policy] {
 		return memory.RootEntry{}, fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, policy)
@@ -982,9 +978,6 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	}
 	if req.PromotionPolicy != "" {
 		pp := strings.ToLower(strings.TrimSpace(req.PromotionPolicy))
-		if pp == "quorum" {
-			return memory.DiscoverResponse{}, fmt.Errorf("%w: promotion_policy \"quorum\" has been retired; choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput)
-		}
 		if !validPolicies[pp] {
 			return memory.DiscoverResponse{}, fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, req.PromotionPolicy)
 		}
@@ -1971,7 +1964,7 @@ func (e *CoreEngine) effectiveExclusionsForRoot(root memory.RootEntry, extraGlob
 		}
 	}
 
-	if base, _, _, _, enabled, err := e.resolveProposalStoreDirs(""); err == nil && enabled && base != "" {
+	if base, _, _, enabled, err := e.resolveProposalStoreDirs(""); err == nil && enabled && base != "" {
 		addSkip(base)
 	}
 	if mp := strings.TrimSpace(e.cfg.ProposalStore.ManifestPath); mp != "" {

@@ -321,33 +321,18 @@ risk_classes:
 			Scope:      "skill:demo",
 			TargetRef:  "mutable:skills/demo/SKILL.md",
 			BaseSHA:    shaHex(origSkill),
-			Summary:    "counter patch fence check",
+			Summary:    "fence check",
 			Patch:      "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -5,3 +5,4 @@\n ```bash\n echo hello\n ```\n+alt\n",
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID:    "P-counter-fence",
-			Kind:          "objection",
-			PatchRev:      1,
-			RootConvID:    "conv-obj",
-			TaskID:        "task-obj",
-			ObjectionType: "wrong",
-			Note:          "Counter proposal with fence.",
-			CounterPatch:  "--- a/skills/demo/SKILL.md\n+++ b/skills/demo/SKILL.md\n@@ -5,3 +5,4 @@\n ```bash\n echo hello\n ```\n+better\n",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	evMD, err := os.ReadFile(filepath.Join(evoDir, "evidence", "P-counter-fence", "conv-obj--task-obj--rev1--objection.md"))
+	propFenceMD, err := os.ReadFile(filepath.Join(evoDir, "proposals", "P-counter-fence.md"))
 	if err != nil {
-		t.Fatalf("read objection evidence markdown: %v", err)
+		t.Fatalf("read proposal markdown: %v", err)
 	}
-	if !strings.Contains(string(evMD), "````diff\n") {
-		t.Fatalf("expected 4-backtick fence in evidence counter_patch, got:\n%s", string(evMD))
+	if !strings.Contains(string(propFenceMD), "````diff\n") {
+		t.Fatalf("expected 4-backtick fence in proposal markdown, got:\n%s", string(propFenceMD))
 	}
 	_ = eng1.Close()
 

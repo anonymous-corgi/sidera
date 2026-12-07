@@ -11,7 +11,7 @@ import (
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
 
-const currentSchemaVersion = 6
+const currentSchemaVersion = 7
 
 const coreSchemaSQL = `
 CREATE TABLE IF NOT EXISTS sidera_meta (
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS knowledge_roots (
     abs_path           TEXT NOT NULL UNIQUE,
     access_mode        TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
     default_role       TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum', 'guardian')),
+    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')),
     policy_file        TEXT NOT NULL DEFAULT '',
     exclude_paths_json TEXT NOT NULL DEFAULT '[]',
     role_rules_json    TEXT NOT NULL DEFAULT '[]',
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS knowledge_targets (
     content_hash       TEXT NOT NULL,
     content_changed_at TEXT NOT NULL DEFAULT '',
     inlink_count       INTEGER NOT NULL DEFAULT 0 CHECK (inlink_count >= 0),
-    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum', 'guardian')),
+    promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')),
     status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing', 'ignored')),
     last_indexed_at    TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
@@ -218,7 +218,6 @@ CREATE TABLE IF NOT EXISTS proposals (
     approved_by       TEXT NOT NULL DEFAULT '',
     applied_by        TEXT NOT NULL DEFAULT '',
     created_at        TEXT NOT NULL,
-    last_evidence_at  TEXT,
     resolved_at       TEXT,
     resolved_by       TEXT,
     resolution_note   TEXT
@@ -226,25 +225,6 @@ CREATE TABLE IF NOT EXISTS proposals (
 
 CREATE INDEX IF NOT EXISTS idx_proposals_status_kind ON proposals (status, kind, created_at);
 CREATE INDEX IF NOT EXISTS idx_proposals_target_path ON proposals (target_path, status);
-
-CREATE TABLE IF NOT EXISTS proposal_evidence (
-    evidence_id    TEXT PRIMARY KEY,
-    proposal_id    TEXT NOT NULL REFERENCES proposals(proposal_id) ON DELETE CASCADE,
-    kind           TEXT NOT NULL CHECK (kind IN ('hit', 'verified', 'failed', 'objection')),
-    patch_rev      INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
-    patch_sha      TEXT NOT NULL DEFAULT '',
-    root_conv_id   TEXT NOT NULL,
-    task_id        TEXT NOT NULL,
-    task_type      TEXT NOT NULL DEFAULT '',
-    identity       TEXT NOT NULL DEFAULT '',
-    objection_type TEXT NOT NULL DEFAULT '' CHECK (objection_type IN ('', 'wrong', 'narrower', 'conflicts', 'outdated')),
-    note           TEXT NOT NULL DEFAULT '',
-    source_file    TEXT NOT NULL DEFAULT '',
-    created_at     TEXT NOT NULL,
-    UNIQUE (proposal_id, patch_rev, root_conv_id, task_id, kind)
-);
-
-CREATE INDEX IF NOT EXISTS idx_evidence_proposal ON proposal_evidence (proposal_id, kind, patch_rev);
 
 CREATE TABLE IF NOT EXISTS file_snapshots (
     snapshot_id TEXT PRIMARY KEY,
@@ -586,9 +566,6 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 	if err := upgradeV1InTx(ctx, conn); err != nil {
 		return fmt.Errorf("upgrade v1 schema: %w", err)
 	}
-	if err := upgradeEvidenceUniqueV3InTx(ctx, conn); err != nil {
-		return fmt.Errorf("upgrade v3 proposal_evidence schema: %w", err)
-	}
 	droppedTargets, err := upgradeToV4InTx(ctx, conn, uv)
 	if err != nil {
 		return fmt.Errorf("upgrade v4 schema: %w", err)
@@ -598,6 +575,9 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 	}
 	if err := ensureIncrementalColumnsInTx(ctx, conn); err != nil {
 		return fmt.Errorf("ensure schema columns: %w", err)
+	}
+	if err := upgradeToV7InTx(ctx, conn); err != nil {
+		return fmt.Errorf("upgrade v7 schema: %w", err)
 	}
 	if enableTrigram {
 		var existed int
@@ -695,7 +675,7 @@ func upgradeToV4InTx(ctx context.Context, conn *sql.Conn, uv int) (bool, error) 
 				abs_path           TEXT NOT NULL UNIQUE,
 				access_mode        TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
 				default_role       TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-				promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum', 'guardian')),
+				promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')),
 				policy_file        TEXT NOT NULL DEFAULT '',
 				exclude_paths_json TEXT NOT NULL DEFAULT '[]',
 				role_rules_json    TEXT NOT NULL DEFAULT '[]',
@@ -751,153 +731,71 @@ func upgradeToV4InTx(ctx context.Context, conn *sql.Conn, uv int) (bool, error) 
 	return droppedTargets, nil
 }
 
-// upgradeV1InTx detects a v0.1 SQLite schema (lacking 'quorum' CHECK
-// constraints or v0.2 proposals columns) and rebuilds those tables losslessly.
+// upgradeV1InTx upgrades a v0.1 proposals table lacking patch_rev columns.
 func upgradeV1InTx(ctx context.Context, conn *sql.Conn) error {
-	var rootsSQL, targetsSQL, propsSQL string
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
+	var propsSQL string
 	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
 
-	needRoots := rootsSQL != "" && !strings.Contains(rootsSQL, "'quorum'")
-	needTargets := targetsSQL != "" && !strings.Contains(targetsSQL, "'quorum'")
 	needProps := propsSQL != "" && !strings.Contains(propsSQL, "patch_rev")
-
-	if !needRoots && !needTargets && !needProps {
-		return nil
-	}
-
-	if needRoots {
-		if _, err := conn.ExecContext(ctx, `
-			CREATE TABLE knowledge_roots_v2 (
-				root_id          TEXT PRIMARY KEY,
-				abs_path         TEXT NOT NULL UNIQUE,
-				access_mode      TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
-				default_role     TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-				promotion_policy TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum')),
-				policy_file      TEXT NOT NULL DEFAULT '',
-				origin           TEXT NOT NULL CHECK (origin IN ('config', 'presaturate', 'runtime')),
-				status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
-				created_at       TEXT NOT NULL,
-				updated_at       TEXT NOT NULL
-			);
-			INSERT INTO knowledge_roots_v2 (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, origin, status, created_at, updated_at)
-			SELECT root_id, abs_path, access_mode, default_role, promotion_policy, '', origin, status, created_at, updated_at FROM knowledge_roots;
-			DROP TABLE knowledge_roots;
-			ALTER TABLE knowledge_roots_v2 RENAME TO knowledge_roots;
-		`); err != nil {
-			return fmt.Errorf("rebuild knowledge_roots: %w", err)
-		}
-	}
-
-	if needTargets {
-		if _, err := conn.ExecContext(ctx, `
-			CREATE TABLE knowledge_targets_v2 (
-				target_id        TEXT PRIMARY KEY,
-				root_id          TEXT NOT NULL REFERENCES knowledge_roots(root_id) ON DELETE CASCADE,
-				rel_path         TEXT NOT NULL,
-				role             TEXT NOT NULL CHECK (role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-				scope            TEXT NOT NULL,
-				title            TEXT NOT NULL,
-				summary          TEXT NOT NULL,
-				tags_json        TEXT NOT NULL DEFAULT '[]',
-				content_hash     TEXT NOT NULL,
-				promotion_policy TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'quorum')),
-				status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing', 'ignored')),
-				last_indexed_at  TEXT NOT NULL,
-				updated_at       TEXT NOT NULL,
-				UNIQUE (root_id, rel_path)
-			);
-			INSERT INTO knowledge_targets_v2 SELECT * FROM knowledge_targets;
-			DROP TABLE knowledge_targets;
-			ALTER TABLE knowledge_targets_v2 RENAME TO knowledge_targets;
-		`); err != nil {
-			return fmt.Errorf("rebuild knowledge_targets: %w", err)
-		}
-	}
-
-	if needProps {
-		if _, err := conn.ExecContext(ctx, `
-			CREATE TABLE proposals_v2 (
-				proposal_id       TEXT PRIMARY KEY,
-				kind              TEXT NOT NULL CHECK (kind IN ('promote_to_target', 'merge_memories', 'retire_source', 'flag_suspect', 'file_patch', 'custom')),
-				change_kind       TEXT NOT NULL DEFAULT '' CHECK (change_kind IN ('', 'add', 'modify', 'delete')),
-				risk_class        TEXT NOT NULL DEFAULT '',
-				scope             TEXT NOT NULL,
-				target_ref        TEXT NOT NULL,
-				target_path       TEXT NOT NULL DEFAULT '',
-				base_sha          TEXT NOT NULL DEFAULT '',
-				patch_rev         INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
-				signature         TEXT NOT NULL DEFAULT '',
-				summary           TEXT NOT NULL,
-				rationale         TEXT NOT NULL,
-				payload_json      TEXT NOT NULL DEFAULT '{}',
-				evidence_ids_json TEXT NOT NULL DEFAULT '[]',
-				discussion_json   TEXT NOT NULL DEFAULT '[]',
-				snapshot_id       TEXT NOT NULL DEFAULT '',
-				status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'applied', 'contested', 'reverted')),
-				created_at        TEXT NOT NULL,
-				last_evidence_at  TEXT,
-				resolved_at       TEXT,
-				resolved_by       TEXT,
-				resolution_note   TEXT
-			);
-			INSERT INTO proposals_v2 (
-				proposal_id, kind, scope, target_ref, summary, rationale, payload_json, evidence_ids_json,
-				status, created_at, resolved_at, resolved_by, resolution_note
-			)
-			SELECT
-				proposal_id, kind, scope, target_ref, summary, rationale, payload_json, evidence_ids_json,
-				status, created_at, resolved_at, resolved_by, resolution_note
-			FROM proposals;
-			DROP TABLE proposals;
-			ALTER TABLE proposals_v2 RENAME TO proposals;
-		`); err != nil {
-			return fmt.Errorf("rebuild proposals: %w", err)
-		}
-	}
-
-	return nil
-}
-
-// upgradeEvidenceUniqueV3InTx upgrades an existing proposal_evidence table
-// whose UNIQUE constraint omitted patch_rev.
-func upgradeEvidenceUniqueV3InTx(ctx context.Context, conn *sql.Conn) error {
-	var evSQL string
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evSQL)
-	if evSQL == "" || strings.Contains(evSQL, "UNIQUE (proposal_id, patch_rev, root_conv_id, task_id, kind)") {
+	if !needProps {
 		return nil
 	}
 
 	if _, err := conn.ExecContext(ctx, `
-		CREATE TABLE proposal_evidence_v3 (
-			evidence_id    TEXT PRIMARY KEY,
-			proposal_id    TEXT NOT NULL REFERENCES proposals(proposal_id) ON DELETE CASCADE,
-			kind           TEXT NOT NULL CHECK (kind IN ('hit', 'verified', 'failed', 'objection')),
-			patch_rev      INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
-			root_conv_id   TEXT NOT NULL,
-			task_id        TEXT NOT NULL,
-			task_type      TEXT NOT NULL DEFAULT '',
-			identity       TEXT NOT NULL DEFAULT '',
-			objection_type TEXT NOT NULL DEFAULT '' CHECK (objection_type IN ('', 'wrong', 'narrower', 'conflicts', 'outdated')),
-			note           TEXT NOT NULL DEFAULT '',
-			source_file    TEXT NOT NULL DEFAULT '',
-			created_at     TEXT NOT NULL,
-			UNIQUE (proposal_id, patch_rev, root_conv_id, task_id, kind)
+		CREATE TABLE proposals_v2 (
+			proposal_id       TEXT PRIMARY KEY,
+			kind              TEXT NOT NULL CHECK (kind IN ('promote_to_target', 'merge_memories', 'retire_source', 'flag_suspect', 'file_patch', 'custom')),
+			change_kind       TEXT NOT NULL DEFAULT '' CHECK (change_kind IN ('', 'add', 'modify', 'delete')),
+			risk_class        TEXT NOT NULL DEFAULT '',
+			scope             TEXT NOT NULL,
+			target_ref        TEXT NOT NULL,
+			target_path       TEXT NOT NULL DEFAULT '',
+			base_sha          TEXT NOT NULL DEFAULT '',
+			patch_rev         INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
+			signature         TEXT NOT NULL DEFAULT '',
+			summary           TEXT NOT NULL,
+			rationale         TEXT NOT NULL,
+			payload_json      TEXT NOT NULL DEFAULT '{}',
+			evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+			discussion_json   TEXT NOT NULL DEFAULT '[]',
+			snapshot_id       TEXT NOT NULL DEFAULT '',
+			status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'applied', 'contested', 'reverted')),
+			created_at        TEXT NOT NULL,
+			resolved_at       TEXT,
+			resolved_by       TEXT,
+			resolution_note   TEXT
 		);
-		INSERT INTO proposal_evidence_v3 (
-			evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
-			task_type, identity, objection_type, note, source_file, created_at
+		INSERT INTO proposals_v2 (
+			proposal_id, kind, scope, target_ref, summary, rationale, payload_json, evidence_ids_json,
+			status, created_at, resolved_at, resolved_by, resolution_note
 		)
 		SELECT
-			evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id,
-			task_type, identity, objection_type, note, source_file, created_at
-		FROM proposal_evidence;
-		DROP TABLE proposal_evidence;
-		ALTER TABLE proposal_evidence_v3 RENAME TO proposal_evidence;
-		CREATE INDEX IF NOT EXISTS idx_evidence_proposal ON proposal_evidence (proposal_id, kind, patch_rev);
+			proposal_id, kind, scope, target_ref, summary, rationale, payload_json, evidence_ids_json,
+			status, created_at, resolved_at, resolved_by, resolution_note
+		FROM proposals;
+		DROP TABLE proposals;
+		ALTER TABLE proposals_v2 RENAME TO proposals;
 	`); err != nil {
-		return fmt.Errorf("rebuild proposal_evidence: %w", err)
+		return fmt.Errorf("rebuild proposals: %w", err)
+	}
+	return nil
+}
+
+// upgradeToV7InTx removes the retired proposal_evidence voting table and
+// proposals.last_evidence_at column from pre-v7 databases.
+func upgradeToV7InTx(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, `DROP INDEX IF EXISTS idx_evidence_proposal`); err != nil {
+		return fmt.Errorf("drop idx_evidence_proposal: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS proposal_evidence`); err != nil {
+		return fmt.Errorf("drop proposal_evidence: %w", err)
+	}
+	var propsSQL string
+	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
+	if strings.Contains(propsSQL, "last_evidence_at") {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE proposals DROP COLUMN last_evidence_at`); err != nil {
+			return fmt.Errorf("drop proposals.last_evidence_at: %w", err)
+		}
 	}
 	return nil
 }
@@ -929,7 +827,6 @@ func ensureIncrementalColumnsInTx(ctx context.Context, conn *sql.Conn) error {
 		{"proposals", "approved_patch_sha", "TEXT NOT NULL DEFAULT ''"},
 		{"proposals", "approved_by", "TEXT NOT NULL DEFAULT ''"},
 		{"proposals", "applied_by", "TEXT NOT NULL DEFAULT ''"},
-		{"proposal_evidence", "patch_sha", "TEXT NOT NULL DEFAULT ''"},
 		{"diagnose_dismissals", "seen_value", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, c := range cols {

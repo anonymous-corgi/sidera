@@ -211,7 +211,7 @@ func TestGroupAEOLNewlineAndCanonicalTrailingBlank(t *testing.T) {
 	rootDir := filepath.Join(tmp, "root")
 	evoDir := filepath.Join(tmp, "evo")
 	_ = os.MkdirAll(rootDir, 0o755)
-	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    quorum: 1\n    require_verified: 0\n---\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 100\n---\n"), 0o644)
 	origDoc := "# Title\nbody\n\nnext\n"
 	_ = os.WriteFile(filepath.Join(rootDir, "doc.md"), []byte(origDoc), 0o644)
 
@@ -530,18 +530,6 @@ func TestGroupAConcurrencyNonDowngradeAndTransientIO(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-conc",
-			Kind:       "hit",
-			PatchRev:   1,
-			RootConvID: "c1",
-			TaskID:     "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	// 1. Overlapping approve --apply-write calls serialize via flock and apply exactly once.
 	var wg sync.WaitGroup
@@ -586,23 +574,5 @@ func TestGroupAConcurrencyNonDowngradeAndTransientIO(t *testing.T) {
 		if p.ProposalID == "P-conc" && p.Status != "applied" {
 			t.Fatalf("sync downgraded applied proposal to %q", p.Status)
 		}
-	}
-
-	// 3. Transient I/O error on evidence/<id> aborts sync and preserves existing evidence rows.
-	if os.Geteuid() != 0 {
-		evSub := filepath.Join(evoDir, "evidence", "P-conc")
-		if err := os.Chmod(evSub, 0o000); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = os.Chmod(evSub, 0o755) }()
-
-		if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err == nil {
-			t.Fatalf("expected sync_proposals to abort on unreadable evidence subdir")
-		}
-		evCat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-conc"})
-		if err != nil || len(evCat.Evidence) != 1 {
-			t.Fatalf("expected evidence preserved after transient I/O error, got err=%v count=%d", err, len(evCat.Evidence))
-		}
-		_ = os.Chmod(evSub, 0o755)
 	}
 }

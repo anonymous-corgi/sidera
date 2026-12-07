@@ -14,28 +14,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// QuorumPolicy is a host-agnostic, declarative policy loaded from YAML or
+// GovernancePolicy is a host-agnostic, declarative policy loaded from YAML or
 // Markdown YAML frontmatter (e.g. a user-configured policy file).
-type QuorumPolicy struct {
-	RollingWindowDays    int                 `yaml:"rolling_window_days"`
-	ObjectionTimeoutDays int                 `yaml:"objection_timeout_days"`
-	MaxDiffLinesDefault  int                 `yaml:"max_diff_lines_default"`
-	AllowGuardianDelete  bool                `yaml:"allow_guardian_delete,omitempty"`
-	RiskClasses          map[string]RiskRule `yaml:"risk_classes"`
-	PathRules            []PathRule          `yaml:"path_rules"`
-	ChangeKindFloors     map[string]string   `yaml:"change_kind_floors,omitempty"`
+type GovernancePolicy struct {
+	MaxDiffLinesDefault int                 `yaml:"max_diff_lines_default"`
+	AllowGuardianDelete bool                `yaml:"allow_guardian_delete,omitempty"`
+	RiskClasses         map[string]RiskRule `yaml:"risk_classes"`
+	PathRules           []PathRule          `yaml:"path_rules"`
+	ChangeKindFloors    map[string]string   `yaml:"change_kind_floors,omitempty"`
 }
 
-// RiskRule defines quorum and safety thresholds for a risk class.
+// RiskRule defines diff-size bounds and human-only protection for a risk class.
 type RiskRule struct {
-	Quorum               int  `yaml:"quorum"`
-	RequireVerified      *int `yaml:"require_verified,omitempty"`
-	CooldownDays         int  `yaml:"cooldown_days,omitempty"`
-	MaxDiffLines         int  `yaml:"max_diff_lines,omitempty"`
-	MaxAddedLines        int  `yaml:"max_added_lines,omitempty"`
-	MaxRemovedLines      int  `yaml:"max_removed_lines,omitempty"`
-	MinDistinctTaskTypes int  `yaml:"min_distinct_task_types,omitempty"`
-	HumanOnly            bool `yaml:"human_only,omitempty"`
+	MaxDiffLines    int  `yaml:"max_diff_lines,omitempty"`
+	MaxAddedLines   int  `yaml:"max_added_lines,omitempty"`
+	MaxRemovedLines int  `yaml:"max_removed_lines,omitempty"`
+	HumanOnly       bool `yaml:"human_only,omitempty"`
 }
 
 // PathRule maps a relative path glob to a risk class or marks it protected.
@@ -48,80 +42,73 @@ type PathRule struct {
 // EffectiveRule is the component-wise merged rule for a concrete target path,
 // declared risk class, and change_kind.
 type EffectiveRule struct {
-	RiskClass            string
-	Quorum               int
-	RequireVerified      int
-	CooldownDays         int
-	MaxDiffLines         int
-	MaxAddedLines        int
-	MaxRemovedLines      int
-	MinDistinctTaskTypes int
-	HumanOnly            bool
-	Protected            bool
+	RiskClass       string
+	MaxDiffLines    int
+	MaxAddedLines   int
+	MaxRemovedLines int
+	HumanOnly       bool
+	Protected       bool
 }
 
-// DefaultQuorumPolicy provides conservative built-in defaults if a quorum root
-// does not specify an explicit policy_file.
-func DefaultQuorumPolicy() QuorumPolicy {
-	one := 1
-	return QuorumPolicy{
-		RollingWindowDays:    30,
-		ObjectionTimeoutDays: 14,
-		MaxDiffLinesDefault:  200,
+// DefaultPolicy provides conservative built-in defaults if a root does not
+// specify an explicit policy_file.
+func DefaultPolicy() GovernancePolicy {
+	return GovernancePolicy{
+		MaxDiffLinesDefault: 200,
 		RiskClasses: map[string]RiskRule{
-			"fact_fix": {Quorum: 1, RequireVerified: &one},
-			"pitfall":  {Quorum: 2, RequireVerified: &one},
-			"skill":    {Quorum: 3, RequireVerified: &one},
-			"delete":   {Quorum: 4, RequireVerified: &one},
+			"fact_fix": {MaxDiffLines: 120},
+			"pitfall":  {MaxDiffLines: 150},
+			"skill":    {MaxDiffLines: 200},
+			"delete":   {HumanOnly: true},
 		},
 	}
 }
 
-// LoadQuorumPolicy loads and strictly validates a QuorumPolicy from either a
+// LoadPolicy loads and strictly validates a GovernancePolicy from either a
 // standalone YAML file or the YAML frontmatter block (`--- ... ---`) at the top
 // of a Markdown file. Unknown YAML keys are rejected to prevent silent typos.
-func LoadQuorumPolicy(rootAbs, policyPath string) (QuorumPolicy, error) {
+func LoadPolicy(rootAbs, policyPath string) (GovernancePolicy, error) {
 	if strings.TrimSpace(policyPath) == "" {
-		return DefaultQuorumPolicy(), nil
+		return DefaultPolicy(), nil
 	}
 
 	var absPath string
 	if filepath.IsAbs(policyPath) || strings.HasPrefix(policyPath, "~/") {
 		p, err := config.ExpandPath(policyPath)
 		if err != nil {
-			return QuorumPolicy{}, fmt.Errorf("%w: expand policy_file: %v", memory.ErrInvalidInput, err)
+			return GovernancePolicy{}, fmt.Errorf("%w: expand policy_file: %v", memory.ErrInvalidInput, err)
 		}
 		absPath = p
 	} else {
 		p, err := confinedPath(rootAbs, policyPath, false)
 		if err != nil {
-			return QuorumPolicy{}, fmt.Errorf("%w: resolve policy_file %q under root: %v", memory.ErrInvalidInput, policyPath, err)
+			return GovernancePolicy{}, fmt.Errorf("%w: resolve policy_file %q under root: %v", memory.ErrInvalidInput, policyPath, err)
 		}
 		absPath = p
 	}
 
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
-		return QuorumPolicy{}, fmt.Errorf("%w: read policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
+		return GovernancePolicy{}, fmt.Errorf("%w: read policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
 	}
 
 	yamlBytes := extractYAMLOrFrontmatter(raw)
-	var pol QuorumPolicy
+	var pol GovernancePolicy
 	if len(bytes.TrimSpace(yamlBytes)) > 0 {
 		// #93: Reject case-insensitive duplicate keys in change_kind_floors (e.g. "Delete:" and "delete:")
 		// before normalizePolicy lowercases keys.
 		if dupErr := checkPolicyDuplicateKeys(yamlBytes); dupErr != nil {
-			return QuorumPolicy{}, fmt.Errorf("%w: invalid policy_file %q: %v", memory.ErrInvalidInput, absPath, dupErr)
+			return GovernancePolicy{}, fmt.Errorf("%w: invalid policy_file %q: %v", memory.ErrInvalidInput, absPath, dupErr)
 		}
 		dec := yaml.NewDecoder(bytes.NewReader(yamlBytes))
 		dec.KnownFields(true)
 		if err := dec.Decode(&pol); err != nil && !errors.Is(err, io.EOF) {
-			return QuorumPolicy{}, fmt.Errorf("%w: parse policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
+			return GovernancePolicy{}, fmt.Errorf("%w: parse policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
 		}
 	}
 	normalizePolicy(&pol)
 	if err := validatePolicy(pol); err != nil {
-		return QuorumPolicy{}, fmt.Errorf("%w: invalid policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
+		return GovernancePolicy{}, fmt.Errorf("%w: invalid policy_file %q: %v", memory.ErrInvalidInput, absPath, err)
 	}
 	return pol, nil
 }
@@ -163,18 +150,12 @@ func extractYAMLOrFrontmatter(raw []byte) []byte {
 	return raw
 }
 
-func normalizePolicy(p *QuorumPolicy) {
-	if p.RollingWindowDays <= 0 {
-		p.RollingWindowDays = 30
-	}
-	if p.ObjectionTimeoutDays <= 0 {
-		p.ObjectionTimeoutDays = 14
-	}
+func normalizePolicy(p *GovernancePolicy) {
 	if p.MaxDiffLinesDefault <= 0 {
 		p.MaxDiffLinesDefault = 200
 	}
 	if p.RiskClasses == nil {
-		p.RiskClasses = DefaultQuorumPolicy().RiskClasses
+		p.RiskClasses = DefaultPolicy().RiskClasses
 	}
 	// #57: Normalize change_kind_floors keys to lowercase so "Add:" / "DELETE:"
 	// match ResolveRuleForChange lookups consistently.
@@ -187,18 +168,12 @@ func normalizePolicy(p *QuorumPolicy) {
 	}
 }
 
-func validatePolicy(p QuorumPolicy) error {
+func validatePolicy(p GovernancePolicy) error {
 	for name, rule := range p.RiskClasses {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("risk_classes contains an empty class name")
 		}
-		if rule.Quorum < 0 {
-			return fmt.Errorf("risk_class %q quorum must be >= 0", name)
-		}
-		if rule.RequireVerified != nil && *rule.RequireVerified < 0 {
-			return fmt.Errorf("risk_class %q require_verified must be >= 0", name)
-		}
-		if rule.CooldownDays < 0 || rule.MaxDiffLines < 0 || rule.MaxAddedLines < 0 || rule.MaxRemovedLines < 0 || rule.MinDistinctTaskTypes < 0 {
+		if rule.MaxDiffLines < 0 || rule.MaxAddedLines < 0 || rule.MaxRemovedLines < 0 {
 			return fmt.Errorf("risk_class %q contains negative threshold", name)
 		}
 	}
@@ -251,14 +226,14 @@ func validateGlobPattern(pattern string) error {
 
 // ResolveRule computes the component-wise strictest effective rule for relPath
 // and declaredClass.
-func (p QuorumPolicy) ResolveRule(relPath, declaredClass string) (EffectiveRule, error) {
+func (p GovernancePolicy) ResolveRule(relPath, declaredClass string) (EffectiveRule, error) {
 	return p.ResolveRuleForChange(relPath, declaredClass, "")
 }
 
 // ResolveRuleForChange computes the component-wise strictest effective rule
 // across declaredClass, all matching path_rules, and any change_kind floor
 // (including an implicit "delete" floor when a "delete" risk_class is defined).
-func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind string) (EffectiveRule, error) {
+func (p GovernancePolicy) ResolveRuleForChange(relPath, declaredClass, changeKind string) (EffectiveRule, error) {
 	return p.ResolveRuleForChangeStrict(relPath, declaredClass, changeKind, false)
 }
 
@@ -266,7 +241,7 @@ func (p QuorumPolicy) ResolveRuleForChange(relPath, declaredClass, changeKind st
 // symlink-resolved resolvedRel, returning an error if EITHER is denied and
 // merging component-wise strictest limits if both match (if either is
 // Protected/HumanOnly, the merged rule is Protected/HumanOnly).
-func (p QuorumPolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, declaredClass, changeKind string, defaultDeny bool) (EffectiveRule, error) {
+func (p GovernancePolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, declaredClass, changeKind string, defaultDeny bool) (EffectiveRule, error) {
 	lexRule, err := p.ResolveRuleForChangeStrict(lexicalRel, declaredClass, changeKind, defaultDeny)
 	if err != nil {
 		return EffectiveRule{}, err
@@ -289,15 +264,6 @@ func (p QuorumPolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, declaredC
 	}
 	merged := lexRule
 	merged.HumanOnly = merged.HumanOnly || resRule.HumanOnly
-	if resRule.Quorum > merged.Quorum {
-		merged.Quorum = resRule.Quorum
-	}
-	if resRule.RequireVerified > merged.RequireVerified {
-		merged.RequireVerified = resRule.RequireVerified
-	}
-	if resRule.CooldownDays > merged.CooldownDays {
-		merged.CooldownDays = resRule.CooldownDays
-	}
 	if resRule.MaxDiffLines > 0 && (merged.MaxDiffLines == 0 || resRule.MaxDiffLines < merged.MaxDiffLines) {
 		merged.MaxDiffLines = resRule.MaxDiffLines
 	}
@@ -307,9 +273,6 @@ func (p QuorumPolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, declaredC
 	if resRule.MaxRemovedLines > 0 && (merged.MaxRemovedLines == 0 || resRule.MaxRemovedLines < merged.MaxRemovedLines) {
 		merged.MaxRemovedLines = resRule.MaxRemovedLines
 	}
-	if resRule.MinDistinctTaskTypes > merged.MinDistinctTaskTypes {
-		merged.MinDistinctTaskTypes = resRule.MinDistinctTaskTypes
-	}
 	return merged, nil
 }
 
@@ -318,7 +281,7 @@ func (p QuorumPolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, declaredC
 // true, relPath MUST match at least one path_rule; a proposer-declared
 // risk_class can only tighten matched limits and can never grant access to an
 // unmatched path.
-func (p QuorumPolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeKind string, defaultDeny bool) (EffectiveRule, error) {
+func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeKind string, defaultDeny bool) (EffectiveRule, error) {
 	normPath := cleanRelPath(relPath)
 	declared := strings.TrimSpace(declaredClass)
 	ck := strings.ToLower(strings.TrimSpace(changeKind))
@@ -387,7 +350,7 @@ func (p QuorumPolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeK
 	// ONLY when none of the matched classes specifies an explicit max_diff_lines.
 	merged := EffectiveRule{}
 	primaryClass := ""
-	primaryQuorum := -1
+	primaryMaxDiff := 0
 	primaryHumanOnly := false
 
 	for _, cname := range matchedClasses {
@@ -396,25 +359,8 @@ func (p QuorumPolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeK
 			return EffectiveRule{}, fmt.Errorf("unknown risk_class %q in policy", cname)
 		}
 
-		reqVer := 1
-		if rule.RequireVerified != nil {
-			reqVer = *rule.RequireVerified
-		}
-		if rule.HumanOnly {
-			reqVer = 0
-		}
-
 		// Merge component-wise (strictest value on every dimension).
 		merged.HumanOnly = merged.HumanOnly || rule.HumanOnly
-		if rule.Quorum > merged.Quorum {
-			merged.Quorum = rule.Quorum
-		}
-		if reqVer > merged.RequireVerified {
-			merged.RequireVerified = reqVer
-		}
-		if rule.CooldownDays > merged.CooldownDays {
-			merged.CooldownDays = rule.CooldownDays
-		}
 		if rule.MaxDiffLines > 0 && (merged.MaxDiffLines == 0 || rule.MaxDiffLines < merged.MaxDiffLines) {
 			merged.MaxDiffLines = rule.MaxDiffLines
 		}
@@ -424,13 +370,11 @@ func (p QuorumPolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeK
 		if rule.MaxRemovedLines > 0 && (merged.MaxRemovedLines == 0 || rule.MaxRemovedLines < merged.MaxRemovedLines) {
 			merged.MaxRemovedLines = rule.MaxRemovedLines
 		}
-		if rule.MinDistinctTaskTypes > merged.MinDistinctTaskTypes {
-			merged.MinDistinctTaskTypes = rule.MinDistinctTaskTypes
-		}
 
-		if primaryClass == "" || (rule.HumanOnly && !primaryHumanOnly) || (rule.HumanOnly == primaryHumanOnly && rule.Quorum > primaryQuorum) {
+		stricterLimit := rule.MaxDiffLines > 0 && (primaryMaxDiff == 0 || rule.MaxDiffLines < primaryMaxDiff)
+		if primaryClass == "" || (rule.HumanOnly && !primaryHumanOnly) || (rule.HumanOnly == primaryHumanOnly && stricterLimit) {
 			primaryClass = cname
-			primaryQuorum = rule.Quorum
+			primaryMaxDiff = rule.MaxDiffLines
 			primaryHumanOnly = rule.HumanOnly
 		}
 	}

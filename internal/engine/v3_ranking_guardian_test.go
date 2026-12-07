@@ -541,7 +541,7 @@ func TestV3GuardianPolicyAndHardTier2Enforcement(t *testing.T) {
 	}
 
 	// 6. Verify policy directly allows domains/**, documents/**, projects/**, skills/** as Tier 1 (non-protected).
-	pol, err := LoadQuorumPolicy(rootDir, policyPath)
+	pol, err := LoadPolicy(rootDir, policyPath)
 	if err != nil {
 		t.Fatalf("load live guardian policy: %v", err)
 	}

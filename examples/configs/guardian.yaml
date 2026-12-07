@@ -21,7 +21,7 @@ curation:
   file: ~/.local/share/sidera/curation.yaml
 
 proposal_store:
-  # Optional synced directory storing proposals/<id>.md, evidence/, and snapshots/<id>--rev<N>.json.
+  # Optional synced directory storing proposals/<id>.md and snapshots/<id>--rev<N>.json.
   # Relative paths resolve against memory.yaml's directory.
   dir: ~/.local/share/sidera/proposal-store
 

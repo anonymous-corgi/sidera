@@ -16,7 +16,7 @@ const proposalSelectCols = `
 	base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
 	evidence_ids_json, discussion_json, snapshot_id, status, created_by,
 	revised_by, authors_json, approved_patch_rev, approved_patch_sha, approved_by, applied_by,
-	created_at, COALESCE(last_evidence_at, ''), COALESCE(resolved_at, ''),
+	created_at, COALESCE(resolved_at, ''),
 	COALESCE(resolved_by, ''), COALESCE(resolution_note, '')`
 
 const targetSelectCols = `
@@ -99,13 +99,6 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		}
 		resp.Proposals = proposals
 		return resp, nil
-	case "evidence":
-		ev, err := e.listProposalEvidence(ctx, req.EntityID, limit)
-		if err != nil {
-			return resp, err
-		}
-		resp.Evidence = ev
-		return resp, nil
 	case "audit":
 		events, err := e.listAuditEvents(ctx, req.EntityID, limit)
 		if err != nil {
@@ -114,7 +107,7 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		resp.AuditEvents = events
 		return resp, nil
 	default:
-		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, roots, targets, sources, proposals, evidence, or audit)", view)
+		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, roots, targets, sources, proposals, or audit)", view)
 	}
 }
 
@@ -401,55 +394,6 @@ func (e *CoreEngine) listProposals(ctx context.Context, scopePrefix, status stri
 	return out, rows.Err()
 }
 
-func (e *CoreEngine) listProposalEvidence(ctx context.Context, proposalID string, limit int) ([]memory.ProposalEvidence, error) {
-	query := `
-		SELECT evidence_id, proposal_id, kind, patch_rev, patch_sha, root_conv_id, task_id,
-		       task_type, identity, objection_type, note, source_file, created_at
-		FROM proposal_evidence
-		WHERE 1=1`
-	var args []any
-	if proposalID != "" {
-		query += ` AND proposal_id = ?`
-		args = append(args, proposalID)
-	}
-	reverse := false
-	if limit > 0 {
-		// Fetch the newest N rows when capped so recent votes/objections are never dropped.
-		query += ` ORDER BY created_at DESC LIMIT ?`
-		args = append(args, limit)
-		reverse = true
-	} else {
-		query += ` ORDER BY created_at ASC`
-	}
-
-	rows, err := e.handles.RO.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []memory.ProposalEvidence
-	for rows.Next() {
-		var ev memory.ProposalEvidence
-		if err := rows.Scan(
-			&ev.EvidenceID, &ev.ProposalID, &ev.Kind, &ev.PatchRev, &ev.PatchSHA, &ev.RootConvID, &ev.TaskID,
-			&ev.TaskType, &ev.Identity, &ev.ObjectionType, &ev.Note, &ev.SourceFile, &ev.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, ev)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if reverse {
-		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-			out[i], out[j] = out[j], out[i]
-		}
-	}
-	return out, nil
-}
-
 func scanProposal(scanner interface {
 	Scan(dest ...any) error
 }) (memory.Proposal, error) {
@@ -460,7 +404,7 @@ func scanProposal(scanner interface {
 		&p.BaseSHA, &p.PatchRev, &p.PatchSHA, &p.Signature, &p.Summary, &p.Rationale, &payloadJSON,
 		&evidenceJSON, &discussionJSON, &p.SnapshotID, &p.Status, &p.CreatedBy,
 		&p.RevisedBy, &authorsJSON, &p.ApprovedPatchRev, &p.ApprovedPatchSHA, &p.ApprovedBy, &p.AppliedBy,
-		&p.CreatedAt, &p.LastEvidenceAt, &p.ResolvedAt, &p.ResolvedBy, &p.ResolutionNote,
+		&p.CreatedAt, &p.ResolvedAt, &p.ResolvedBy, &p.ResolutionNote,
 	)
 	if err != nil {
 		return p, err

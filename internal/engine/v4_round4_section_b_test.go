@@ -24,7 +24,7 @@ func TestRound4_135_SubfolderPresaturatePrefixCrawlAndRetireRoot(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(otherDir, "guide.md"), []byte("# Guide\nline1\n"), 0o644)
 
 	polPath := filepath.Join(tmp, "policy.yaml")
-	_ = os.WriteFile(polPath, []byte("risk_classes:\n  t1:\n    quorum: 1\npath_rules:\n  - glob: \"skills/**\"\n    risk_class: t1\n  - glob: \"docs/**\"\n    risk_class: t1\n"), 0o644)
+	_ = os.WriteFile(polPath, []byte("risk_classes:\n  t1:\n    max_diff_lines: 100\npath_rules:\n  - glob: \"skills/**\"\n    risk_class: t1\n  - glob: \"docs/**\"\n    risk_class: t1\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")
@@ -123,7 +123,7 @@ func TestRound4_136_137_138_WorkerActorWarningDryRunWhileLiveApplyOffAndPolicyBl
 	_ = os.WriteFile(filepath.Join(rootDir, "other", "unlisted.md"), []byte("# Unlisted\nline1\n"), 0o644)
 
 	polPath := filepath.Join(tmp, "policy.yaml")
-	_ = os.WriteFile(polPath, []byte("risk_classes:\n  t1:\n    quorum: 1\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: t1\n"), 0o644)
+	_ = os.WriteFile(polPath, []byte("risk_classes:\n  t1:\n    max_diff_lines: 100\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: t1\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")
@@ -198,7 +198,7 @@ func TestRound4_136_137_138_WorkerActorWarningDryRunWhileLiveApplyOffAndPolicyBl
 		t.Fatal(err)
 	}
 	// Overwrite policy_file so docs/ok.md has unknown risk_class "t1" -> policy blocks BOTH human & guardian!
-	_ = os.WriteFile(polPath, []byte("risk_classes:\n  tier1_doc:\n    quorum: 1\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: tier1_doc\n"), 0o644)
+	_ = os.WriteFile(polPath, []byte("risk_classes:\n  tier1_doc:\n    max_diff_lines: 100\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: tier1_doc\n"), 0o644)
 	diag, err := eng.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
 	if err != nil {
 		t.Fatal(err)

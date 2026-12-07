@@ -41,7 +41,6 @@ func TestArchReview_P1_PromotionPolicyMatrixEnforcedOnWritableRoots(t *testing.T
 	_ = os.WriteFile(polPath, []byte(`
 risk_classes:
   doc_update:
-    quorum: 1
     max_diff_lines: 50
 path_rules:
   - glob: "docs/**"
@@ -248,7 +247,6 @@ func TestArchReview_P2a_DryRunApproveAndRevertAreStrictlyReadOnly(t *testing.T) 
 	_ = os.WriteFile(polPath, []byte(`
 risk_classes:
   doc_update:
-    quorum: 1
     max_diff_lines: 50
 path_rules:
   - glob: "docs/**"
@@ -430,7 +428,6 @@ func TestArchReview_P2b_AppliedElsewhereRefreshesSearchIndexAndRetriesOnFailure(
 	_ = os.WriteFile(filepath.Join(wsDir, ".sidera-policy.yaml"), []byte(`
 risk_classes:
   doc_update:
-    quorum: 1
     max_diff_lines: 50
 path_rules:
   - glob: "docs/**"
@@ -566,183 +563,93 @@ path_rules:
 	}
 }
 
-func TestArchReview_QuorumRemovalUpgradeAndLegacyRevert(t *testing.T) {
+func TestArchReview_QuorumAndEvidenceRemoved(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	wsDir := filepath.Join(tmp, "legacy-ws")
+	wsDir := filepath.Join(tmp, "ws")
 	storeDir := filepath.Join(tmp, "proposal-store")
 	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
 	_ = os.MkdirAll(filepath.Join(storeDir, "proposals"), 0o755)
-	_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
 
-	// 1. config.Load MUST reject both promotion_policy: quorum and lifecycle.quorum_live_apply.
+	// 1. config.Load MUST reject promotion_policy: quorum, lifecycle.quorum_live_apply, and proposal_store.evidence_subdir.
 	badQuorumPolicyCfg := filepath.Join(tmp, "quorum-policy.yaml")
 	_ = os.WriteFile(badQuorumPolicyCfg, []byte("version: 1\nwrite_roots:\n  - id: w\n    path: "+wsDir+"\n    promotion_policy: quorum\n"), 0o644)
-	if _, err := config.Load(badQuorumPolicyCfg); err == nil || !strings.Contains(err.Error(), "retired") {
-		t.Fatalf("expected config.Load to reject promotion_policy: quorum with migration hint, got %v", err)
+	if _, err := config.Load(badQuorumPolicyCfg); !errors.Is(err, memory.ErrInvalidInput) {
+		t.Fatalf("expected config.Load to reject promotion_policy: quorum with ErrInvalidInput, got %v", err)
 	}
 
 	badQuorumFlagCfg := filepath.Join(tmp, "quorum-flag.yaml")
 	_ = os.WriteFile(badQuorumFlagCfg, []byte("version: 1\nlifecycle:\n  quorum_live_apply: false\n"), 0o644)
-	if _, err := config.Load(badQuorumFlagCfg); err == nil || !strings.Contains(err.Error(), "quorum_live_apply") {
-		t.Fatalf("expected config.Load to reject lifecycle.quorum_live_apply with migration hint, got %v", err)
+	if _, err := config.Load(badQuorumFlagCfg); !errors.Is(err, memory.ErrInvalidInput) || !strings.Contains(err.Error(), "quorum_live_apply") {
+		t.Fatalf("expected config.Load to reject lifecycle.quorum_live_apply as unknown field, got %v", err)
 	}
 
-	// 2. Seed a clean v6 DB first, then inject a pre-existing legacy quorum root +
-	//    1 open proposal + 1 applied proposal with file_snapshots row to simulate upgrading
-	//    an existing pre-Phase-B database!
-	dbPath := filepath.Join(tmp, "legacy-quorum.db")
-	origA := "# Doc A\nold a\n"
-	origB := "# Doc B\noriginal b\n"
-	appliedB := "# Doc B\napplied by legacy quorum\n"
-	docAPath := filepath.Join(wsDir, "docs", "a.md")
-	docBPath := filepath.Join(wsDir, "docs", "b.md")
-	_ = os.WriteFile(docAPath, []byte(origA), 0o644)
-	_ = os.WriteFile(docBPath, []byte(appliedB), 0o644)
-	_ = os.WriteFile(filepath.Join(wsDir, "guardian-policy.yaml"), []byte(`
-risk_classes:
-  tier1_doc:
-    max_diff_lines: 50
-path_rules:
-  - glob: "docs/**"
-    risk_class: tier1_doc
-`), 0o644)
+	badEvSubdirCfg := filepath.Join(tmp, "ev-subdir.yaml")
+	_ = os.WriteFile(badEvSubdirCfg, []byte("version: 1\nproposal_store:\n  evidence_subdir: evidence\n"), 0o644)
+	if _, err := config.Load(badEvSubdirCfg); !errors.Is(err, memory.ErrInvalidInput) || !strings.Contains(err.Error(), "evidence_subdir") {
+		t.Fatalf("expected config.Load to reject proposal_store.evidence_subdir as unknown field, got %v", err)
+	}
 
+	// 2. LoadPolicy MUST reject all removed quorum YAML fields via KnownFields.
+	for name, body := range map[string]string{
+		"quorum":                  "risk_classes:\n  t1:\n    quorum: 1\n",
+		"require_verified":        "risk_classes:\n  t1:\n    require_verified: 0\n",
+		"cooldown_days":           "risk_classes:\n  t1:\n    cooldown_days: 7\n",
+		"min_distinct_task_types": "risk_classes:\n  t1:\n    min_distinct_task_types: 2\n",
+		"rolling_window_days":     "rolling_window_days: 30\n",
+		"objection_timeout_days":  "objection_timeout_days: 14\n",
+	} {
+		pPath := filepath.Join(wsDir, "bad-"+name+".yaml")
+		_ = os.WriteFile(pPath, []byte(body), 0o644)
+		if _, err := engine.LoadPolicy(wsDir, filepath.Base(pPath)); !errors.Is(err, memory.ErrInvalidInput) {
+			t.Fatalf("expected LoadPolicy to reject removed field %q with ErrInvalidInput, got %v", name, err)
+		}
+	}
+
+	// 3. Fresh v7 DB rejects 'quorum' in SQLite CHECK, omits proposal_evidence, and rejects removed modes/views.
+	dbPath := filepath.Join(tmp, "clean-v7.db")
 	initCfg := config.Default()
 	initCfg.Database.Path = dbPath
 	initCfg.Governance.HumanActors = []string{"alice-op"}
 	initCfg.ProposalStore.Dir = storeDir
-	engInit, err := engine.Open(ctx, initCfg)
+	eng, err := engine.Open(ctx, initCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Verify runtime register_root & upsert_target reject quorum.
-	if _, err := engInit.Discover(ctx, memory.DiscoverRequest{
-		Mode:  "register_root",
-		Actor: "alice-op",
-		Root:  &memory.RootSpec{RootID: "q", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "quorum"},
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "register_root", Actor: "alice-op",
+		Root: &memory.RootSpec{RootID: "q", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "quorum"},
 	}); !errors.Is(err, memory.ErrInvalidInput) {
 		t.Fatalf("expected register_root quorum -> ErrInvalidInput, got %v", err)
 	}
-	// Verify settle_quorum returns explicit ErrInvalidInput.
-	if _, err := engInit.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"}); !errors.Is(err, memory.ErrInvalidInput) {
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{Mode: "settle_quorum"}); !errors.Is(err, memory.ErrInvalidInput) {
 		t.Fatalf("expected mode=settle_quorum -> ErrInvalidInput, got %v", err)
 	}
-	_ = engInit.Close()
+	if _, err := eng.Reflect(ctx, memory.ReflectRequest{Mode: "evidence"}); !errors.Is(err, memory.ErrInvalidInput) {
+		t.Fatalf("expected reflect mode=evidence -> ErrInvalidInput, got %v", err)
+	}
+	if _, err := eng.Catalog(ctx, memory.CatalogRequest{View: "evidence"}); err == nil {
+		t.Fatalf("expected catalog view=evidence to fail")
+	}
 
-	// Seed legacy DB rows directly (proving SQLite CHECK constraint still accepts 'quorum').
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nowTS := "2026-11-01T12:00:00Z"
+	defer rawDB.Close()
 	if _, err := rawDB.Exec(`
 		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at)
-		VALUES ('legacy-q', ?, 'read_write', 'knowledge', 'quorum', '', '[]', 'runtime', 'active', ?, ?)`,
-		wsDir, nowTS, nowTS,
-	); err != nil {
-		t.Fatalf("SQLite CHECK constraint must retain 'quorum' for upgrade safety: %v", err)
+		VALUES ('legacy-q', ?, 'read_write', 'knowledge', 'quorum', '', '[]', 'runtime', 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`,
+		wsDir,
+	); err == nil {
+		t.Fatalf("expected v7 SQLite CHECK constraint to reject 'quorum'")
 	}
-	if _, err := rawDB.Exec(`
-		INSERT INTO proposals (proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path, base_sha, patch_rev, summary, rationale, payload_json, status, created_by, created_at)
-		VALUES
-		  ('P-LEG-OPEN', 'file_patch', 'modify', '', 'docs', 'legacy-q:docs/a.md', 'docs/a.md', ?, 1, 'legacy open', 'test', ?, 'pending', 'worker-1', ?),
-		  ('P-LEG-APPLIED', 'file_patch', 'modify', '', 'docs', 'legacy-q:docs/b.md', 'docs/b.md', ?, 1, 'legacy applied', 'test', '{}', 'applied', 'worker-1', ?)`,
-		shaHex(origA),
-		`{"patch":"--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,2 @@\n # Doc A\n-old a\n+new a\n"}`,
-		nowTS,
-		shaHex(origB),
-		nowTS,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rawDB.Exec(`
-		UPDATE proposals SET snapshot_id = 'snap_legacy_1', applied_by = 'curator-cli' WHERE proposal_id = 'P-LEG-APPLIED'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rawDB.Exec(`
-		INSERT INTO file_snapshots (snapshot_id, proposal_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at)
-		VALUES ('snap_legacy_1', 'P-LEG-APPLIED', 'legacy-q', 'docs/b.md', 1, ?, ?, ?, ?)`,
-		shaHex(origB), shaHex(appliedB), []byte(origB), nowTS,
-	); err != nil {
-		t.Fatal(err)
-	}
-	_ = rawDB.Close()
-
-	// 3. Open upgraded DB: MUST open cleanly, emit ConfigWarnings for legacy-q,
-	//    HARD-FORBID approve/apply, and allow configured human_actors to reject & revert!
-	engUp, err := engine.Open(ctx, initCfg)
-	if err != nil {
-		t.Fatalf("opening legacy quorum DB must succeed cleanly: %v", err)
-	}
-	defer engUp.Close()
-
-	warns := engUp.ConfigWarnings(ctx)
-	foundLegacyWarn := false
-	for _, w := range warns {
-		if strings.Contains(w, "legacy-q") && strings.Contains(w, "quorum") {
-			foundLegacyWarn = true
-		}
-	}
-	if !foundLegacyWarn {
-		t.Fatalf("expected ConfigWarnings to flag legacy quorum root, got %v", warns)
-	}
-
-	// Quorum compatibility is completely dropped: approve, reject, AND revert on
-	// lingering DB rows with promotion_policy='quorum' are all refused with ErrForbidden
-	// until the root is migrated to a supported policy in memory.yaml.
-	for _, actor := range []string{"guardian-agent", "alice-op"} {
-		if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
-			ProposalID: "P-LEG-OPEN", Decision: "approve", ApplyWrite: true, Actor: actor, SkipSync: true,
-		}); !errors.Is(err, memory.ErrForbidden) {
-			t.Fatalf("expected retired quorum approve forbidden for %q, got %v", actor, err)
-		}
-		if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
-			ProposalID: "P-LEG-OPEN", Decision: "reject", Actor: actor, SkipSync: true,
-		}); !errors.Is(err, memory.ErrForbidden) {
-			t.Fatalf("expected retired quorum reject forbidden for %q, got %v", actor, err)
-		}
-		if _, err := engUp.Resolve(ctx, memory.ResolveRequest{
-			ProposalID: "P-LEG-APPLIED", Decision: "revert", Actor: actor, SkipSync: true,
-		}); !errors.Is(err, memory.ErrForbidden) {
-			t.Fatalf("expected retired quorum revert forbidden for %q, got %v", actor, err)
-		}
-	}
-	// Diagnose worklist flags legacy quorum proposals as awaiting_human with unsupported policy reason.
-	legDiag, err := engUp.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
-	if err != nil || len(legDiag.PendingProposals) != 1 || !legDiag.PendingProposals[0].AwaitingHuman {
-		t.Fatalf("expected diagnose to flag lingering quorum proposal as awaiting_human, got err=%v props=%+v", err, legDiag.PendingProposals)
-	}
-	_ = engUp.Close()
-
-	// 4. Explicitly migrating legacy-q to guardian in config clears the warning and restores normal workflow
-	//    (including human revert of the previously-applied snapshot)!
-	migratedCfg := initCfg
-	migratedCfg.Lifecycle.GuardianLiveApply = true
-	migratedCfg.WriteRoots = []config.RootConfig{{
-		ID:              "legacy-q",
-		Path:            wsDir,
-		AccessMode:      "read_write",
-		PromotionPolicy: "guardian",
-		PolicyFile:      "guardian-policy.yaml",
-	}}
-	engMig, err := engine.Open(ctx, migratedCfg)
-	if err != nil {
-		t.Fatalf("open migrated guardian config: %v", err)
-	}
-	defer engMig.Close()
-	for _, w := range engMig.ConfigWarnings(ctx) {
-		if strings.Contains(w, "legacy-q") {
-			t.Fatalf("expected legacy quorum warning cleared after migrating to guardian, got %v", w)
-		}
-	}
-	if res, err := engMig.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: "P-LEG-APPLIED", Decision: "revert", Reason: "rollback after migration", Actor: "alice-op", SkipSync: true,
-	}); err != nil || res.Status != "reverted" {
-		t.Fatalf("expected human revert after migrating root to guardian to succeed, got err=%v res=%+v", err, res)
-	}
-	if gotB, _ := os.ReadFile(docBPath); string(gotB) != origB {
-		t.Fatalf("revert after migration did not restore original bytes: got %q, want %q", string(gotB), origB)
+	var evTbl int
+	_ = rawDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evTbl)
+	if evTbl != 0 {
+		t.Fatalf("expected v7 schema to omit proposal_evidence table")
 	}
 }
 
@@ -783,7 +690,7 @@ path_rules:
 	}
 	_ = eng.Close()
 
-	// Seed a legacy quorum root + DB proposal pointing to legacy-q:docs/a.md,
+	// Seed a legacy human_review root + DB proposal pointing to legacy-q:docs/a.md,
 	// while Markdown on disk omits target_ref/root_id (only target_path: docs/a.md).
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -792,7 +699,7 @@ path_rules:
 	patch := "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,2 @@\n # Guide\n-v1\n+v2\n"
 	if _, err := rawDB.Exec(`
 		INSERT INTO knowledge_roots (root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, origin, status, created_at, updated_at)
-		VALUES ('legacy-q', ?, 'read_write', 'knowledge', 'quorum', '', '[]', 'runtime', 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`, legDir); err != nil {
+		VALUES ('legacy-q', ?, 'read_write', 'knowledge', 'human_review', '', '[]', 'runtime', 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`, legDir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rawDB.Exec(`
@@ -1559,7 +1466,7 @@ path_rules:
 	}
 	defer eng.Close()
 
-	// --- Part A: Restore 3 lost behaviors (proposal prune, evidence prune, duplicate evidence) ---
+	// --- Part A: Sync prune of deleted proposal .md ---
 	p1, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose", Actor: "worker-1",
 		Proposal: &memory.ProposalDraft{
@@ -1575,50 +1482,6 @@ path_rules:
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	// Duplicate evidence submission MUST return status "duplicate" and not create a second row.
-	ev1, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence", Actor: "worker-2",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-SYNC-PRUNE",
-			Kind:       "verified",
-			PatchRev:   1,
-			RootConvID: "conv-1",
-			TaskID:     "task-1",
-			Note:       "first verification",
-		},
-	})
-	if err != nil || ev1.Status != "applied" || ev1.EvidenceFile == "" {
-		t.Fatalf("#179: expected first evidence applied with EvidenceFile, got err=%v resp=%+v", err, ev1)
-	}
-	evDup, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence", Actor: "worker-2",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-SYNC-PRUNE",
-			Kind:       "verified",
-			PatchRev:   1,
-			RootConvID: "conv-1",
-			TaskID:     "task-1",
-			Note:       "repeated verification",
-		},
-	})
-	if err != nil || evDup.Status != "duplicate" {
-		t.Fatalf("#179: expected duplicate evidence status, got err=%v resp=%+v", err, evDup)
-	}
-
-	// Delete evidence .md from disk -> sync_proposals MUST prune evidence DB row!
-	if err := os.Remove(ev1.EvidenceFile); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
-		t.Fatal(err)
-	}
-	evCat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "evidence", EntityID: "P-SYNC-PRUNE"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(evCat.Evidence) != 0 {
-		t.Fatalf("#179: deleted evidence .md was not pruned by sync_proposals: %+v", evCat.Evidence)
 	}
 
 	// Delete proposal .md from disk -> sync_proposals MUST prune proposal DB row!

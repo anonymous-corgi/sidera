@@ -68,10 +68,7 @@ func TestCLIInitTildeGuardReinforceFlagsAndDoctor(t *testing.T) {
 	reinfOut := runCLI("reflect", "propose",
 		"--decision", "REINFORCE",
 		"--target-proposal-id", "P-cli-reinf",
-		"--ev-kind", "verified",
-		"--ev-root-conv-id", "conv-cli",
-		"--ev-task-id", "task-cli",
-		"--ev-task-type", "testing",
+		"--rationale", "confirmed again in testing",
 	)
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(reinfOut), &parsed); err != nil {
@@ -347,7 +344,7 @@ func TestRound4_152_MaintenanceSessionSOPExecutesCleanlyInSandbox(t *testing.T) 
 	polYAML := `max_diff_lines_default: 100
 risk_classes:
   tier1_doc:
-    quorum: 1
+    max_diff_lines: 100
 path_rules:
   - glob: "docs/**"
     risk_class: tier1_doc
@@ -453,8 +450,8 @@ write_roots:
 			}
 		}
 	}
-	if len(commands) < 15 {
-		t.Fatalf("#152: expected >=15 fenced SOP commands, found %d", len(commands))
+	if len(commands) < 14 {
+		t.Fatalf("#152: expected >=14 fenced SOP commands, found %d", len(commands))
 	}
 
 	patchForPropose := filepath.Join(tmp, "propose-new.diff")

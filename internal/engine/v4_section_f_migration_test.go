@@ -103,8 +103,8 @@ func createPreV4LegacyDB(t *testing.T, dbPath, rootDir string) {
 		resolved_by TEXT,
 		resolution_note TEXT
 	);
-	INSERT INTO knowledge_roots VALUES ('ws', ?, 'read_write', 'knowledge', 'quorum', '', '[]', 'config', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-	INSERT INTO knowledge_targets VALUES ('tgt_old', 'ws', 'guide.md', 'knowledge', 'root:ws', 'Legacy Guide', 'Legacy summary', '[]', 'abc123', 'quorum', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+	INSERT INTO knowledge_roots VALUES ('ws', ?, 'read_write', 'knowledge', 'human_review', '', '[]', 'config', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+	INSERT INTO knowledge_targets VALUES ('tgt_old', 'ws', 'guide.md', 'knowledge', 'root:ws', 'Legacy Guide', 'Legacy summary', '[]', 'abc123', 'human_review', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
 	INSERT INTO memories VALUES ('mem_legacy', 'global', NULL, 'semantic', 'Legacy Memory', 'Must survive upgrade', '[]', '[]', jsonb('{}'), 'active', 1, 0.9, 2, 0, '2026-01-01T00:00:00Z', NULL, NULL, '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);
 	PRAGMA user_version = 3;
 	`

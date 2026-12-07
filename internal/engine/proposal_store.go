@@ -45,20 +45,6 @@ type proposalFrontmatter struct {
 	Created          string   `yaml:"created,omitempty"`
 }
 
-// evidenceFrontmatter matches the 1:1 per-session immutable Markdown evidence file contract.
-type evidenceFrontmatter struct {
-	ProposalID    string `yaml:"proposal_id"`
-	Kind          string `yaml:"kind"` // hit | verified | failed | objection
-	PatchRev      int    `yaml:"patch_rev"`
-	PatchSHA      string `yaml:"patch_sha,omitempty"`
-	RootConvID    string `yaml:"root_conv_id"`
-	TaskID        string `yaml:"task_id"`
-	TaskType      string `yaml:"task_type,omitempty"`
-	Identity      string `yaml:"identity,omitempty"`
-	ObjectionType string `yaml:"objection_type,omitempty"`
-	Created       string `yaml:"created"`
-}
-
 // fileSnapshotDisk is the portable snapshot mirror written to proposal_store/snapshots/
 // so one-step revert survives a full local SQLite DB drop & rebuild.
 type fileSnapshotDisk struct {
@@ -108,31 +94,27 @@ func sanitizeFilePart(s string) string {
 	return out + suffix
 }
 
-func (e *CoreEngine) resolveProposalStoreDirs(overrideDir string) (base, propDir, evDir, snapDir string, enabled bool, err error) {
+func (e *CoreEngine) resolveProposalStoreDirs(overrideDir string) (base, propDir, snapDir string, enabled bool, err error) {
 	dir := strings.TrimSpace(overrideDir)
 	if dir == "" {
 		dir = strings.TrimSpace(e.cfg.ProposalStore.Dir)
 	}
 	if dir == "" {
-		return "", "", "", "", false, nil
+		return "", "", "", false, nil
 	}
 	base, err = config.ExpandPath(dir)
 	if err != nil {
-		return "", "", "", "", false, err
+		return "", "", "", false, err
 	}
 	pSub := e.cfg.ProposalStore.ProposalsSubdir
 	if pSub == "" {
 		pSub = "proposals"
 	}
-	eSub := e.cfg.ProposalStore.EvidenceSubdir
-	if eSub == "" {
-		eSub = "evidence"
-	}
 	sSub := e.cfg.ProposalStore.SnapshotsSubdir
 	if sSub == "" {
 		sSub = "snapshots"
 	}
-	return base, filepath.Join(base, pSub), filepath.Join(base, eSub), filepath.Join(base, sSub), true, nil
+	return base, filepath.Join(base, pSub), filepath.Join(base, sSub), true, nil
 }
 
 // canonicalPatchSHA computes a stable SHA-256 hex digest for a unified diff patch.
@@ -197,7 +179,7 @@ func extractExtraPayload(payload map[string]any) map[string]any {
 // writeProposalMarkdown writes/updates proposals/<id>.md atomically when proposal_store is configured,
 // enforcing CAS against higher disk patch_rev or higher monotonic status rank (#32).
 func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
-	_, propDir, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return "", err
 	}
@@ -321,71 +303,6 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 	return dest, nil
 }
 
-func (e *CoreEngine) evidenceMarkdownPath(ev memory.ProposalEvidence) (string, bool, error) {
-	_, _, evDir, _, enabled, err := e.resolveProposalStoreDirs("")
-	if err != nil || !enabled {
-		return "", false, err
-	}
-	dir := filepath.Join(evDir, sanitizeFilePart(ev.ProposalID))
-	fileName := fmt.Sprintf("%s--%s--rev%d--%s.md",
-		sanitizeFilePart(ev.RootConvID),
-		sanitizeFilePart(ev.TaskID),
-		max(ev.PatchRev, 1),
-		sanitizeFilePart(ev.Kind),
-	)
-	return filepath.Join(dir, fileName), true, nil
-}
-
-// writeEvidenceMarkdown writes one immutable per-session evidence file:
-// <evidence_dir>/<proposal_id>/<root_conv_id>--<task_id>--rev<patch_rev>--<kind>.md.
-func (e *CoreEngine) writeEvidenceMarkdown(ev memory.ProposalEvidence, counterPatch string) (string, error) {
-	dest, enabled, err := e.evidenceMarkdownPath(ev)
-	if err != nil || !enabled {
-		return "", err
-	}
-	if err := fsutil.EnsureDir(filepath.Dir(dest), 0o755); err != nil {
-		return "", fmt.Errorf("create evidence dir: %w", err)
-	}
-
-	fm := evidenceFrontmatter{
-		ProposalID:    ev.ProposalID,
-		Kind:          ev.Kind,
-		PatchRev:      max(ev.PatchRev, 1),
-		PatchSHA:      ev.PatchSHA,
-		RootConvID:    ev.RootConvID,
-		TaskID:        ev.TaskID,
-		TaskType:      ev.TaskType,
-		Identity:      ev.Identity,
-		ObjectionType: ev.ObjectionType,
-		Created:       ev.CreatedAt,
-	}
-	fmBytes, err := yaml.Marshal(fm)
-	if err != nil {
-		return "", err
-	}
-
-	var b strings.Builder
-	b.WriteString("---\n")
-	b.Write(fmBytes)
-	b.WriteString("---\n\n")
-	if strings.TrimSpace(ev.Note) != "" {
-		b.WriteString(strings.TrimSpace(ev.Note))
-		b.WriteString("\n")
-	}
-	if strings.TrimSpace(counterPatch) != "" {
-		patchBody := strings.TrimSuffix(strings.ReplaceAll(counterPatch, "\r\n", "\n"), "\n")
-		fence := fenceForBlock(patchBody)
-		b.WriteString("\n" + fence + "diff\n")
-		b.WriteString(patchBody)
-		b.WriteString("\n" + fence + "\n")
-	}
-
-	if err := atomicWriteFile(dest, []byte(b.String()), 0o644); err != nil {
-		return "", err
-	}
-	return dest, nil
-}
-
 // ErrSnapshotMirrorExists indicates a pre-apply snapshot mirror already exists
 // on disk at the target (proposal_id, patch_rev) slot (#107).
 var ErrSnapshotMirrorExists = errors.New("snapshot mirror already exists")
@@ -395,7 +312,7 @@ func snapshotMirrorFileName(proposalID string, patchRev int) string {
 }
 
 func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) {
-	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return "", err
 	}
@@ -436,7 +353,7 @@ func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) 
 }
 
 func (e *CoreEngine) writePreRevertSnapshotMirror(snap fileSnapshotDisk) (string, error) {
-	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return "", err
 	}
@@ -485,7 +402,7 @@ func parseMirrorRev(name, prefix string) int {
 // loadSnapshotMirrorExactRevWithPath loads only the mirror matching (proposalID, patchRev),
 // plus legacy <id>.json when patchRev <= 1, and returns its path on disk (#107, #160).
 func (e *CoreEngine) loadSnapshotMirrorExactRevWithPath(proposalID string, patchRev int) (*fileSnapshotDisk, string, error) {
-	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return nil, "", nil
 	}
@@ -538,7 +455,7 @@ func snapshotMirrorMatchesProposal(snap fileSnapshotDisk, fileName string, propR
 // (proposalID, patchRev, patchSHA), preferring exact rev and falling back to
 // legacy unversioned <id>.json only when compatible (#172).
 func (e *CoreEngine) loadSnapshotMirrorForProposal(proposalID string, patchRev int, patchSHA string) (*fileSnapshotDisk, error) {
-	_, _, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return nil, nil
 	}
@@ -618,7 +535,6 @@ func (e markdownParseError) Unwrap() error { return e.err }
 
 type proposalSyncReport struct {
 	SyncedProposals int
-	SyncedEvidence  int
 	Warnings        []string
 	// NeedsWriteBack lists proposal IDs whose local DB terminal status is ahead
 	// of the Markdown file at the same patch_rev so a future mutating run can
@@ -804,7 +720,7 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 // quarantine stale open DB rows without blocking healthy proposals.
 func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir string) (proposalSyncReport, error) {
 	rep := proposalSyncReport{}
-	_, propDir, evDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
+	_, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
 	if err != nil {
 		return rep, err
 	}
@@ -897,54 +813,6 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			rep.Warnings = append(rep.Warnings, "quarantined "+msg)
 			quarantinedIDs[id] = msg
 		}
-	}
-
-	type parsedEvItem struct {
-		path string
-		ev   memory.ProposalEvidence
-	}
-	var parsedEvs []parsedEvItem
-	seenEvidenceFiles := make(map[string]bool)
-	evDirScanned := false
-
-	if propDirs, rerr := os.ReadDir(evDir); rerr == nil {
-		evDirScanned = true
-		sort.Slice(propDirs, func(i, j int) bool { return propDirs[i].Name() < propDirs[j].Name() })
-		for _, pd := range propDirs {
-			if !pd.IsDir() {
-				continue
-			}
-			sub := filepath.Join(evDir, pd.Name())
-			files, ferr := os.ReadDir(sub)
-			if ferr != nil {
-				if os.IsNotExist(ferr) {
-					continue
-				}
-				return rep, fmt.Errorf("read evidence dir %q: %w", sub, ferr)
-			}
-			sort.Slice(files, func(i, j int) bool { return files[i].Name() < files[j].Name() })
-			for _, f := range files {
-				if f.IsDir() || !strings.HasSuffix(strings.ToLower(f.Name()), ".md") {
-					continue
-				}
-				fullPath := filepath.Clean(filepath.Join(sub, f.Name()))
-				seenEvidenceFiles[fullPath] = true
-				ev, eerr := parseEvidenceMarkdown(fullPath, pd.Name(), fallbackNow)
-				if eerr != nil {
-					var pe markdownParseError
-					if errors.As(eerr, &pe) {
-						rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped malformed evidence %q: %v", fullPath, pe.err))
-						continue
-					}
-					return rep, fmt.Errorf("read evidence %q: %w", fullPath, eerr)
-				}
-				parsedEvs = append(parsedEvs, parsedEvItem{path: fullPath, ev: ev})
-			}
-		}
-	} else if os.IsNotExist(rerr) {
-		evDirScanned = true
-	} else {
-		return rep, fmt.Errorf("read evidence dir %q: %w", evDir, rerr)
 	}
 
 	type parsedSnapItem struct {
@@ -1101,90 +969,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		}
 	}
 
-	// 2. Upsert evidence (emitting a warning for orphaned evidence whose proposal has no DB row).
-	for _, item := range parsedEvs {
-		ev := item.ev
-		var exists int
-		_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM proposals WHERE proposal_id = ?`, ev.ProposalID).Scan(&exists)
-		if exists == 0 {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("orphaned evidence %q references missing or malformed proposal %q", item.path, ev.ProposalID))
-			continue
-		}
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO proposal_evidence (
-				evidence_id, proposal_id, kind, patch_rev, patch_sha, root_conv_id, task_id,
-				task_type, identity, objection_type, note, source_file, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(proposal_id, patch_rev, root_conv_id, task_id, kind) DO UPDATE SET
-				patch_sha = excluded.patch_sha,
-				task_type = excluded.task_type,
-				identity = excluded.identity,
-				objection_type = excluded.objection_type,
-				note = excluded.note,
-				source_file = excluded.source_file,
-				created_at = excluded.created_at`,
-			e.newID("evi"), ev.ProposalID, ev.Kind, max(ev.PatchRev, 1), ev.PatchSHA, ev.RootConvID, ev.TaskID,
-			ev.TaskType, ev.Identity, ev.ObjectionType, ev.Note, item.path, ev.CreatedAt,
-		)
-		if err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped evidence %q on upsert: %v", item.path, err))
-			continue
-		}
-		rep.SyncedEvidence++
-	}
-
-	// Prune evidence rows whose Markdown source file belonged to evDir and was deleted.
-	if evDirScanned {
-		eRows, eerr := tx.QueryContext(ctx, `SELECT evidence_id, source_file FROM proposal_evidence WHERE source_file != ''`)
-		if eerr == nil {
-			var toDelete []string
-			for eRows.Next() {
-				var eid, sf string
-				if err := eRows.Scan(&eid, &sf); err == nil {
-					cleanSF := filepath.Clean(sf)
-					if isUnderDir(evDir, cleanSF) && !seenEvidenceFiles[cleanSF] {
-						// #62: Re-stat before pruning concurrently created evidence files.
-						if _, serr := os.Stat(cleanSF); serr != nil && errors.Is(serr, os.ErrNotExist) {
-							toDelete = append(toDelete, eid)
-						}
-					}
-				}
-			}
-			eRows.Close()
-			for _, eid := range toDelete {
-				_, _ = tx.ExecContext(ctx, `DELETE FROM proposal_evidence WHERE evidence_id = ?`, eid)
-			}
-		}
-	}
-
-	// Recompute proposals.last_evidence_at accurately using time.Time (never raw string MAX).
-	for pid := range seenProposalIDs {
-		tsRows, terr := tx.QueryContext(ctx, `SELECT created_at FROM proposal_evidence WHERE proposal_id = ?`, pid)
-		if terr != nil {
-			continue
-		}
-		var maxTime time.Time
-		hasMax := false
-		for tsRows.Next() {
-			var tsStr string
-			if err := tsRows.Scan(&tsStr); err == nil {
-				if parsed, perr := time.Parse(time.RFC3339Nano, tsStr); perr == nil {
-					if !hasMax || parsed.After(maxTime) {
-						maxTime = parsed.UTC()
-						hasMax = true
-					}
-				}
-			}
-		}
-		tsRows.Close()
-		if hasMax {
-			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET last_evidence_at = ? WHERE proposal_id = ?`, maxTime.Format(time.RFC3339Nano), pid)
-		} else {
-			_, _ = tx.ExecContext(ctx, `UPDATE proposals SET last_evidence_at = NULL WHERE proposal_id = ?`, pid)
-		}
-	}
-
-	// 3. Ingest mirrored snapshots/<proposal_id>--rev<N>.json (or legacy <id>.json)
+	// 2. Ingest mirrored snapshots/<proposal_id>--rev<N>.json (or legacy <id>.json)
 	// so revert survives DB rebuild, binding snapshot_id strictly by (patch_rev, patch_sha) (#172).
 	type boundSnapChoice struct {
 		snapshotID string
@@ -1250,7 +1035,7 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 		return dbProp, nil
 	}
 
-	_, propDir, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil {
 		return memory.Proposal{}, err
 	}
@@ -1331,7 +1116,7 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	if strings.TrimSpace(proposalID) == "" {
 		return nil
 	}
-	_, propDir, evDir, _, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return err
 	}
@@ -1380,25 +1165,6 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	}
 	if p.ProposalID != proposalID {
 		return nil
-	}
-
-	// Also read any evidence files under evidence/<proposal_id>/ outside the tx.
-	type evItem struct {
-		path string
-		ev   memory.ProposalEvidence
-	}
-	var parsedEvs []evItem
-	subDir := filepath.Join(evDir, sanitizeFilePart(proposalID))
-	if files, rerr := os.ReadDir(subDir); rerr == nil {
-		for _, f := range files {
-			if f.IsDir() || !strings.HasSuffix(strings.ToLower(f.Name()), ".md") {
-				continue
-			}
-			fullPath := filepath.Clean(filepath.Join(subDir, f.Name()))
-			if ev, eerr := parseEvidenceMarkdown(fullPath, proposalID, fallbackNow); eerr == nil {
-				parsedEvs = append(parsedEvs, evItem{path: fullPath, ev: ev})
-			}
-		}
 	}
 
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
@@ -1456,26 +1222,6 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 		); err != nil {
 			return fmt.Errorf("sync single proposal %q: %w", proposalID, err)
 		}
-	}
-
-	for _, item := range parsedEvs {
-		ev := item.ev
-		_, _ = tx.ExecContext(ctx, `
-			INSERT INTO proposal_evidence (
-				evidence_id, proposal_id, kind, patch_rev, patch_sha, root_conv_id, task_id,
-				task_type, identity, objection_type, note, source_file, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(proposal_id, patch_rev, root_conv_id, task_id, kind) DO UPDATE SET
-				patch_sha = excluded.patch_sha,
-				task_type = excluded.task_type,
-				identity = excluded.identity,
-				objection_type = excluded.objection_type,
-				note = excluded.note,
-				source_file = excluded.source_file,
-				created_at = excluded.created_at`,
-			e.newID("evi"), ev.ProposalID, ev.Kind, max(ev.PatchRev, 1), ev.PatchSHA, ev.RootConvID, ev.TaskID,
-			ev.TaskType, ev.Identity, ev.ObjectionType, ev.Note, item.path, ev.CreatedAt,
-		)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1655,69 +1401,6 @@ func parseProposalMarkdown(path, fallbackNow string) (memory.Proposal, error) {
 		ApprovedBy:       strings.TrimSpace(fm.ApprovedBy),
 		AppliedBy:        strings.TrimSpace(fm.AppliedBy),
 		CreatedAt:        created,
-	}, nil
-}
-
-func parseEvidenceMarkdown(path, fallbackProposalID, fallbackNow string) (memory.ProposalEvidence, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return memory.ProposalEvidence{}, err
-	}
-	fmRaw, body := splitMarkdownFrontmatter(string(raw))
-	var fm evidenceFrontmatter
-	if fmRaw != "" {
-		if err := yaml.Unmarshal([]byte(fmRaw), &fm); err != nil {
-			return memory.ProposalEvidence{}, markdownParseError{fmt.Errorf("evidence frontmatter yaml: %w", err)}
-		}
-	}
-
-	propID := strings.TrimSpace(fm.ProposalID)
-	if propID == "" {
-		propID = fallbackProposalID
-	}
-	kind := strings.ToLower(strings.TrimSpace(fm.Kind))
-	switch kind {
-	case "hit", "verified", "failed", "objection":
-	case "":
-		return memory.ProposalEvidence{}, markdownParseError{fmt.Errorf("evidence file missing kind")}
-	default:
-		return memory.ProposalEvidence{}, markdownParseError{fmt.Errorf("invalid evidence kind %q", fm.Kind)}
-	}
-	if strings.TrimSpace(fm.RootConvID) == "" || strings.TrimSpace(fm.TaskID) == "" {
-		return memory.ProposalEvidence{}, markdownParseError{fmt.Errorf("evidence file missing root_conv_id or task_id")}
-	}
-	objType := strings.ToLower(strings.TrimSpace(fm.ObjectionType))
-	if kind != "objection" {
-		objType = ""
-	} else if objType != "" {
-		switch objType {
-		case "wrong", "narrower", "conflicts", "outdated":
-		default:
-			return memory.ProposalEvidence{}, markdownParseError{fmt.Errorf("invalid objection_type %q", fm.ObjectionType)}
-		}
-	}
-	patchRev := fm.PatchRev
-	if patchRev <= 0 {
-		patchRev = 1
-	}
-	created, err := normalizeRFC3339UTC(fm.Created, fallbackNow)
-	if err != nil {
-		return memory.ProposalEvidence{}, markdownParseError{fmt.Errorf("evidence created timestamp: %w", err)}
-	}
-
-	return memory.ProposalEvidence{
-		ProposalID:    propID,
-		Kind:          kind,
-		PatchRev:      patchRev,
-		PatchSHA:      strings.TrimSpace(fm.PatchSHA),
-		RootConvID:    strings.TrimSpace(fm.RootConvID),
-		TaskID:        strings.TrimSpace(fm.TaskID),
-		TaskType:      strings.TrimSpace(fm.TaskType),
-		Identity:      strings.TrimSpace(fm.Identity),
-		ObjectionType: objType,
-		Note:          strings.TrimSpace(body),
-		SourceFile:    path,
-		CreatedAt:     created,
 	}, nil
 }
 

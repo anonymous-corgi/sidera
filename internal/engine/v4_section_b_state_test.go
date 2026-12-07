@@ -31,7 +31,6 @@ func setupSectionBGuardianEnv(t *testing.T, liveApply bool) (context.Context, *e
 	policyPath := filepath.Join(tmp, "policy.yaml")
 	policyYAML := `risk_classes:
   low:
-    quorum: 1
     max_diff_lines: 100
 path_rules:
   - glob: "docs/*.md"

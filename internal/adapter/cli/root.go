@@ -233,7 +233,7 @@ func NewRootCmd() *cobra.Command {
 	var catLimit int
 	catalogCmd := &cobra.Command{
 		Use:   "catalog",
-		Short: "Inspect Sidera's L0 atlas, roots, targets, sources, proposals, evidence, or audit log",
+		Short: "Inspect Sidera's L0 atlas, roots, targets, sources, proposals, or audit log",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
@@ -255,10 +255,10 @@ func NewRootCmd() *cobra.Command {
 			return printJSON(cmd, resp)
 		},
 	}
-	catalogCmd.Flags().StringVar(&catView, "view", "l0", "View: l0, roots, targets, sources, proposals, evidence, audit")
+	catalogCmd.Flags().StringVar(&catView, "view", "l0", "View: l0, roots, targets, sources, proposals, audit")
 	catalogCmd.Flags().StringVar(&catScope, "scope", "", "Filter by scope prefix")
 	catalogCmd.Flags().StringVar(&catStatus, "status", "", "Filter by status")
-	catalogCmd.Flags().StringVar(&catEntity, "entity-id", "", "Filter audit log by entity_id or evidence by proposal_id")
+	catalogCmd.Flags().StringVar(&catEntity, "entity-id", "", "Filter audit log by entity_id")
 	catalogCmd.Flags().BoolVar(&catDormant, "include-dormant", false, "Include dormant sources/disabled roots")
 	catalogCmd.Flags().IntVar(&catLimit, "limit", 0, "Maximum items to return")
 	rootCmd.AddCommand(catalogCmd)
@@ -514,7 +514,7 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().BoolVar(&discCheckDrift, "check-drift", false, "Check SHA-256 drift on indexed targets")
 	discoverCmd.Flags().BoolVar(&discUntracked, "untracked", false, "Include untracked files during --check-drift")
 	discoverCmd.Flags().StringVar(&discManifest, "manifest", "", "Optional manifest.json output path during --check-drift")
-	discoverCmd.Flags().BoolVar(&discSyncProposals, "sync-proposals", false, "Rebuild local SQLite proposals & evidence from proposal_store Markdown files")
+	discoverCmd.Flags().BoolVar(&discSyncProposals, "sync-proposals", false, "Rebuild local SQLite proposals & snapshots from proposal_store Markdown files")
 	discoverCmd.Flags().StringVar(&discPropDir, "proposal-store-dir", "", "Override proposal_store directory for --sync-proposals")
 	discoverCmd.Flags().StringVar(&discRootID, "root-id", "", "Root ID for --register-root or --check-drift")
 	discoverCmd.Flags().StringVar(&discScope, "scope", "", "Filter drift check by scope")
@@ -636,13 +636,13 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.AddCommand(discoverCmd)
 
 	// -----------------------------------------------------------------------
-	// reflect (+ subcommands: propose, evidence)
+	// reflect (+ subcommands: propose, feedback, dismiss)
 	// -----------------------------------------------------------------------
 	var refScope, refActor string
 	var refTasks []string
 	reflectCmd := &cobra.Command{
 		Use:   "reflect",
-		Short: "Run read-only diagnostic worklist, submit proposals, or record typed session evidence",
+		Short: "Run read-only diagnostic worklist, submit proposals, or record target feedback",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, cfg, err := openEngine(cmd.Context())
 			if err != nil {
@@ -671,8 +671,6 @@ func NewRootCmd() *cobra.Command {
 	reflectCmd.Flags().StringVar(&refActor, "actor", "", "Caller identity (defaults to $SIDERA_ACTOR or cli)")
 
 	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode, propActor string
-	var propEvKind, propEvRootConv, propEvTaskID, propEvTaskType, propEvIdentity, propEvNote string
-	var propEvPatchRev int
 	var propEvidenceIDs []string
 	reflectProposeCmd := &cobra.Command{
 		Use:   "propose",
@@ -698,20 +696,6 @@ func NewRootCmd() *cobra.Command {
 				patchText = string(b)
 			}
 
-			var evInput *memory.EvidenceInput
-			if propEvRootConv != "" || propEvTaskID != "" || propEvKind != "" || propEvNote != "" {
-				evInput = &memory.EvidenceInput{
-					ProposalID: propTargetPropID,
-					Kind:       propEvKind,
-					PatchRev:   propEvPatchRev,
-					RootConvID: propEvRootConv,
-					TaskID:     propEvTaskID,
-					TaskType:   propEvTaskType,
-					Identity:   propEvIdentity,
-					Note:       propEvNote,
-				}
-			}
-
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "propose",
 				Actor: actor,
@@ -732,7 +716,6 @@ func NewRootCmd() *cobra.Command {
 					Rationale:        propRationale,
 					Patch:            patchText,
 					EvidenceIDs:      propEvidenceIDs,
-					Evidence:         evInput,
 				},
 			})
 			if err != nil {
@@ -757,75 +740,8 @@ func NewRootCmd() *cobra.Command {
 	reflectProposeCmd.Flags().StringVar(&propRationale, "rationale", "", "Problem statement and rationale")
 	reflectProposeCmd.Flags().StringVar(&propPatchFile, "patch-file", "", "Path to unified diff file")
 	reflectProposeCmd.Flags().StringSliceVar(&propEvidenceIDs, "evidence-id", nil, "Supporting memory IDs")
-	reflectProposeCmd.Flags().StringVar(&propEvKind, "ev-kind", "", "Optional attached evidence kind for ADD/REINFORCE/SUPERSEDE (hit, verified, failed, objection)")
-	reflectProposeCmd.Flags().IntVar(&propEvPatchRev, "ev-patch-rev", 0, "Optional attached evidence patch_rev")
-	reflectProposeCmd.Flags().StringVar(&propEvRootConv, "ev-root-conv-id", "", "Optional attached evidence root_conv_id (required for REINFORCE)")
-	reflectProposeCmd.Flags().StringVar(&propEvTaskID, "ev-task-id", "", "Optional attached evidence task_id (required for REINFORCE)")
-	reflectProposeCmd.Flags().StringVar(&propEvTaskType, "ev-task-type", "", "Optional attached evidence task_type")
-	reflectProposeCmd.Flags().StringVar(&propEvIdentity, "ev-identity", "", "Optional attached evidence identity")
-	reflectProposeCmd.Flags().StringVar(&propEvNote, "ev-note", "", "Optional attached evidence note")
 	reflectProposeCmd.Flags().StringVar(&propActor, "actor", "", "Proposal author/reviser identity (defaults to $SIDERA_ACTOR or cli)")
 	reflectCmd.AddCommand(reflectProposeCmd)
-
-	var evPropID, evKind, evRootConv, evTaskID, evTaskType, evIdentity, evObjType, evNote, evCounterPatchFile, evActor string
-	var evPatchRev int
-	reflectEvidenceCmd := &cobra.Command{
-		Use:   "evidence",
-		Short: "Record independent per-session typed evidence (hit, verified, failed, objection)",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, cfg, err := openEngine(cmd.Context())
-			if err != nil {
-				return err
-			}
-			defer eng.Close()
-
-			actor, err := resolveCLIActorChecked(cfg, evActor, "cli", false)
-			if err != nil {
-				return err
-			}
-			var counterPatch string
-			if evCounterPatchFile != "" {
-				b, err := os.ReadFile(evCounterPatchFile)
-				if err != nil {
-					return fmt.Errorf("read --counter-patch-file: %w", err)
-				}
-				counterPatch = string(b)
-			}
-
-			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
-				Mode:  "evidence",
-				Actor: actor,
-				Evidence: &memory.EvidenceInput{
-					ProposalID:    evPropID,
-					Kind:          evKind,
-					PatchRev:      evPatchRev,
-					RootConvID:    evRootConv,
-					TaskID:        evTaskID,
-					TaskType:      evTaskType,
-					Identity:      evIdentity,
-					ObjectionType: evObjType,
-					Note:          evNote,
-					CounterPatch:  counterPatch,
-				},
-			})
-			if err != nil {
-				return err
-			}
-			return printJSON(cmd, resp)
-		},
-	}
-	reflectEvidenceCmd.Flags().StringVar(&evPropID, "proposal-id", "", "Proposal ID")
-	reflectEvidenceCmd.Flags().StringVar(&evKind, "kind", "", "Evidence kind: hit, verified, failed, objection")
-	reflectEvidenceCmd.Flags().IntVar(&evPatchRev, "patch-rev", 0, "Target patch_rev (defaults to current)")
-	reflectEvidenceCmd.Flags().StringVar(&evRootConv, "root-conv-id", "", "Root conversation ID for vote independence")
-	reflectEvidenceCmd.Flags().StringVar(&evTaskID, "task-id", "", "Task ID for vote independence")
-	reflectEvidenceCmd.Flags().StringVar(&evTaskType, "task-type", "", "Task type")
-	reflectEvidenceCmd.Flags().StringVar(&evIdentity, "identity", "", "Agent or user identity")
-	reflectEvidenceCmd.Flags().StringVar(&evObjType, "objection-type", "", "Objection type: wrong, narrower, conflicts, outdated")
-	reflectEvidenceCmd.Flags().StringVar(&evNote, "note", "", "Free-text reasoning or links")
-	reflectEvidenceCmd.Flags().StringVar(&evCounterPatchFile, "counter-patch-file", "", "Optional path to counter unified diff")
-	reflectEvidenceCmd.Flags().StringVar(&evActor, "actor", "", "Caller identity for audit trail (defaults to $SIDERA_ACTOR or cli)")
-	reflectCmd.AddCommand(reflectEvidenceCmd)
 
 	var fbTargetKey, fbTargetID, fbSignal, fbNote, fbActor string
 	reflectFeedbackCmd := &cobra.Command{

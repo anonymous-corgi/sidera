@@ -180,7 +180,7 @@ change_kind_floors:
 	}
 
 	// #57: Uppercase "Add:" change_kind_floor applies add_strict (max_diff_lines=10)!
-	pol, err := engine.LoadQuorumPolicy(rootDir, "policy.yaml")
+	pol, err := engine.LoadPolicy(rootDir, "policy.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

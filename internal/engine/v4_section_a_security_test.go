@@ -39,7 +39,7 @@ func TestSectionA97_InvertedActorDefaultAndHumanReviewGate(t *testing.T) {
 	_ = os.WriteFile(policyPath, []byte(`
 risk_classes:
   tier1:
-    quorum: 1
+    max_diff_lines: 100
 path_rules:
   - glob: "skills/**"
     risk_class: tier1
@@ -169,7 +169,7 @@ func TestSectionA98_99_100_101_102_103_GuardianHardening(t *testing.T) {
 	_ = os.WriteFile(policyPath, []byte(`
 risk_classes:
   tier1:
-    quorum: 1
+    max_diff_lines: 100
 path_rules:
   - glob: "skills/**"
     risk_class: tier1
@@ -439,7 +439,7 @@ func TestSectionA104_RootBoundaryHoles(t *testing.T) {
 	_ = os.WriteFile(policyPath, []byte(`
 risk_classes:
   tier1:
-    quorum: 1
+    max_diff_lines: 100
 path_rules:
   - glob: "**"
     risk_class: tier1
@@ -538,7 +538,7 @@ func TestRound4_133_PinRefusalNeverLeaksCurrentRevOrSHA(t *testing.T) {
 	_ = os.WriteFile(docPath, []byte(orig), 0o644)
 
 	polPath := filepath.Join(tmp, "policy.yaml")
-	_ = os.WriteFile(polPath, []byte("risk_classes:\n  t1:\n    quorum: 1\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: t1\n"), 0o644)
+	_ = os.WriteFile(polPath, []byte("risk_classes:\n  t1:\n    max_diff_lines: 100\npath_rules:\n  - glob: \"docs/**\"\n    risk_class: t1\n"), 0o644)
 
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")

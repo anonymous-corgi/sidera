@@ -2,26 +2,18 @@
 # Default-deny is enforced in Go on promotion_policy: guardian roots.
 # CRITICAL: projects/** on agentic-local contains live source-code repos (incl. sidera itself)
 # and is BOTH excluded via root exclude_paths AND explicitly protected here.
-rolling_window_days: 30
-objection_timeout_days: 14
 max_diff_lines_default: 250
 
 risk_classes:
   doc_update:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 250
     max_added_lines: 200
     max_removed_lines: 100
   skill_update:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 200
     max_added_lines: 150
     max_removed_lines: 80
   fact_fix:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 100
   delete:
     human_only: true

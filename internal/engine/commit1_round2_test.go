@@ -240,12 +240,10 @@ change_kind_floors:
 func TestIssue21And22_LockedCASForSupersedeRejectApprove(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 200
 `
 	eng, rootDir, _, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "note.md")
@@ -321,12 +319,10 @@ risk_classes:
 func TestIssue23_MalformedProposalQuarantinedAndOrphanedEvidenceWarned(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 200
 `
 	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "doc.md")
@@ -352,17 +348,6 @@ risk_classes:
 		t.Fatal(err)
 	}
 	pid := pResp.Proposal.ProposalID
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: pid,
-			Kind:       "verified",
-			RootConvID: "c1",
-			TaskID:     "t1",
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	// Corrupt the proposal Markdown file on disk (unquoted colon in signature + status: rejected).
 	propFile := filepath.Join(storeDir, "proposals", pid+".md")
@@ -371,30 +356,9 @@ risk_classes:
 		t.Fatal(err)
 	}
 
-	// Also add an orphaned evidence file for a non-existent proposal.
-	orphanDir := filepath.Join(storeDir, "evidence", "ghost-prop")
-	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+	// sync_proposals MUST quarantine pid as malformed_source!
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
 		t.Fatal(err)
-	}
-	orphanEv := "---\nproposal_id: ghost-prop\nkind: hit\npatch_rev: 1\nroot_conv_id: c9\ntask_id: t9\n---\norphan\n"
-	if err := os.WriteFile(filepath.Join(orphanDir, "c9--t9--rev1--hit.md"), []byte(orphanEv), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// sync_proposals MUST quarantine pid as malformed_source and surface orphaned evidence warning!
-	syncResp, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	syncWarnings, _ := syncResp.Meta["warnings"].([]string)
-	foundOrphanWarn := false
-	for _, w := range syncWarnings {
-		if strings.Contains(w, "ghost-prop") {
-			foundOrphanWarn = true
-		}
-	}
-	if !foundOrphanWarn {
-		t.Fatalf("expected orphaned evidence warning for ghost-prop, got warnings: %v", syncWarnings)
 	}
 
 	// Single approve on quarantined proposal MUST be refused without mutating target file.
@@ -415,12 +379,10 @@ risk_classes:
 func TestIssue24_SyncNeverLowersPatchRevAndWarnsSameRevDivergence(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 200
 `
 	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "a.md")
@@ -527,12 +489,10 @@ risk_classes:
 func TestIssue25_RationaleCannotEraseOrHijackPatch(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 200
 `
 	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "r.md")
@@ -592,12 +552,10 @@ risk_classes:
 func TestIssue26_DuplicateProposalIDHandledSafely(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 200
 `
 	eng, rootDir, storeDir, _ := setupRound2PolicyEnv(t, policy)
 	target := filepath.Join(rootDir, "dup.md")
@@ -722,19 +680,13 @@ diff --git a/b.md b/b.md
 func TestIssue29And39_HunklessDeleteLineCountAndMaxDiffLinesAboveDefault(t *testing.T) {
 	ctx := context.Background()
 	policy := `
-rolling_window_days: 30
 max_diff_lines_default: 200
 risk_classes:
   fact:
-    quorum: 1
-    require_verified: 0
+    max_diff_lines: 200
   role_strict:
-    quorum: 1
-    require_verified: 0
     max_removed_lines: 1
   big_skill:
-    quorum: 1
-    require_verified: 0
     max_diff_lines: 400
 path_rules:
   - glob: "ROLE.md"

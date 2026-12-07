@@ -296,7 +296,7 @@ func headerMatchesTarget(raw, gitPrefix, normTarget string) (display string, ok 
 // EffectiveChangeKind derives the actual file change kind ("add", "modify", or
 // "delete") from a parsed unified diff and validates that any explicitly declared
 // change_kind matches it (preventing a +++ /dev/null delete from masquerading as
-// a modify to bypass delete quorum floors).
+// a modify to bypass delete policy floors).
 func EffectiveChangeKind(pd *ParsedDiff, declared string) (string, error) {
 	decl := strings.ToLower(strings.TrimSpace(declared))
 	if pd == nil {

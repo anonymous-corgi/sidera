@@ -23,8 +23,6 @@ import (
 //     Maintenance Conversation Session (never blindly deletes or archives).
 //   - mode="propose": proposal-level 4-way admission (ADD, REINFORCE, SUPERSEDE,
 //     NOOP) with optional Markdown persistence in proposal_store.
-//   - mode="evidence": record independent per-session typed evidence (hit,
-//     verified, failed, objection) and write an immutable per-session .md file.
 func (e *CoreEngine) Reflect(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
@@ -36,14 +34,12 @@ func (e *CoreEngine) Reflect(ctx context.Context, req memory.ReflectRequest) (me
 		return e.reflectDiagnose(ctx, req)
 	case "propose":
 		return e.reflectPropose(ctx, req)
-	case "evidence":
-		return e.reflectEvidence(ctx, req)
 	case "feedback":
 		return e.reflectFeedback(ctx, req)
 	case "dismiss":
 		return e.reflectDismiss(ctx, req)
 	default:
-		return memory.ReflectResponse{}, fmt.Errorf("%w: unsupported reflect mode %q (expected diagnose, propose, evidence, feedback, or dismiss)", memory.ErrInvalidInput, req.Mode)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: unsupported reflect mode %q (expected diagnose, propose, feedback, or dismiss)", memory.ErrInvalidInput, req.Mode)
 	}
 }
 
@@ -836,7 +832,7 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 	// #138: Check guardian policy FIRST so if a path matches no path_rule or uses
 	// an unknown/migrated risk_class (blocking human approval too), we surface the
 	// real policy blocker instead of masking it behind author attribution!
-	pol, perr := LoadQuorumPolicy(root.AbsPath, root.PolicyFile)
+	pol, perr := LoadPolicy(root.AbsPath, root.PolicyFile)
 	if perr != nil {
 		p.AwaitingHuman = true
 		p.AwaitingHumanReason = "blocked by invalid guardian policy_file (human also blocked until fixed): " + perr.Error()
@@ -970,7 +966,7 @@ func (e *CoreEngine) findPendingProposalsDetailed(ctx context.Context, scopePref
 // Markdown mirror read-only (#106, #126) so diagnose surfaces lagging write-backs
 // without mutating disk.
 func (e *CoreEngine) findUnsyncedProposalWriteBacks(ctx context.Context) []string {
-	_, propDir, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return nil
 	}
@@ -1672,34 +1668,6 @@ func (e *CoreEngine) findSimilarProposals(ctx context.Context, targetPath, targe
 	return matches, rows.Err()
 }
 
-func validateEvidenceInput(in memory.EvidenceInput, defaultKind string) (memory.EvidenceInput, error) {
-	out := in
-	out.Kind = strings.ToLower(strings.TrimSpace(out.Kind))
-	if out.Kind == "" && defaultKind != "" {
-		out.Kind = defaultKind
-	}
-	validEvKinds := map[string]bool{"hit": true, "verified": true, "failed": true, "objection": true}
-	if !validEvKinds[out.Kind] {
-		return out, fmt.Errorf("%w: invalid evidence kind %q (expected hit, verified, failed, or objection)", memory.ErrInvalidInput, in.Kind)
-	}
-	out.RootConvID = strings.TrimSpace(out.RootConvID)
-	out.TaskID = strings.TrimSpace(out.TaskID)
-	if out.RootConvID == "" || out.TaskID == "" {
-		return out, fmt.Errorf("%w: root_conv_id and task_id are required for independent evidence", memory.ErrInvalidInput)
-	}
-	out.ObjectionType = strings.ToLower(strings.TrimSpace(out.ObjectionType))
-	if out.Kind == "objection" && out.ObjectionType != "" {
-		validObj := map[string]bool{"wrong": true, "narrower": true, "conflicts": true, "outdated": true}
-		if !validObj[out.ObjectionType] {
-			return out, fmt.Errorf("%w: invalid objection_type %q (expected wrong, narrower, conflicts, or outdated)", memory.ErrInvalidInput, in.ObjectionType)
-		}
-	}
-	if out.Kind != "objection" {
-		out.ObjectionType = ""
-	}
-	return out, nil
-}
-
 func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, actor string) (memory.ReflectResponse, error) {
 	validKinds := map[string]bool{
 		"promote_to_target": true,
@@ -1717,18 +1685,6 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	}
 	if strings.TrimSpace(d.Scope) == "" || strings.TrimSpace(d.TargetRef) == "" || strings.TrimSpace(d.Summary) == "" {
 		return memory.ReflectResponse{}, fmt.Errorf("%w: scope, target_ref, and summary are required for proposal", memory.ErrInvalidInput)
-	}
-
-	// #42: Validate attached evidence UP FRONT before creating the proposal
-	// (defaulting empty kind to "hit", matching REINFORCE) so invalid evidence
-	// never leaves behind a half-created proposal that retries duplicate.
-	var validatedEv *memory.EvidenceInput
-	if d.Evidence != nil {
-		v, verr := validateEvidenceInput(*d.Evidence, "hit")
-		if verr != nil {
-			return memory.ReflectResponse{}, fmt.Errorf("invalid attached evidence: %w", verr)
-		}
-		validatedEv = &v
 	}
 
 	if strings.TrimSpace(d.BaseSHA) != "" && !isValidSHA256Hex(d.BaseSHA) {
@@ -1806,7 +1762,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 			return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 		}
 		if targetRoot.PromotionPolicy == "guardian" || targetRoot.PolicyFile != "" {
-			pol, perr := LoadQuorumPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
+			pol, perr := LoadPolicy(targetRoot.AbsPath, targetRoot.PolicyFile)
 			if perr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", targetRoot.RootID, perr)
 			}
@@ -1829,7 +1785,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	} else {
 		// #31: Refuse ADD when proposals/<id>.md already exists on disk (e.g.
 		// written by another host sharing proposal_store).
-		if _, propDir, _, _, enabled, perr := e.resolveProposalStoreDirs(""); perr == nil && enabled {
+		if _, propDir, _, enabled, perr := e.resolveProposalStoreDirs(""); perr == nil && enabled {
 			dest := filepath.Join(propDir, sanitizeFilePart(id)+".md")
 			if _, serr := os.Stat(dest); serr == nil {
 				return memory.ReflectResponse{}, fmt.Errorf("%w: proposal %q already exists on disk (%s); use REINFORCE or SUPERSEDE", memory.ErrConflict, id, dest)
@@ -1920,44 +1876,20 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	if targetRoot != nil && targetRoot.PromotionPolicy == "guardian" && isAdapterDefaultActor(actor) {
 		resp.Meta["warning"] = fmt.Sprintf("proposal authored by adapter-default actor %q on guardian root %q will require human approval (governance.human_actors); pass an explicit worker identity (e.g. --actor worker-1 or sidera mcp --actor worker-1) so Guardian sessions can review and apply Tier-1 changes", defaultActor(actor), targetRoot.RootID)
 	}
-
-	// Optionally attach initial typed evidence if supplied in the draft.
-	if validatedEv != nil {
-		evIn := *validatedEv
-		evIn.ProposalID = id
-		if evIn.PatchRev <= 0 {
-			evIn.PatchRev = 1
-		}
-		if evIn.PatchSHA == "" && evIn.PatchRev == 1 {
-			evIn.PatchSHA = patchSHA
-		}
-		evResp, eerr := e.recordEvidenceLocked(ctx, evIn, actor)
-		if eerr != nil {
-			// #42: Proposal was already created; return it with meta.evidence_error
-			// instead of dropping the response and causing duplicate ADD retries.
-			resp.Meta["evidence_error"] = eerr.Error()
-			return resp, nil
-		}
-		resp.Evidence = evResp.Evidence
-		resp.EvidenceFile = evResp.EvidenceFile
-	}
 	return resp, nil
 }
 
 func (e *CoreEngine) proposeReinforce(ctx context.Context, d memory.ProposalDraft, actor string) (memory.ReflectResponse, error) {
 	targetID := strings.TrimSpace(d.TargetProposalID)
-	if targetID == "" && d.Evidence != nil {
-		targetID = strings.TrimSpace(d.Evidence.ProposalID)
-	}
 	if targetID == "" {
-		return memory.ReflectResponse{}, fmt.Errorf("target_proposal_id is required for proposal REINFORCE")
+		return memory.ReflectResponse{}, fmt.Errorf("%w: target_proposal_id is required for proposal REINFORCE", memory.ErrInvalidInput)
 	}
-	if d.Evidence == nil {
-		return memory.ReflectResponse{}, fmt.Errorf("evidence (root_conv_id, task_id, kind) is required to REINFORCE proposal %q", targetID)
+	noteText := strings.TrimSpace(d.Rationale)
+	if noteText == "" {
+		noteText = strings.TrimSpace(d.Summary)
 	}
-	evIn, verr := validateEvidenceInput(*d.Evidence, "hit")
-	if verr != nil {
-		return memory.ReflectResponse{}, verr
+	if noteText == "" && len(d.EvidenceIDs) == 0 {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: rationale, summary, or evidence_ids is required to REINFORCE proposal %q", memory.ErrInvalidInput, targetID)
 	}
 
 	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
@@ -1966,7 +1898,6 @@ func (e *CoreEngine) proposeReinforce(ctx context.Context, d memory.ProposalDraf
 	}
 	defer func() { _ = unlock() }()
 
-	// #31: Sync this proposal from Markdown before reading patch_rev / patch_sha.
 	if err := e.syncSingleProposalFromDisk(ctx, targetID); err != nil {
 		return memory.ReflectResponse{}, err
 	}
@@ -1975,34 +1906,56 @@ func (e *CoreEngine) proposeReinforce(ctx context.Context, d memory.ProposalDraf
 	if err != nil {
 		return memory.ReflectResponse{}, err
 	}
-	evIn.ProposalID = prop.ProposalID
-	if evIn.PatchRev <= 0 {
-		evIn.PatchRev = prop.PatchRev
+	if prop.Status != "pending" && prop.Status != "contested" {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: cannot REINFORCE proposal %q in status %q (expected pending or contested)", memory.ErrConflict, targetID, prop.Status)
 	}
-	evResp, err := e.recordEvidenceLocked(ctx, evIn, actor)
+
+	nowStr := e.nowRFC3339()
+	disc := append([]memory.DiscussionNote(nil), prop.Discussion...)
+	if noteText != "" {
+		disc = append(disc, memory.DiscussionNote{
+			Timestamp: nowStr,
+			Actor:     defaultActor(actor),
+			Body:      "REINFORCE: " + noteText,
+		})
+	}
+	evIDs := unionFoldedStrings(prop.EvidenceIDs, d.EvidenceIDs)
+	updatedProp := prop
+	updatedProp.Discussion = disc
+	updatedProp.EvidenceIDs = evIDs
+
+	if _, err := e.writeProposalMarkdown(updatedProp); err != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("write reinforced proposal markdown: %w", err)
+	}
+	if _, err := e.handles.RW.ExecContext(ctx, `
+		UPDATE proposals
+		SET discussion_json = ?, evidence_ids_json = ?
+		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested')`,
+		marshalJSONString(disc, "[]"), marshalJSONString(evIDs, "[]"), targetID, prop.PatchRev,
+	); err != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("reinforce proposal: %w", err)
+	}
+	_ = e.logAudit(ctx, e.handles.RW, "proposal.reinforce", "proposal", targetID, actor, nil, map[string]any{
+		"note":         noteText,
+		"evidence_ids": d.EvidenceIDs,
+	})
+	updated, err := e.getProposalByID(ctx, targetID)
 	if err != nil {
 		return memory.ReflectResponse{}, err
 	}
-	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
-	evResp.Mode = "propose"
-	evResp.Action = "REINFORCE"
-	evResp.Proposal = &updated
-	evResp.Meta = e.attachConfigMeta(evResp.Meta)
-	return evResp, nil
+	return memory.ReflectResponse{
+		Mode:     "propose",
+		Status:   "applied",
+		Action:   "REINFORCE",
+		Proposal: &updated,
+		Meta:     e.attachConfigMeta(nil),
+	}, nil
 }
 
 func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraft, actor string) (memory.ReflectResponse, error) {
 	targetID := strings.TrimSpace(d.TargetProposalID)
 	if targetID == "" {
-		return memory.ReflectResponse{}, fmt.Errorf("target_proposal_id is required for proposal SUPERSEDE")
-	}
-	var validatedEv *memory.EvidenceInput
-	if d.Evidence != nil {
-		v, verr := validateEvidenceInput(*d.Evidence, "hit")
-		if verr != nil {
-			return memory.ReflectResponse{}, fmt.Errorf("invalid attached evidence: %w", verr)
-		}
-		validatedEv = &v
+		return memory.ReflectResponse{}, fmt.Errorf("%w: target_proposal_id is required for proposal SUPERSEDE", memory.ErrInvalidInput)
 	}
 
 	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
@@ -2131,7 +2084,7 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 			return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 		}
 		if r.PromotionPolicy == "guardian" || r.PolicyFile != "" {
-			pol, perr := LoadQuorumPolicy(r.AbsPath, r.PolicyFile)
+			pol, perr := LoadPolicy(r.AbsPath, r.PolicyFile)
 			if perr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", r.RootID, perr)
 			}
@@ -2217,179 +2170,7 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 			resp.Meta["warning"] = fmt.Sprintf("proposal revised by adapter-default actor %q on guardian root %q will require human approval (governance.human_actors); pass an explicit worker identity (e.g. --actor worker-1 or sidera mcp --actor worker-1)", defaultActor(actor), r.RootID)
 		}
 	}
-	if validatedEv != nil {
-		evIn := *validatedEv
-		evIn.ProposalID = targetID
-		evIn.PatchRev = newRev
-		evIn.PatchSHA = patchSHA
-		evResp, eerr := e.recordEvidenceLocked(ctx, evIn, actor)
-		if eerr != nil {
-			resp.Meta["evidence_error"] = eerr.Error()
-			return resp, nil
-		}
-		resp.Evidence = evResp.Evidence
-		resp.EvidenceFile = evResp.EvidenceFile
-	}
 	return resp, nil
-}
-
-// ---------------------------------------------------------------------------
-// S2: Typed Independent Evidence Recording
-// ---------------------------------------------------------------------------
-
-func (e *CoreEngine) reflectEvidence(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
-	if req.Evidence == nil {
-		return memory.ReflectResponse{}, fmt.Errorf("evidence is required for mode=evidence")
-	}
-	return e.recordEvidence(ctx, *req.Evidence, req.Actor)
-}
-
-func (e *CoreEngine) recordEvidence(ctx context.Context, in memory.EvidenceInput, actor string) (memory.ReflectResponse, error) {
-	if strings.TrimSpace(in.ProposalID) == "" {
-		return memory.ReflectResponse{}, fmt.Errorf("proposal_id is required for evidence")
-	}
-	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
-	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("acquire evidence lock: %w", err)
-	}
-	defer func() { _ = unlock() }()
-
-	// #31: Sync target proposal from Markdown before defaulting patch_rev / patch_sha.
-	if err := e.syncSingleProposalFromDisk(ctx, in.ProposalID); err != nil {
-		return memory.ReflectResponse{}, err
-	}
-	return e.recordEvidenceLocked(ctx, in, actor)
-}
-
-func (e *CoreEngine) recordEvidenceLocked(ctx context.Context, in memory.EvidenceInput, actor string) (memory.ReflectResponse, error) {
-	if strings.TrimSpace(in.ProposalID) == "" {
-		return memory.ReflectResponse{}, fmt.Errorf("proposal_id is required for evidence")
-	}
-	v, err := validateEvidenceInput(in, "")
-	if err != nil {
-		return memory.ReflectResponse{}, err
-	}
-	kind := v.Kind
-	objType := v.ObjectionType
-
-	prop, err := e.getProposalByID(ctx, in.ProposalID)
-	if err != nil {
-		return memory.ReflectResponse{}, err
-	}
-
-	patchRev := in.PatchRev
-	if patchRev <= 0 {
-		patchRev = prop.PatchRev
-	}
-	patchSHA := strings.TrimSpace(in.PatchSHA)
-	if patchSHA == "" && patchRev == prop.PatchRev {
-		patchSHA = strings.TrimSpace(prop.PatchSHA)
-		if patchSHA == "" {
-			if rawPatch, ok := stringField(prop.Payload, "patch"); ok {
-				patchSHA = canonicalPatchSHA(rawPatch)
-			}
-		}
-	}
-
-	nowStr := e.nowRFC3339()
-	ev := memory.ProposalEvidence{
-		EvidenceID:    e.newID("evi"),
-		ProposalID:    prop.ProposalID,
-		Kind:          kind,
-		PatchRev:      patchRev,
-		PatchSHA:      patchSHA,
-		RootConvID:    v.RootConvID,
-		TaskID:        v.TaskID,
-		TaskType:      strings.TrimSpace(in.TaskType),
-		Identity:      strings.TrimSpace(in.Identity),
-		ObjectionType: objType,
-		Note:          strings.TrimSpace(in.Note),
-		CreatedAt:     nowStr,
-	}
-
-	// Compute deterministic Markdown destination path before opening the DB tx
-	// so the immediate DB transaction atomically claims the unique slot BEFORE
-	// writing to disk (eliminating the file-before-DB TOCTOU race).
-	plannedMDFile, mdEnabled, err := e.evidenceMarkdownPath(ev)
-	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("resolve evidence markdown path: %w", err)
-	}
-	ev.SourceFile = plannedMDFile
-
-	tx, err := e.handles.RW.BeginTx(ctx, nil)
-	if err != nil {
-		return memory.ReflectResponse{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO proposal_evidence (
-			evidence_id, proposal_id, kind, patch_rev, patch_sha, root_conv_id, task_id,
-			task_type, identity, objection_type, note, source_file, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(proposal_id, patch_rev, root_conv_id, task_id, kind) DO NOTHING`,
-		ev.EvidenceID, ev.ProposalID, ev.Kind, ev.PatchRev, ev.PatchSHA, ev.RootConvID, ev.TaskID,
-		ev.TaskType, ev.Identity, ev.ObjectionType, ev.Note, ev.SourceFile, ev.CreatedAt,
-	)
-	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("insert proposal_evidence: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		var existingID string
-		_ = tx.QueryRowContext(ctx, `
-			SELECT evidence_id FROM proposal_evidence
-			WHERE proposal_id = ? AND patch_rev = ? AND root_conv_id = ? AND task_id = ? AND kind = ?`,
-			ev.ProposalID, ev.PatchRev, ev.RootConvID, ev.TaskID, ev.Kind,
-		).Scan(&existingID)
-		return memory.ReflectResponse{
-			Mode:   "evidence",
-			Status: "duplicate",
-			Action: strings.ToUpper(kind),
-			Meta: e.attachConfigMeta(map[string]any{
-				"existing_evidence_id": existingID,
-				"hint":                 "Independent evidence already recorded for this (proposal_id, patch_rev, root_conv_id, task_id, kind).",
-			}),
-		}, nil
-	}
-
-	if _, err := tx.ExecContext(ctx, `UPDATE proposals SET last_evidence_at = ? WHERE proposal_id = ?`, nowStr, prop.ProposalID); err != nil {
-		return memory.ReflectResponse{}, err
-	}
-
-	if err := e.logAudit(ctx, tx, "evidence.add", "proposal", prop.ProposalID, actor, nil, map[string]any{
-		"evidence_id":    ev.EvidenceID,
-		"kind":           ev.Kind,
-		"patch_rev":      ev.PatchRev,
-		"patch_sha":      ev.PatchSHA,
-		"root_conv_id":   ev.RootConvID,
-		"task_id":        ev.TaskID,
-		"objection_type": ev.ObjectionType,
-	}); err != nil {
-		return memory.ReflectResponse{}, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return memory.ReflectResponse{}, err
-	}
-
-	var mdFile string
-	if mdEnabled {
-		mdFile, err = e.writeEvidenceMarkdown(ev, in.CounterPatch)
-		if err != nil {
-			// Roll back DB evidence row if Markdown source-of-truth write failed.
-			_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM proposal_evidence WHERE evidence_id = ?`, ev.EvidenceID)
-			return memory.ReflectResponse{}, fmt.Errorf("write evidence markdown: %w", err)
-		}
-	}
-
-	return memory.ReflectResponse{
-		Mode:         "evidence",
-		Status:       "applied",
-		Action:       strings.ToUpper(kind),
-		Evidence:     &ev,
-		EvidenceFile: mdFile,
-		Meta:         e.attachConfigMeta(nil),
-	}, nil
 }
 
 func (e *CoreEngine) getProposalByID(ctx context.Context, proposalID string) (memory.Proposal, error) {

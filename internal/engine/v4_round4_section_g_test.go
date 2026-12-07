@@ -257,9 +257,8 @@ func TestRound4_93_RejectCaseInsensitiveDuplicateChangeKindFloors(t *testing.T) 
 	polPath := filepath.Join(tmp, "dup-policy.yaml")
 	pol := `risk_classes:
   doc_update:
-    quorum: 1
+    max_diff_lines: 100
   delete:
-    quorum: 4
     human_only: true
 change_kind_floors:
   Delete: delete
@@ -268,7 +267,7 @@ change_kind_floors:
 	if err := os.WriteFile(polPath, []byte(pol), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := engine.LoadQuorumPolicy(tmp, polPath)
+	_, err := engine.LoadPolicy(tmp, polPath)
 	if err == nil || !errors.Is(err, memory.ErrInvalidInput) {
 		t.Fatalf("#93: expected ErrInvalidInput for case-variant duplicate change_kind_floors, got %v", err)
 	}

@@ -16,7 +16,7 @@ Follow progressive disclosure:
 2. Call sidera_recall (L1/L2) to retrieve ranked memories, matching skills/docs, and external/task tables in one shot (supports explain=true, skip_telemetry=true).
 3. Call sidera_record to store lessons/facts using 4-way admission (ADD, REINFORCE, SUPERSEDE, NOOP), override feedback, pin/unpin, or archive/restore.
 4. Call sidera_discover to presaturate workspaces, index new files, check drift (including untracked files and manifest.json), sync Markdown proposal_store files into local SQLite, recompute links/families, or register external/self-managed task tables.
-5. Call sidera_reflect to pull read-only Maintenance diagnostics (mode="diagnose"), manage proposal-level 4-way admission (mode="propose"), record independent typed session evidence (mode="evidence"), or report target usage/accuracy feedback (mode="feedback").
+5. Call sidera_reflect to pull read-only Maintenance diagnostics (mode="diagnose"), manage proposal-level 4-way admission (mode="propose"), or report target usage/accuracy feedback (mode="feedback").
 6. sidera_resolve executes governed single-proposal transitions for Human operators or Guardian maintenance agent sessions (promotion_policy="guardian"). Also supports one-step rollback via decision="revert".`
 
 // Options configures the thin MCP server adapter.
@@ -85,7 +85,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_catalog",
-		Description: "Read Sidera's L0 knowledge atlas (scopes, scan/write roots, indexed targets, registered external/task tables, pending proposals) or inspect views: roots, targets, sources, proposals, evidence, audit.",
+		Description: "Read Sidera's L0 knowledge atlas (scopes, scan/write roots, indexed targets, registered external/task tables, pending proposals) or inspect views: roots, targets, sources, proposals, audit.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.CatalogRequest) (*mcp.CallToolResult, memory.CatalogResponse, error) {
 		out, err := eng.Catalog(ctx, in)
 		return nil, out, err
@@ -126,7 +126,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_discover",
-		Description: "Map the host environment: register scan/write roots, presaturate directories, upsert targets, recompute links/families, check drift (with untracked files & manifest.json), sync Markdown proposals/evidence, or register external/self-managed tables.",
+		Description: "Map the host environment: register scan/write roots, presaturate directories, upsert targets, recompute links/families, check drift (with untracked files & manifest.json), sync Markdown proposals, or register external/self-managed tables.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.DiscoverRequest) (*mcp.CallToolResult, memory.DiscoverResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.DiscoverResponse{}, err
@@ -145,7 +145,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_reflect",
-		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), independent typed session evidence (mode=evidence), or target usage/accuracy feedback (mode=feedback: adopted|verified|misleading).",
+		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), or target usage/accuracy feedback (mode=feedback: adopted|verified|misleading).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ReflectRequest) (*mcp.CallToolResult, memory.ReflectResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.ReflectResponse{}, err

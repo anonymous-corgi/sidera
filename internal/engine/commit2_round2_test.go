@@ -127,21 +127,20 @@ risk_classes:
 		t.Fatalf("expected rev 2 from A, got %d", supA.Proposal.PatchRev)
 	}
 
-	// #31: Host B (stale DB at rev 1) records evidence WITHOUT PatchRev -> MUST sync disk first and file under rev 2 + rev 2's PatchSHA!
-	evB, err := engB.Reflect(ctx, memory.ReflectRequest{
-		Mode: "evidence",
-		Evidence: &memory.EvidenceInput{
-			ProposalID: "P-shared",
-			Kind:       "verified",
-			RootConvID: "conv-b",
-			TaskID:     "task-b",
+	// #31: Host B (stale DB at rev 1) reinforces -> MUST sync disk first and stay at rev 2 + rev 2's PatchSHA!
+	reinfB, err := engB.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose",
+		Proposal: &memory.ProposalDraft{
+			Decision:         "REINFORCE",
+			TargetProposalID: "P-shared",
+			Rationale:        "confirmed on host B",
 		},
 	})
 	if err != nil {
-		t.Fatalf("host B evidence: %v", err)
+		t.Fatalf("host B reinforce: %v", err)
 	}
-	if evB.Evidence.PatchRev != 2 || evB.Evidence.PatchSHA != supA.Proposal.PatchSHA {
-		t.Fatalf("expected evidence on rev 2 with patch_sha %q, got rev=%d sha=%q", supA.Proposal.PatchSHA, evB.Evidence.PatchRev, evB.Evidence.PatchSHA)
+	if reinfB.Proposal == nil || reinfB.Proposal.PatchRev != 2 || reinfB.Proposal.PatchSHA != supA.Proposal.PatchSHA {
+		t.Fatalf("expected reinforce on rev 2 with patch_sha %q, got %+v", supA.Proposal.PatchSHA, reinfB.Proposal)
 	}
 
 	// #31: Host B (now at rev 2, let's have A supersede to rev 3? No, test B SUPERSEDE from stale rev 1 using a 3rd host C!).
@@ -391,37 +390,13 @@ risk_classes:
 			BaseSHA:   sha256Str([]byte("eng1\neng2\n")),
 			Summary:   "clean path test",
 			Patch:     "--- a/roles/eng/ROLE.md\n+++ b/roles/eng/ROLE.md\n@@ -1,2 +1,2 @@\n eng1\n-eng2\n+eng2-v1\n",
-			// #42: Omitted Kind defaults to "hit" on ADD too!
-			Evidence: &memory.EvidenceInput{RootConvID: "c1", TaskID: "t1"},
 		},
 	})
 	if err != nil {
-		t.Fatalf("propose with unclean path & default ev kind: %v", err)
+		t.Fatalf("propose with unclean path: %v", err)
 	}
 	if p1.Proposal.TargetPath != "roles/eng/ROLE.md" || p1.Proposal.TargetRef != "kb:roles/eng/ROLE.md" {
 		t.Fatalf("expected canonical target_path/target_ref, got %q / %q", p1.Proposal.TargetPath, p1.Proposal.TargetRef)
-	}
-	if p1.Evidence == nil || p1.Evidence.Kind != "hit" {
-		t.Fatalf("expected nested ADD evidence to default kind=hit, got %+v", p1.Evidence)
-	}
-
-	// #42: Invalid nested evidence (missing task_id) MUST fail BEFORE creating proposal!
-	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
-		Mode: "propose",
-		Proposal: &memory.ProposalDraft{
-			ProposalID: "P-must-not-exist",
-			Decision:   "ADD",
-			Kind:       "file_patch",
-			RiskClass:  "fact",
-			TargetRef:  "kb:roles/eng/ROLE.md",
-			Summary:    "bad nested evidence",
-			Evidence:   &memory.EvidenceInput{RootConvID: "c-only"},
-		},
-	}); err == nil {
-		t.Fatalf("expected error on invalid nested evidence")
-	}
-	if _, err := os.Stat(filepath.Join(storeDir, "proposals", "P-must-not-exist.md")); !os.IsNotExist(err) {
-		t.Fatalf("invalid nested evidence must not create proposal file on disk")
 	}
 
 	// #43: Unknown root_id rejected at proposeAdd!

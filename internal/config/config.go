@@ -136,8 +136,6 @@ func (l *LifecycleConfig) UnmarshalYAML(value *yaml.Node) error {
 			if err := vNode.Decode(&out.OverrideSuspectThresh); err != nil {
 				return err
 			}
-		case "quorum_live_apply":
-			errs = append(errs, fmt.Sprintf("  line %d: field quorum_live_apply has been removed (Quorum settlement was retired); remove it from memory.yaml and use guardian_live_apply", kNode.Line))
 		case "guardian_live_apply":
 			if err := vNode.Decode(&out.GuardianLiveApply); err != nil {
 				return err
@@ -154,12 +152,11 @@ func (l *LifecycleConfig) UnmarshalYAML(value *yaml.Node) error {
 }
 
 // ProposalStoreConfig optionally designates a Markdown directory (e.g. on a
-// synced or shared volume) as the source of truth for proposals, per-session
-// evidence files, and pre-write snapshots, keeping local SQLite rebuildable.
+// synced or shared volume) as the source of truth for proposals and pre-write
+// snapshots, keeping local SQLite rebuildable.
 type ProposalStoreConfig struct {
 	Dir             string `yaml:"dir,omitempty"`
 	ProposalsSubdir string `yaml:"proposals_subdir,omitempty"` // default: "proposals"
-	EvidenceSubdir  string `yaml:"evidence_subdir,omitempty"`  // default: "evidence"
 	SnapshotsSubdir string `yaml:"snapshots_subdir,omitempty"` // default: "snapshots"
 	ManifestPath    string `yaml:"manifest_path,omitempty"`    // optional default manifest.json output
 }
@@ -228,7 +225,6 @@ func Default() Config {
 		},
 		ProposalStore: ProposalStoreConfig{
 			ProposalsSubdir: "proposals",
-			EvidenceSubdir:  "evidence",
 			SnapshotsSubdir: "snapshots",
 		},
 		ScanRoots:       []RootConfig{},
@@ -311,9 +307,6 @@ func (c Config) Validate() error {
 	}
 	for _, r := range append(append([]RootConfig{}, c.ScanRoots...), c.WriteRoots...) {
 		p := strings.ToLower(strings.TrimSpace(r.PromotionPolicy))
-		if p == "quorum" {
-			return fmt.Errorf("%w: %spromotion_policy \"quorum\" on root %q has been retired; explicitly choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput, srcPrefix, r.ID)
-		}
 		if p != "" && !validPolicies[p] {
 			return fmt.Errorf("%w: %sinvalid promotion_policy %q on root %q (expected guardian, human_review, pr_only, read_only, or auto)", memory.ErrInvalidInput, srcPrefix, r.PromotionPolicy, r.ID)
 		}
@@ -428,9 +421,6 @@ func normalize(cfg *Config) {
 	}
 	if cfg.ProposalStore.ProposalsSubdir == "" {
 		cfg.ProposalStore.ProposalsSubdir = def.ProposalStore.ProposalsSubdir
-	}
-	if cfg.ProposalStore.EvidenceSubdir == "" {
-		cfg.ProposalStore.EvidenceSubdir = def.ProposalStore.EvidenceSubdir
 	}
 	if cfg.ProposalStore.SnapshotsSubdir == "" {
 		cfg.ProposalStore.SnapshotsSubdir = def.ProposalStore.SnapshotsSubdir

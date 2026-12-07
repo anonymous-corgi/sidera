@@ -34,7 +34,6 @@ func TestRound5_155b_161_HumanReviewAndGuardianRevertAndMaintenanceHuman(t *test
 	_ = os.WriteFile(policyPath, []byte(`
 risk_classes:
   doc_update:
-    quorum: 1
     max_diff_lines: 50
   policy_rule:
     human_only: true
@@ -603,7 +602,6 @@ func TestRound5_160_LeftoverMirrorBlockedInDryRunAndWorklist(t *testing.T) {
 	_ = os.WriteFile(policyPath, []byte(`
 risk_classes:
   doc_update:
-    quorum: 1
     max_diff_lines: 50
 path_rules:
   - glob: "docs/**"
@@ -739,7 +737,6 @@ func TestRound5_161_FuzzyRequiresExpectedPostSHAAndBlocksInterleavedEdit(t *test
 	_ = os.WriteFile(policyPath, []byte(`
 risk_classes:
   doc_update:
-    quorum: 1
     max_diff_lines: 50
 path_rules:
   - glob: "docs/**"

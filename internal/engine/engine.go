@@ -159,7 +159,7 @@ func (e *CoreEngine) ValidateRootPolicies(ctx context.Context) []string {
 		if strings.TrimSpace(r.PolicyFile) == "" {
 			continue
 		}
-		if _, perr := LoadQuorumPolicy(r.AbsPath, r.PolicyFile); perr != nil {
+		if _, perr := LoadPolicy(r.AbsPath, r.PolicyFile); perr != nil {
 			errs = append(errs, fmt.Sprintf("root %q policy_file %q: %v", r.RootID, r.PolicyFile, perr))
 		}
 	}
@@ -185,21 +185,6 @@ func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
 	}
 	if hasHumanGated && len(e.cfg.Governance.HumanActors) == 0 {
 		warnings = append(warnings, "guardian, human_review, or pr_only root configured without governance.human_actors; human_review/pr_only approvals, Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
-	}
-	if e.handles != nil {
-		if rows, err := e.handles.RO.QueryContext(ctx, `SELECT root_id FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'quorum' ORDER BY root_id ASC`); err == nil {
-			var legacyQuorum []string
-			for rows.Next() {
-				var rid string
-				if rows.Scan(&rid) == nil && rid != "" {
-					legacyQuorum = append(legacyQuorum, rid)
-				}
-			}
-			rows.Close()
-			if len(legacyQuorum) > 0 {
-				warnings = append(warnings, fmt.Sprintf("active root(s) [%s] still use retired promotion_policy \"quorum\" (no longer supported); update them in memory.yaml to guardian, human_review, pr_only, read_only, or auto", strings.Join(legacyQuorum, ", ")))
-			}
-		}
 	}
 	if dualWarn := e.dualCurationOverlayWarning(); dualWarn != "" {
 		warnings = append(warnings, dualWarn)
@@ -358,9 +343,6 @@ func (e *CoreEngine) verifyConfigSynced(ctx context.Context) error {
 			} else {
 				policy = "human_review"
 			}
-		}
-		if strings.EqualFold(strings.TrimSpace(policy), "quorum") {
-			return "", fmt.Errorf("%w: promotion_policy \"quorum\" has been retired; choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput)
 		}
 		if !validPolicies[policy] {
 			return "", fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, policy)
