@@ -112,6 +112,16 @@ func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Han
 // OpenReadOnly opens an existing, already-migrated SQLite database strictly
 // read-only (mode=ro, PRAGMA query_only=ON) without creating parent
 // directories, database files, migration lockfiles, or running migrations.
+// OpenReadOnly opens an existing, already-migrated SQLite database in read-only
+// mode (mode=ro&query_only=ON) without creating the database file, running
+// migrations, or taking any logical write locks.
+//
+// Filesystem side-effect note (Arch P3b): Because Sidera uses SQLite WAL mode
+// and intentionally opens without immutable=1 (so live concurrent writers are
+// respected), SQLite itself may create or map empty -wal and -shm coordination
+// sidecar files in the database directory when opening a cleanly closed WAL DB.
+// Zero logical database rows, audit_events, Markdown files, or Sidera .lock
+// files are written.
 // Returns Handles with RW == nil.
 func OpenReadOnly(ctx context.Context, dbPath string, opts OpenOptions) (*Handles, error) {
 	absPath, err := filepath.Abs(dbPath)

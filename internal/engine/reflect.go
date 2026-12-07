@@ -1705,7 +1705,27 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	if d.Kind == "file_patch" || d.Kind == "promote_to_target" {
 		rootID, rel, hasRoot := splitTargetRef(memory.Proposal{TargetRef: d.TargetRef})
 		if !hasRoot {
-			return memory.ReflectResponse{}, fmt.Errorf("%w: target_ref for %q must be '<root_id>:<rel_path>' (got %q); register a root or specify -c memory.yaml", memory.ErrInvalidInput, d.Kind, d.TargetRef)
+			var writableIDs []string
+			if wRows, werr := e.handles.RO.QueryContext(ctx, `
+				SELECT root_id FROM knowledge_roots
+				WHERE status = 'active'
+				  AND access_mode IN ('write_target', 'read_write')
+				  AND promotion_policy IN ('guardian', 'human_review', 'pr_only', 'auto')
+				ORDER BY root_id ASC`); werr == nil {
+				for wRows.Next() {
+					var id string
+					if wRows.Scan(&id) == nil && id != "" {
+						writableIDs = append(writableIDs, id)
+					}
+				}
+				wRows.Close()
+			}
+			if len(writableIDs) > 1 {
+				return memory.ReflectResponse{}, fmt.Errorf("%w: target_ref for %q is ambiguous (%q omits root_id while multiple writable roots [%s] exist); specify explicit --target-ref '<root_id>:<rel_path>'",
+					memory.ErrInvalidInput, d.Kind, d.TargetRef, strings.Join(writableIDs, ", "))
+			}
+			return memory.ReflectResponse{}, fmt.Errorf("%w: target_ref for %q must be '<root_id>:<rel_path>' (got %q); no active writable root is registered (register a writable root or specify -c memory.yaml)",
+				memory.ErrInvalidInput, d.Kind, d.TargetRef)
 		}
 		r, rerr := e.getRootByID(ctx, rootID)
 		if rerr != nil {

@@ -1554,7 +1554,8 @@ path_rules:
 	}
 
 	// --- Part B: Guardian guard matrix ---
-	// 1. Default-deny unmatched path: refused up front at Reflect(propose) AND at Resolve if dropped via Markdown.
+	// 1. Default-deny unmatched path (#179/#188): declare a valid risk_class ("small_doc")
+	//    so the test genuinely exercises default-deny (fails if default-deny is switched off).
 	unmatchedPatch := "--- a/unmatched/secret.md\n+++ b/unmatched/secret.md\n@@ -1,2 +1,3 @@\n # Unmatched\n line 1\n+line 2\n"
 	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose", Actor: "worker-1",
@@ -1562,16 +1563,17 @@ path_rules:
 			ProposalID: "P-UNMATCHED",
 			Kind:       "file_patch",
 			ChangeKind: "modify",
+			RiskClass:  "small_doc",
 			Scope:      "unmatched",
 			TargetRef:  "ws:unmatched/secret.md",
 			Summary:    "Edit unmatched path",
 			BaseSHA:    shaHex("# Unmatched\nline 1\n"),
 			Patch:      unmatchedPatch,
 		},
-	}); !errors.Is(err, memory.ErrForbidden) {
-		t.Fatalf("#179: expected default-deny ErrForbidden at propose for unmatched path, got %v", err)
+	}); !errors.Is(err, memory.ErrForbidden) || !strings.Contains(err.Error(), "default-deny policy") {
+		t.Fatalf("#179/#188: expected default-deny ErrForbidden at propose for unmatched path, got %v", err)
 	}
-	unmatchedMD := "---\nproposal_id: P-UNMATCHED-DISK\nkind: file_patch\nchange_kind: modify\nstatus: pending\nscope: unmatched\ntarget_ref: ws:unmatched/secret.md\ntarget_path: unmatched/secret.md\nbase_sha: " + shaHex("# Unmatched\nline 1\n") + "\npatch_rev: 1\ncreated_by: worker-1\n---\n\n## Summary\nUnmatched disk drop\n\n## Patch\n```diff\n" + unmatchedPatch + "```\n"
+	unmatchedMD := "---\nproposal_id: P-UNMATCHED-DISK\nkind: file_patch\nchange_kind: modify\nrisk_class: small_doc\nstatus: pending\nscope: unmatched\ntarget_ref: ws:unmatched/secret.md\ntarget_path: unmatched/secret.md\nbase_sha: " + shaHex("# Unmatched\nline 1\n") + "\npatch_rev: 1\ncreated_by: worker-1\n---\n\n## Summary\nUnmatched disk drop\n\n## Patch\n```diff\n" + unmatchedPatch + "```\n"
 	_ = os.WriteFile(filepath.Join(storeDir, "proposals", "P-UNMATCHED-DISK.md"), []byte(unmatchedMD), 0o644)
 	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
@@ -1589,8 +1591,8 @@ path_rules:
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: "P-UNMATCHED-DISK", Decision: "approve", ApplyWrite: true,
 		ExpectedPatchRev: 1, ExpectedPatchSHA: unmSHA, Actor: "guardian-agent",
-	}); !errors.Is(err, memory.ErrForbidden) {
-		t.Fatalf("#179: expected default-deny ErrForbidden at Resolve for unmatched disk proposal, got %v", err)
+	}); !errors.Is(err, memory.ErrForbidden) || !strings.Contains(err.Error(), "default-deny policy") {
+		t.Fatalf("#179/#188: expected default-deny ErrForbidden at Resolve for unmatched disk proposal, got %v", err)
 	}
 
 	// 2. --rev required on guardian root
@@ -1664,23 +1666,54 @@ path_rules:
 		t.Fatalf("#179: expected max_added_lines refusal, got %v", err)
 	}
 
-	// 5. approved pin invalidation on body edit on disk
+	// 5. approved pin invalidation on body edit (#179/#188):
+	//    (a) Syncing a tampered P-GOOD.md clears status=approved and approved_patch_* pins;
+	//    (b) Passing the NEW tampered body's patch_sha directly against an approved DB row
+	//        (SkipSync=true) reaches the approval-pin check and refuses with "prior approval"!
 	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: false,
 		ExpectedPatchRev: 1, ExpectedPatchSHA: pGood.Proposal.PatchSHA, Actor: "guardian-agent",
 	}); err != nil || res.Status != "approved" {
 		t.Fatalf("#179: expected approve without apply-write to succeed, got err=%v res=%+v", err, res)
 	}
-	// Mutate the patch body in P-GOOD.md on disk (same rev=1, altered line) -> sync clears approval / pin invalidates!
 	goodMDPath := filepath.Join(storeDir, "proposals", "P-GOOD.md")
 	rawGoodMD, _ := os.ReadFile(goodMDPath)
+	tamperedPatch := "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line 1\n+line 2 tampered\n"
+	tamperedSHA := shaHex(tamperedPatch)
+	// (b) Tamper payload_json in DB while status stays 'approved' and pass NEW body's patch_sha:
+	rawDB179, err := sql.Open("sqlite", cfg.Database.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var origPayloadJSON string
+	if err := rawDB179.QueryRow(`SELECT payload_json FROM proposals WHERE proposal_id = 'P-GOOD'`).Scan(&origPayloadJSON); err != nil {
+		t.Fatal(err)
+	}
+	tamperedPayloadJSON := strings.Replace(origPayloadJSON, "+line 2", "+line 2 tampered", 1)
+	if _, err := rawDB179.Exec(`UPDATE proposals SET payload_json = ?, patch_sha = ? WHERE proposal_id = 'P-GOOD'`, tamperedPayloadJSON, tamperedSHA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: true, SkipSync: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: tamperedSHA, Actor: "guardian-agent",
+	}); !errors.Is(err, memory.ErrConflict) || !strings.Contains(err.Error(), "prior approval") {
+		t.Fatalf("#179/#188: expected prior approval pin ErrConflict (not patch_sha mismatch) when passing new body's sha, got %v", err)
+	}
+	// Restore DB row back to approved original, then test (a) disk tamper demotion on sync.
+	if _, err := rawDB179.Exec(`UPDATE proposals SET payload_json = ?, patch_sha = ? WHERE proposal_id = 'P-GOOD'`, origPayloadJSON, pGood.Proposal.PatchSHA); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB179.Close()
 	tamperedMD := strings.Replace(string(rawGoodMD), "+line 2", "+line 2 tampered", 1)
 	_ = os.WriteFile(goodMDPath, []byte(tamperedMD), 0o644)
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: "P-GOOD", Decision: "approve", ApplyWrite: true,
-		ExpectedPatchRev: 1, ExpectedPatchSHA: pGood.Proposal.PatchSHA, Actor: "guardian-agent",
-	}); !errors.Is(err, memory.ErrConflict) {
-		t.Fatalf("#179: expected ErrConflict on tampered approved proposal body, got %v", err)
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	catAfterTamper, _ := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	for _, p := range catAfterTamper.Proposals {
+		if p.ProposalID == "P-GOOD" && (p.Status != "pending" || p.ApprovedPatchRev != 0 || p.ApprovedPatchSHA != "") {
+			t.Fatalf("#179/#188: disk tamper must clear approval status and pin, got %+v", p)
+		}
 	}
 	// Restore original P-GOOD.md so we can test human apply -> already applied -> revert guards.
 	_ = os.WriteFile(goodMDPath, rawGoodMD, 0o644)
@@ -2477,5 +2510,40 @@ func TestRound10_185_DisabledRootProposalsMarkedAwaitingHuman(t *testing.T) {
 	}
 	if len(diag.PendingProposals) != 1 || !diag.PendingProposals[0].AwaitingHuman || !strings.Contains(diag.PendingProposals[0].AwaitingHumanReason, "disabled") {
 		t.Fatalf("#185: proposal on disabled root must have awaiting_human=true with disabled reason, got %+v", diag.PendingProposals)
+	}
+
+	// #188: Verify reflect propose --target-path without explicit root names ambiguity
+	// when multiple writable roots exist vs no writable roots when none exist.
+	if _, err := eng2.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", Scope: "docs", TargetPath: "docs/a.md", Summary: "no root",
+			Patch: "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n",
+		},
+	}); !errors.Is(err, memory.ErrInvalidInput) || !strings.Contains(err.Error(), "no active writable root") {
+		t.Fatalf("#188: expected explicit no-writable-root error, got %v", err)
+	}
+	w1, w2 := filepath.Join(tmp, "w1"), filepath.Join(tmp, "w2")
+	_ = os.MkdirAll(w1, 0o755)
+	_ = os.MkdirAll(w2, 0o755)
+	cfgAmbig := config.Default()
+	cfgAmbig.Database.Path = filepath.Join(tmp, "ambig.db")
+	cfgAmbig.WriteRoots = []config.RootConfig{
+		{ID: "alpha", Path: w1, AccessMode: "read_write", PromotionPolicy: "human_review"},
+		{ID: "beta", Path: w2, AccessMode: "read_write", PromotionPolicy: "human_review"},
+	}
+	engAmbig, err := engine.Open(ctx, cfgAmbig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engAmbig.Close()
+	if _, err := engAmbig.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			Kind: "file_patch", ChangeKind: "modify", Scope: "docs", TargetPath: "docs/a.md", Summary: "ambig root",
+			Patch: "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n",
+		},
+	}); !errors.Is(err, memory.ErrInvalidInput) || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "beta") {
+		t.Fatalf("#188: expected ambiguous writable roots error naming alpha & beta, got %v", err)
 	}
 }
