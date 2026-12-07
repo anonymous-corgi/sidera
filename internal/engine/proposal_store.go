@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -1130,6 +1131,143 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		return rep, err
 	}
 	return rep, nil
+}
+
+// loadProposalReadOnly builds an up-to-date in-memory view of one proposal
+// (merging SQLite and proposal_store Markdown when checkDisk is true) WITHOUT
+// writing to SQLite, audit_events, or Markdown files. Used by --dry-run
+// previews so dry-run stays strictly read-only.
+func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string, checkDisk bool) (memory.Proposal, error) {
+	dbProp, dbErr := e.getProposalByID(ctx, proposalID)
+	hasDB := dbErr == nil
+	if dbErr != nil && !errors.Is(dbErr, memory.ErrNotFound) && !errors.Is(dbErr, sql.ErrNoRows) {
+		return memory.Proposal{}, dbErr
+	}
+	if !checkDisk || strings.TrimSpace(proposalID) == "" {
+		return dbProp, dbErr
+	}
+
+	_, propDir, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil {
+		return memory.Proposal{}, err
+	}
+	if !enabled {
+		return dbProp, dbErr
+	}
+
+	propPath := filepath.Clean(filepath.Join(propDir, sanitizeFilePart(proposalID)+".md"))
+	if _, statErr := os.Stat(propPath); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return dbProp, dbErr
+		}
+		return memory.Proposal{}, fmt.Errorf("stat proposal %q: %w", propPath, statErr)
+	}
+
+	defaultRootID := e.defaultQuorumRootID(ctx)
+	fallbackNow := e.nowRFC3339()
+
+	p, perr := parseProposalMarkdown(propPath, defaultRootID, fallbackNow)
+	if perr != nil {
+		var pe markdownParseError
+		if errors.As(perr, &pe) {
+			if hasDB && !isTerminalProposalStatus(dbProp.Status) {
+				cp := dbProp
+				pm := make(map[string]any, len(dbProp.Payload)+1)
+				for k, v := range dbProp.Payload {
+					pm[k] = v
+				}
+				pm["_malformed_source"] = fmt.Sprintf("malformed proposal %q: %v", propPath, pe.err)
+				cp.Payload = pm
+				return cp, nil
+			}
+			if !hasDB {
+				return memory.Proposal{
+					ProposalID: proposalID,
+					Status:     "pending",
+					Payload: map[string]any{
+						"_malformed_source": fmt.Sprintf("malformed proposal %q: %v", propPath, pe.err),
+					},
+				}, nil
+			}
+			return dbProp, nil
+		}
+		return memory.Proposal{}, fmt.Errorf("read proposal %q: %w", propPath, perr)
+	}
+	if p.ProposalID != proposalID {
+		return dbProp, dbErr
+	}
+
+	incomingRev := max(p.PatchRev, 1)
+	p.PatchRev = incomingRev
+	if hasDB && incomingRev < dbProp.PatchRev {
+		return dbProp, nil
+	}
+	if p.Status == "" {
+		if hasDB && dbProp.Status != "" {
+			p.Status = dbProp.Status
+		} else {
+			p.Status = "pending"
+		}
+	} else if hasDB && incomingRev <= dbProp.PatchRev && proposalStatusRank(dbProp.Status) > proposalStatusRank(p.Status) {
+		p.Status = dbProp.Status
+	}
+	if p.SnapshotID == "" && hasDB {
+		p.SnapshotID = dbProp.SnapshotID
+	}
+	if hasDB && p.ApprovedPatchRev == 0 && dbProp.ApprovedPatchRev > 0 {
+		p.ApprovedPatchRev = dbProp.ApprovedPatchRev
+		p.ApprovedPatchSHA = dbProp.ApprovedPatchSHA
+		p.ApprovedBy = dbProp.ApprovedBy
+	}
+	if p.Status == "approved" {
+		if p.ApprovedPatchRev != incomingRev || (p.PatchSHA != "" && p.ApprovedPatchSHA != p.PatchSHA) {
+			p.Status = "pending"
+			p.ApprovedPatchRev = 0
+			p.ApprovedPatchSHA = ""
+			p.ApprovedBy = ""
+		}
+	}
+	if p.AppliedBy == "" && hasDB {
+		p.AppliedBy = dbProp.AppliedBy
+	}
+	if hasDB {
+		if p.CreatedBy == "" {
+			p.CreatedBy = dbProp.CreatedBy
+		}
+		if p.RevisedBy == "" && incomingRev == dbProp.PatchRev {
+			p.RevisedBy = dbProp.RevisedBy
+		}
+		if len(collectProposalAuthors(p)) == 0 && len(dbProp.Authors) > 0 {
+			p.Authors = append([]string(nil), dbProp.Authors...)
+		} else {
+			p.Authors = collectProposalAuthors(p)
+		}
+		if p.ResolvedAt == "" {
+			p.ResolvedAt = dbProp.ResolvedAt
+		}
+		if p.ResolvedBy == "" {
+			p.ResolvedBy = dbProp.ResolvedBy
+		}
+		if p.ResolutionNote == "" {
+			p.ResolutionNote = dbProp.ResolutionNote
+		}
+		if len(dbProp.Payload) > 0 {
+			if p.Payload == nil {
+				p.Payload = make(map[string]any)
+			}
+			for k, v := range dbProp.Payload {
+				if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
+					continue
+				}
+				if _, present := p.Payload[k]; !present {
+					p.Payload[k] = v
+				}
+			}
+		}
+	} else {
+		p.Authors = collectProposalAuthors(p)
+	}
+	return p, nil
 }
 
 // syncSingleProposalFromDisk refreshes one proposal (and its evidence subdir)

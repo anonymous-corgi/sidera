@@ -53,24 +53,36 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		return memory.ResolveResponse{}, fmt.Errorf("%w: invalid decision %q (expected approve, reject, or revert)", memory.ErrInvalidInput, req.Decision)
 	}
 
-	// Serialize single-proposal state transitions against concurrent curator/revert/SUPERSEDE runs (#22).
-	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
-	if err != nil {
-		return memory.ResolveResponse{}, fmt.Errorf("%w: acquire resolve lock: %v", memory.ErrConflict, err)
-	}
-	defer func() { _ = unlock() }()
-
-	// #31: Refresh this proposal from Markdown under the lock so approve/reject
-	// never acts on a stale local DB revision when disk has a newer SUPERSEDE.
-	if !req.SkipSync {
-		if err := e.syncSingleProposalFromDisk(ctx, req.ProposalID); err != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("sync proposal %q from markdown: %w", req.ProposalID, err)
+	// Serialize live single-proposal state transitions against concurrent revert/SUPERSEDE runs (#22).
+	// P2a: Keep --dry-run strictly read-only — skip file locking, DB sync writes,
+	// Markdown write-backs, and audit inserts, reading an in-memory merged view instead.
+	var prop memory.Proposal
+	if req.DryRun {
+		var lerr error
+		prop, lerr = e.loadProposalReadOnly(ctx, req.ProposalID, !req.SkipSync)
+		if lerr != nil {
+			return memory.ResolveResponse{}, lerr
 		}
-	}
+	} else {
+		unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+		if err != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire resolve lock: %v", memory.ErrConflict, err)
+		}
+		defer func() { _ = unlock() }()
 
-	prop, err := e.getProposalByID(ctx, req.ProposalID)
-	if err != nil {
-		return memory.ResolveResponse{}, err
+		// #31: Refresh this proposal from Markdown under the lock so approve/reject
+		// never acts on a stale local DB revision when disk has a newer SUPERSEDE.
+		if !req.SkipSync {
+			if err := e.syncSingleProposalFromDisk(ctx, req.ProposalID); err != nil {
+				return memory.ResolveResponse{}, fmt.Errorf("sync proposal %q from markdown: %w", req.ProposalID, err)
+			}
+		}
+
+		var gerr error
+		prop, gerr = e.getProposalByID(ctx, req.ProposalID)
+		if gerr != nil {
+			return memory.ResolveResponse{}, gerr
+		}
 	}
 	allowApprovedApply := decision == "approve" && req.ApplyWrite &&
 		(prop.Kind == "promote_to_target" || prop.Kind == "file_patch")
@@ -93,10 +105,12 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 	// never pass allow_protected; configured governance.human_actors takes precedence
 	// over guardian substring checks (e.g. a human named "maintenance-lead").
 	if decision == "approve" && req.AllowProtected && !e.isHumanActor(actor) && (isGuardianActor(actor) || isAdapterDefaultActor(actor) || len(e.cfg.Governance.HumanActors) > 0) {
-		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
-			map[string]any{"status": prop.Status, "target_ref": prop.TargetRef},
-			map[string]any{"reason": "non-human actor forbidden from allow_protected"},
-		)
+		if !req.DryRun {
+			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
+				map[string]any{"status": prop.Status, "target_ref": prop.TargetRef},
+				map[string]any{"reason": "non-human actor forbidden from allow_protected"},
+			)
+		}
 		return memory.ResolveResponse{}, fmt.Errorf("%w: refusing allow_protected for actor %q: Tier 2 protected/human_only paths require explicit approval by a configured human_actors identity", memory.ErrForbidden, actor)
 	}
 
@@ -104,11 +118,19 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		if prop.Kind == "promote_to_target" || prop.Kind == "file_patch" {
 			if rootID, _, ok := splitTargetRef(prop); ok {
 				if root, rerr := e.getRootByID(ctx, rootID); rerr == nil {
-					if root.PromotionPolicy == "guardian" && isAdapterDefaultActor(actor) {
-						return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to reject proposals on guardian root %q", memory.ErrForbidden, root.RootID)
-					}
-					if root.PromotionPolicy == "human_review" && !e.isHumanActor(actor) {
-						return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
+					switch root.PromotionPolicy {
+					case "guardian", "auto":
+						if isAdapterDefaultActor(actor) {
+							return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to reject proposals on %s root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
+						}
+					case "human_review", "pr_only", "read_only":
+						if !e.isHumanActor(actor) {
+							return memory.ResolveResponse{}, fmt.Errorf("%w: %s root %q requires a configured governance.human_actors identity to reject (refused actor %q)", memory.ErrForbidden, root.PromotionPolicy, root.RootID, actor)
+						}
+					case "quorum":
+						// Legacy quorum policy (retired in Phase B).
+					default:
+						return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 					}
 				}
 			}
@@ -203,10 +225,20 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, fmt.Errorf("%w: refusing to write into scan_only root %q (%s); configure a write_target or read_write root", memory.ErrForbidden, root.RootID, root.AbsPath)
 	}
 
-	// #97: Determine actor privilege with inverted default on guardian roots and
-	// explicit human gate on human_review roots.
+	// P1 + #97: Enforce the configured promotion_policy on every file proposal
+	// approval/write across all transports (no unguarded default fallthrough).
 	isHuman := false
 	switch root.PromotionPolicy {
+	case "read_only":
+		return memory.ResolveResponse{}, fmt.Errorf("%w: root %q has promotion_policy=\"read_only\"; approving or writing files is forbidden", memory.ErrForbidden, root.RootID)
+	case "pr_only":
+		if req.ApplyWrite {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: root %q has promotion_policy=\"pr_only\"; direct filesystem writes (--apply-write) are forbidden (approve without --apply-write and merge via PR)", memory.ErrForbidden, root.RootID)
+		}
+		if !e.isHumanActor(actor) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: pr_only root %q requires a configured governance.human_actors identity (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
+		}
+		isHuman = true
 	case "guardian":
 		if isAdapterDefaultActor(actor) {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to resolve proposals on guardian root %q (pass --actor or set SIDERA_ACTOR)", memory.ErrForbidden, root.RootID)
@@ -215,10 +247,12 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		// count as human; every other actor receives guardian rules.
 		isHuman = e.isHumanActor(actor)
 		if req.AllowProtected && !isHuman {
-			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
-				map[string]any{"status": prop.Status, "target_ref": prop.TargetRef},
-				map[string]any{"reason": "non-human actor forbidden from allow_protected on guardian root"},
-			)
+			if !req.DryRun {
+				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
+					map[string]any{"status": prop.Status, "target_ref": prop.TargetRef},
+					map[string]any{"reason": "non-human actor forbidden from allow_protected on guardian root"},
+				)
+			}
 			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing allow_protected for actor %q on guardian root %q: configure governance.human_actors for human approvals", memory.ErrForbidden, actor, root.RootID)
 		}
 	case "human_review":
@@ -228,8 +262,15 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
 		isHuman = true
-	default:
+	case "auto":
+		if isAdapterDefaultActor(actor) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to resolve proposals on auto root %q", memory.ErrForbidden, root.RootID)
+		}
+		isHuman = e.isHumanActor(actor)
+	case "quorum":
 		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && strings.EqualFold(actor, "human"))
+	default:
+		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 	}
 
 	confined, resolvedRel, hasSymlink, err := confinedPathWithRel(root.AbsPath, relPath, true)
@@ -247,10 +288,12 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 	blockPolicy := !isHuman || !req.AllowProtected
 	rejectSymlink := root.PromotionPolicy == "guardian"
 	if xerr := e.checkRootWriteExclusion(root, relPath, resolvedRel, confined, hasSymlink, blockPolicy, rejectSymlink); xerr != nil {
-		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, defaultActor(actor),
-			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "has_symlink": hasSymlink},
-			map[string]any{"reason": xerr.Error()},
-		)
+		if !req.DryRun {
+			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, defaultActor(actor),
+				map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "has_symlink": hasSymlink},
+				map[string]any{"reason": xerr.Error()},
+			)
+		}
 		return memory.ResolveResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 	}
 
@@ -330,27 +373,33 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 	if root.PromotionPolicy == "guardian" && !isHuman {
 		authors := collectProposalAuthors(prop)
 		if len(authors) == 0 {
-			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_unattributed", "proposal", prop.ProposalID, actor,
-				map[string]any{"target_ref": prop.TargetRef},
-				map[string]any{"reason": "empty author on guardian root"},
-			)
+			if !req.DryRun {
+				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_unattributed", "proposal", prop.ProposalID, actor,
+					map[string]any{"target_ref": prop.TargetRef},
+					map[string]any{"reason": "empty author on guardian root"},
+				)
+			}
 			return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has no attributed author (hand-written or legacy); explicit approval by a configured governance.human_actors identity is required on guardian root %q",
 				memory.ErrForbidden, prop.ProposalID, root.RootID)
 		}
 		for _, auth := range authors {
 			if isAdapterDefaultActor(auth) {
-				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_unattributed", "proposal", prop.ProposalID, actor,
-					map[string]any{"author": auth, "target_ref": prop.TargetRef},
-					map[string]any{"reason": "adapter default author on guardian root"},
-				)
+				if !req.DryRun {
+					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_unattributed", "proposal", prop.ProposalID, actor,
+						map[string]any{"author": auth, "target_ref": prop.TargetRef},
+						map[string]any{"reason": "adapter default author on guardian root"},
+					)
+				}
 				return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has unattributed adapter-default author %q; explicit approval by a configured governance.human_actors identity is required on guardian root %q (workers should pass an explicit --actor or run sidera mcp --actor <worker-name>)",
 					memory.ErrForbidden, prop.ProposalID, auth, root.RootID)
 			}
 			if strings.EqualFold(auth, actor) || (!e.isHumanActor(auth) && isGuardianActor(auth)) {
-				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_self_approval", "proposal", prop.ProposalID, actor,
-					map[string]any{"authors": authors, "target_ref": prop.TargetRef},
-					map[string]any{"reason": "self-approval forbidden on guardian root"},
-				)
+				if !req.DryRun {
+					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_self_approval", "proposal", prop.ProposalID, actor,
+						map[string]any{"authors": authors, "target_ref": prop.TargetRef},
+						map[string]any{"reason": "self-approval forbidden on guardian root"},
+					)
+				}
 				return memory.ResolveResponse{}, fmt.Errorf("%w: refusing self-approval on guardian root: actor %q cannot approve proposal %q authored/revised by %q",
 					memory.ErrForbidden, actor, prop.ProposalID, auth)
 			}
@@ -375,10 +424,12 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		defaultDeny := root.PromotionPolicy == "guardian"
 		rule, rerr := pol.ResolveRuleForDualPaths(relPath, resolvedRel, prop.RiskClass, effectiveKind, defaultDeny)
 		if rerr != nil {
-			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_policy", "proposal", prop.ProposalID, defaultActor(actor),
-				map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "risk_class": prop.RiskClass},
-				map[string]any{"reason": rerr.Error()},
-			)
+			if !req.DryRun {
+				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_policy", "proposal", prop.ProposalID, defaultActor(actor),
+					map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "risk_class": prop.RiskClass},
+					map[string]any{"reason": rerr.Error()},
+				)
+			}
 			return memory.ResolveResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, rerr)
 		}
 		if (rule.Protected || rule.HumanOnly) && !(req.AllowProtected && isHuman) {
@@ -386,10 +437,12 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 			if rule.Protected {
 				kindLabel = fmt.Sprintf("protected path %q", relPath)
 			}
-			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, defaultActor(actor),
-				map[string]any{"target_ref": prop.TargetRef, "change_kind": effectiveKind},
-				map[string]any{"reason": kindLabel},
-			)
+			if !req.DryRun {
+				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, defaultActor(actor),
+					map[string]any{"target_ref": prop.TargetRef, "change_kind": effectiveKind},
+					map[string]any{"reason": kindLabel},
+				)
+			}
 			// #97: Never tell a non-human caller to pass --allow-protected!
 			if isHuman {
 				return memory.ResolveResponse{}, fmt.Errorf("%w: refusing to approve %s without explicit override (pass --allow-protected / allow_protected=true)", memory.ErrForbidden, kindLabel)
@@ -1081,27 +1134,38 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	// #97: Never default missing revert actor to "human".
 	actor := strings.TrimSpace(req.Actor)
 
-	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
-	if err != nil {
-		return memory.ResolveResponse{}, fmt.Errorf("%w: acquire revert lock: %v", memory.ErrConflict, err)
-	}
-	defer func() { _ = unlock() }()
-
-	// Sync Markdown proposal store first so reverting after a DB rebuild still
-	// finds the proposal row and repairs any lagging write-backs (#106).
-	if !req.SkipSync {
-		rep, err := e.syncProposalsFromMarkdown(ctx, "")
+	// P2a: Keep revert --dry-run strictly read-only (no lockfile, DB sync,
+	// Markdown write-back, or audit log mutations).
+	var prop memory.Proposal
+	var err error
+	if req.DryRun {
+		prop, err = e.loadProposalReadOnly(ctx, req.ProposalID, !req.SkipSync)
 		if err != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals before revert: %w", err)
+			return memory.ResolveResponse{}, err
 		}
-		if len(rep.NeedsWriteBack) > 0 {
-			_, _ = e.retryPendingWriteBacks(ctx, rep.NeedsWriteBack)
+	} else {
+		unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+		if lerr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire revert lock: %v", memory.ErrConflict, lerr)
 		}
-	}
+		defer func() { _ = unlock() }()
 
-	prop, err := e.getProposalByID(ctx, req.ProposalID)
-	if err != nil {
-		return memory.ResolveResponse{}, err
+		// Sync Markdown proposal store first so reverting after a DB rebuild still
+		// finds the proposal row and repairs any lagging write-backs (#106).
+		if !req.SkipSync {
+			rep, serr := e.syncProposalsFromMarkdown(ctx, "")
+			if serr != nil {
+				return memory.ResolveResponse{}, fmt.Errorf("sync markdown proposals before revert: %w", serr)
+			}
+			if len(rep.NeedsWriteBack) > 0 {
+				_, _ = e.retryPendingWriteBacks(ctx, rep.NeedsWriteBack)
+			}
+		}
+
+		prop, err = e.getProposalByID(ctx, req.ProposalID)
+		if err != nil {
+			return memory.ResolveResponse{}, err
+		}
 	}
 	if !req.Force && prop.Status != "applied" {
 		return memory.ResolveResponse{}, fmt.Errorf("%w: refusing to revert proposal %q with status %q (expected \"applied\"); human review required before overriding", memory.ErrConflict, prop.ProposalID, prop.Status)
@@ -1182,6 +1246,10 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	// guardian-only-reverts-guardian-applied).
 	isHuman := false
 	switch root.PromotionPolicy {
+	case "read_only":
+		return memory.ResolveResponse{}, fmt.Errorf("%w: root %q has promotion_policy=\"read_only\"; filesystem reverts are forbidden", memory.ErrForbidden, root.RootID)
+	case "pr_only":
+		return memory.ResolveResponse{}, fmt.Errorf("%w: root %q has promotion_policy=\"pr_only\"; direct filesystem reverts are forbidden", memory.ErrForbidden, root.RootID)
 	case "guardian":
 		if isAdapterDefaultActor(actor) {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to revert proposals on guardian root %q (pass --actor or set SIDERA_ACTOR)", memory.ErrForbidden, root.RootID)
@@ -1189,18 +1257,22 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		isHuman = e.isHumanActor(actor)
 		if !isHuman {
 			if !e.isCurationAuthorized(actor) {
-				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
-					map[string]any{"target_ref": prop.TargetRef},
-					map[string]any{"reason": "non-guardian actor cannot revert on guardian root"},
-				)
+				if !req.DryRun {
+					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
+						map[string]any{"target_ref": prop.TargetRef},
+						map[string]any{"reason": "non-guardian actor cannot revert on guardian root"},
+					)
+				}
 				return memory.ResolveResponse{}, fmt.Errorf("%w: non-human revert on guardian root %q requires a guardian/maintenance actor (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 			}
 			for _, auth := range collectProposalAuthors(prop) {
 				if strings.EqualFold(auth, actor) {
-					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
-						map[string]any{"authors": collectProposalAuthors(prop), "target_ref": prop.TargetRef},
-						map[string]any{"reason": "proposal author cannot revert on guardian root"},
-					)
+					if !req.DryRun {
+						_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
+							map[string]any{"authors": collectProposalAuthors(prop), "target_ref": prop.TargetRef},
+							map[string]any{"reason": "proposal author cannot revert on guardian root"},
+						)
+					}
 					return memory.ResolveResponse{}, fmt.Errorf("%w: proposal author %q cannot revert proposal %q on guardian root %q", memory.ErrForbidden, actor, prop.ProposalID, root.RootID)
 				}
 			}
@@ -1214,10 +1286,12 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			// applied by a non-human actor (never human-applied changes or unattributed applies).
 			appliedBy := strings.TrimSpace(prop.AppliedBy)
 			if appliedBy == "" || e.isHumanActor(appliedBy) || strings.EqualFold(appliedBy, "human") || isAdapterDefaultActor(appliedBy) {
-				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
-					map[string]any{"applied_by": appliedBy, "target_ref": prop.TargetRef},
-					map[string]any{"reason": "guardian cannot revert human-applied or unattributed proposal"},
-				)
+				if !req.DryRun {
+					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
+						map[string]any{"applied_by": appliedBy, "target_ref": prop.TargetRef},
+						map[string]any{"reason": "guardian cannot revert human-applied or unattributed proposal"},
+					)
+				}
 				return memory.ResolveResponse{}, fmt.Errorf("%w: non-human actor %q may only revert proposals applied by a non-human guardian session (applied_by=%q)", memory.ErrForbidden, actor, appliedBy)
 			}
 		}
@@ -1227,8 +1301,15 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			return memory.ResolveResponse{}, fmt.Errorf("%w: human_review root %q requires a configured governance.human_actors identity to revert (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
 		}
 		isHuman = true
-	default:
+	case "auto":
+		if isAdapterDefaultActor(actor) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: explicit non-default actor is required to revert proposals on auto root %q", memory.ErrForbidden, root.RootID)
+		}
+		isHuman = e.isHumanActor(actor)
+	case "quorum":
 		isHuman = e.isHumanActor(actor) || (len(e.cfg.Governance.HumanActors) == 0 && strings.EqualFold(actor, "human"))
+	default:
+		return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported promotion_policy %q on root %q", memory.ErrForbidden, root.PromotionPolicy, root.RootID)
 	}
 
 	// P0-a + symlink defense: Hard-refuse writes to any path excluded by
@@ -1237,10 +1318,12 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	blockPolicy := !isHuman
 	rejectSymlink := root.PromotionPolicy == "guardian"
 	if xerr := e.checkRootWriteExclusion(root, relPath, resolvedRel, confined, hasSymlink, blockPolicy, rejectSymlink); xerr != nil {
-		_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, defaultActor(actor),
-			map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "has_symlink": hasSymlink},
-			map[string]any{"reason": xerr.Error()},
-		)
+		if !req.DryRun {
+			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_excluded", "proposal", prop.ProposalID, defaultActor(actor),
+				map[string]any{"target_ref": prop.TargetRef, "rel_path": relPath, "resolved_rel": resolvedRel, "has_symlink": hasSymlink},
+				map[string]any{"reason": xerr.Error()},
+			)
+		}
 		return memory.ResolveResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 	}
 
@@ -1256,10 +1339,12 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			return memory.ResolveResponse{}, fmt.Errorf("%w: revert refused by policy: %v", memory.ErrForbidden, rerr)
 		}
 		if rule.Protected || rule.HumanOnly {
-			_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
-				map[string]any{"target_ref": prop.TargetRef, "op": "revert"},
-				map[string]any{"reason": "protected/human_only path cannot be reverted by guardian"},
-			)
+			if !req.DryRun {
+				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
+					map[string]any{"target_ref": prop.TargetRef, "op": "revert"},
+					map[string]any{"reason": "protected/human_only path cannot be reverted by guardian"},
+				)
+			}
 			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing guardian revert on Tier 2 protected/human_only path %q: human operator required", memory.ErrForbidden, relPath)
 		}
 	} else if hasSymlink && (root.PromotionPolicy == "quorum" || root.PolicyFile != "") {

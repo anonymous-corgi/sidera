@@ -1,0 +1,373 @@
+package engine_test
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/engine"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
+)
+
+func TestArchReview_P1_PromotionPolicyMatrixEnforcedOnWritableRoots(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	roDir := filepath.Join(tmp, "ro")
+	prDir := filepath.Join(tmp, "pr")
+	hrDir := filepath.Join(tmp, "hr")
+	autoDir := filepath.Join(tmp, "auto")
+	gDir := filepath.Join(tmp, "guard")
+	for _, d := range []string{roDir, prDir, hrDir, autoDir, filepath.Join(gDir, "docs")} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+
+	orig := "# Doc\nline1\n"
+	for _, p := range []string{
+		filepath.Join(roDir, "doc.md"),
+		filepath.Join(prDir, "doc.md"),
+		filepath.Join(hrDir, "doc.md"),
+		filepath.Join(autoDir, "doc.md"),
+		filepath.Join(gDir, "docs", "doc.md"),
+	} {
+		_ = os.WriteFile(p, []byte(orig), 0o644)
+	}
+	polPath := filepath.Join(gDir, ".sidera-policy.yaml")
+	_ = os.WriteFile(polPath, []byte(`
+risk_classes:
+  doc_update:
+    quorum: 1
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.WriteRoots = []config.RootConfig{
+		{ID: "ro", Path: roDir, AccessMode: "read_write", PromotionPolicy: "read_only"},
+		{ID: "pr", Path: prDir, AccessMode: "read_write", PromotionPolicy: "pr_only"},
+		{ID: "hr", Path: hrDir, AccessMode: "read_write", PromotionPolicy: "human_review"},
+		{ID: "auto", Path: autoDir, AccessMode: "read_write", PromotionPolicy: "auto"},
+		{ID: "guard", Path: gDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml"},
+	}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	makeProp := func(id, targetRef, rel string) memory.Proposal {
+		t.Helper()
+		resp, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: id,
+				Kind:       "file_patch",
+				ChangeKind: "modify",
+				Scope:      "docs",
+				TargetRef:  targetRef,
+				Summary:    "edit " + id,
+				BaseSHA:    shaHex(orig),
+				Patch:      "--- a/" + rel + "\n+++ b/" + rel + "\n@@ -1,2 +1,3 @@\n # Doc\n line1\n+line2\n",
+			},
+		})
+		if err != nil {
+			t.Fatalf("propose %s: %v", id, err)
+		}
+		return *resp.Proposal
+	}
+
+	// 1. read_only writable root: refuses approve (both with & without ApplyWrite) even for configured human;
+	//    allows reject by configured human (and refuses reject by non-human).
+	pRO := makeProp("P-RO-1", "ro:doc.md", "doc.md")
+	for _, applyW := range []bool{false, true} {
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: pRO.ProposalID, Decision: "approve", ApplyWrite: applyW, Actor: "alice-op",
+		}); err == nil {
+			t.Fatalf("P1: read_only root allowed approve (apply_write=%v)", applyW)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(roDir, "doc.md")); string(got) != orig {
+		t.Fatalf("P1: read_only file was modified: %q", string(got))
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pRO.ProposalID, Decision: "reject", Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("P1: read_only root allowed non-human reject")
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pRO.ProposalID, Decision: "reject", Actor: "alice-op",
+	}); err != nil || res.Status != "rejected" {
+		t.Fatalf("P1: read_only root should allow human reject, got err=%v res=%+v", err, res)
+	}
+
+	// 2. pr_only writable root: refuses ApplyWrite=true even for configured human;
+	//    refuses approve by non-human; allows approve (ApplyWrite=false) by configured human.
+	pPR := makeProp("P-PR-1", "pr:doc.md", "doc.md")
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPR.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "alice-op",
+	}); err == nil {
+		t.Fatalf("P1: pr_only root allowed ApplyWrite=true")
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPR.ProposalID, Decision: "approve", ApplyWrite: false, Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("P1: pr_only root allowed non-human approve")
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pPR.ProposalID, Decision: "approve", ApplyWrite: false, Actor: "alice-op",
+	}); err != nil || res.Status != "approved" {
+		t.Fatalf("P1: pr_only root should allow human approve without ApplyWrite, got err=%v res=%+v", err, res)
+	}
+	if got, _ := os.ReadFile(filepath.Join(prDir, "doc.md")); string(got) != orig {
+		t.Fatalf("P1: pr_only file was modified on disk: %q", string(got))
+	}
+
+	// 3. human_review: refuses guardian-agent; allows alice-op approve+apply & revert.
+	pHR := makeProp("P-HR-1", "hr:doc.md", "doc.md")
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pHR.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "guardian-agent",
+	}); err == nil {
+		t.Fatalf("P1: human_review allowed guardian-agent")
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pHR.ProposalID, Decision: "approve", ApplyWrite: true, Actor: "alice-op",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("P1: human_review apply by human failed: err=%v res=%+v", err, res)
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pHR.ProposalID, Decision: "revert", Actor: "alice-op",
+	}); err != nil || res.Status != "reverted" {
+		t.Fatalf("P1: human_review revert by human failed: err=%v res=%+v", err, res)
+	}
+
+	// 4. auto: refuses adapter-default actor; allows explicit non-default actor (auto-applies + reverts).
+	pAuto := makeProp("P-AUTO-1", "auto:doc.md", "doc.md")
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pAuto.ProposalID, Decision: "approve", Actor: "cli",
+	}); err == nil {
+		t.Fatalf("P1: auto root allowed adapter-default actor")
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pAuto.ProposalID, Decision: "approve", Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("P1: auto root approve by explicit actor failed: err=%v res=%+v", err, res)
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pAuto.ProposalID, Decision: "revert", Actor: "guardian-agent",
+	}); err != nil || res.Status != "reverted" {
+		t.Fatalf("P1: auto root revert by explicit actor failed: err=%v res=%+v", err, res)
+	}
+
+	// 5. guardian: pinned approve+apply & revert succeed for non-author guardian.
+	pG := makeProp("P-G-1", "guard:docs/doc.md", "docs/doc.md")
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pG.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pG.PatchRev, ExpectedPatchSHA: pG.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("P1: guardian apply failed: err=%v res=%+v", err, res)
+	}
+	if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pG.ProposalID, Decision: "revert", Actor: "guardian-agent",
+	}); err != nil || res.Status != "reverted" {
+		t.Fatalf("P1: guardian revert failed: err=%v res=%+v", err, res)
+	}
+
+	// 6. Config validation rejects unknown promotion_policy on load.
+	badCfgPath := filepath.Join(tmp, "bad-policy.yaml")
+	_ = os.WriteFile(badCfgPath, []byte("version: 1\nwrite_roots:\n  - id: w\n    path: "+hrDir+"\n    promotion_policy: bogus_mode\n"), 0o644)
+	if _, err := config.Load(badCfgPath); err == nil {
+		t.Fatalf("P1: config.Load should reject unknown promotion_policy")
+	}
+}
+
+func TestArchReview_P2a_DryRunApproveAndRevertAreStrictlyReadOnly(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "proposal-store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+
+	orig := "# Guide\nline1\n"
+	docPath := filepath.Join(wsDir, "docs", "guide.md")
+	_ = os.WriteFile(docPath, []byte(orig), 0o644)
+	polPath := filepath.Join(wsDir, ".sidera-policy.yaml")
+	_ = os.WriteFile(polPath, []byte(`
+risk_classes:
+  doc_update:
+    quorum: 1
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	makeCfg := func(dbName string) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+		}}
+		return cfg
+	}
+
+	// DB1 creates a proposal written to shared Markdown proposal_store.
+	eng1, err := engine.Open(ctx, makeCfg("db1.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng1.Close()
+
+	pResp, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-DRY-RO",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/guide.md",
+			Summary:    "dry run test",
+			BaseSHA:    shaHex(orig),
+			Patch:      "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,2 +1,3 @@\n # Guide\n line1\n+line2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// DB2 has ZERO proposals in SQLite; dry-run approve must evaluate from Markdown
+	// WITHOUT inserting any proposal or audit row into DB2 or modifying Markdown/target!
+	db2Path := filepath.Join(tmp, "db2.db")
+	eng2, err := engine.Open(ctx, makeCfg("db2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	countRows := func(dbPath, table string) int {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	propMDPath := filepath.Join(storeDir, "proposals", "P-DRY-RO.md")
+	mdBefore, err := os.ReadFile(propMDPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditBefore := countRows(db2Path, "audit_events")
+	propsBefore := countRows(db2Path, "proposals")
+	if propsBefore != 0 {
+		t.Fatalf("expected 0 proposals in db2 initially, got %d", propsBefore)
+	}
+
+	dryApprove, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       "P-DRY-RO",
+		Decision:         "approve",
+		ApplyWrite:       true,
+		DryRun:           true,
+		ExpectedPatchRev: pResp.Proposal.PatchRev,
+		ExpectedPatchSHA: pResp.Proposal.PatchSHA,
+		Actor:            "guardian-agent",
+	})
+	if err != nil || dryApprove.Status != "dry_run" || dryApprove.Meta["would_status"] != "applied" {
+		t.Fatalf("P2a: expected dry-run approve would_status=applied from Markdown, got err=%v res=%+v", err, dryApprove)
+	}
+	if got := countRows(db2Path, "proposals"); got != 0 {
+		t.Fatalf("P2a: approve --dry-run mutated proposals table (count=%d, want 0)", got)
+	}
+	if got := countRows(db2Path, "audit_events"); got != auditBefore {
+		t.Fatalf("P2a: approve --dry-run mutated audit_events (%d -> %d)", auditBefore, got)
+	}
+	if mdAfter, _ := os.ReadFile(propMDPath); string(mdAfter) != string(mdBefore) {
+		t.Fatalf("P2a: approve --dry-run modified proposal Markdown")
+	}
+
+	// Also test a refused dry-run (missing allow_protected / self-approval) leaves audit_events unchanged!
+	if _, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       "P-DRY-RO",
+		Decision:         "approve",
+		ApplyWrite:       true,
+		DryRun:           true,
+		ExpectedPatchRev: pResp.Proposal.PatchRev,
+		ExpectedPatchSHA: pResp.Proposal.PatchSHA,
+		Actor:            "worker-1", // self-approval -> refused
+	}); err == nil {
+		t.Fatalf("expected self-approval dry-run refusal")
+	}
+	if got := countRows(db2Path, "audit_events"); got != auditBefore {
+		t.Fatalf("P2a: refused approve --dry-run wrote audit_events (%d -> %d)", auditBefore, got)
+	}
+
+	// Now apply live on DB1, then tamper Markdown status back to pending (simulating pending write-back),
+	// and verify revert --dry-run on DB1 (stale Markdown) AND DB2 (0 proposals) leaves DB & Markdown untouched!
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID:       "P-DRY-RO",
+		Decision:         "approve",
+		ApplyWrite:       true,
+		ExpectedPatchRev: pResp.Proposal.PatchRev,
+		ExpectedPatchSHA: pResp.Proposal.PatchSHA,
+		Actor:            "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("live apply on db1: err=%v res=%+v", err, res)
+	}
+	appliedMD, _ := os.ReadFile(propMDPath)
+	staleMD := strings.Replace(string(appliedMD), "status: applied", "status: pending", 1)
+	_ = os.WriteFile(propMDPath, []byte(staleMD), 0o644)
+
+	db1Path := filepath.Join(tmp, "db1.db")
+	db1AuditBefore := countRows(db1Path, "audit_events")
+	dryRev1, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-DRY-RO",
+		Decision:   "revert",
+		DryRun:     true,
+		Actor:      "guardian-agent",
+	})
+	if err != nil || dryRev1.Status != "dry_run" || dryRev1.Meta["would_status"] != "reverted" {
+		t.Fatalf("P2a: revert --dry-run with pending write-back failed: err=%v res=%+v", err, dryRev1)
+	}
+	if mdNow, _ := os.ReadFile(propMDPath); string(mdNow) != staleMD {
+		t.Fatalf("P2a: revert --dry-run triggered Markdown write-back!")
+	}
+	if got := countRows(db1Path, "audit_events"); got != db1AuditBefore {
+		t.Fatalf("P2a: revert --dry-run wrote audit_events (%d -> %d)", db1AuditBefore, got)
+	}
+
+	// Restore applied Markdown and verify revert --dry-run on empty DB2 reads mirror+Markdown without inserting into DB2!
+	_ = os.WriteFile(propMDPath, appliedMD, 0o644)
+	dryRev2, err := eng2.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-DRY-RO",
+		Decision:   "revert",
+		DryRun:     true,
+		Actor:      "guardian-agent",
+	})
+	if err != nil || dryRev2.Status != "dry_run" || dryRev2.Meta["would_status"] != "reverted" {
+		t.Fatalf("P2a: revert --dry-run on empty db2 failed: err=%v res=%+v", err, dryRev2)
+	}
+	if got := countRows(db2Path, "proposals"); got != 0 {
+		t.Fatalf("P2a: revert --dry-run inserted proposal into empty db2 (count=%d)", got)
+	}
+	if got := countRows(db2Path, "audit_events"); got != auditBefore {
+		t.Fatalf("P2a: revert --dry-run wrote audit_events into db2 (%d -> %d)", auditBefore, got)
+	}
+}

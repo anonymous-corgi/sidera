@@ -137,32 +137,21 @@ func (e *CoreEngine) ValidateRootPolicies(ctx context.Context) []string {
 // active configuration (e.g. a guardian root configured without governance.human_actors, #136).
 func (e *CoreEngine) ConfigWarnings(ctx context.Context) []string {
 	var warnings []string
-	hasGuardian := false
-	hasHumanReview := false
+	hasHumanGated := false
 	for _, r := range e.cfg.WriteRoots {
 		switch strings.ToLower(strings.TrimSpace(r.PromotionPolicy)) {
-		case "guardian":
-			hasGuardian = true
-		case "human_review":
-			hasHumanReview = true
+		case "guardian", "human_review", "pr_only":
+			hasHumanGated = true
 		}
 	}
-	if (!hasGuardian || !hasHumanReview) && e.handles != nil {
-		if !hasGuardian {
-			var cnt int
-			if e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'guardian'`).Scan(&cnt) == nil && cnt > 0 {
-				hasGuardian = true
-			}
-		}
-		if !hasHumanReview {
-			var cnt int
-			if e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE status = 'active' AND promotion_policy = 'human_review'`).Scan(&cnt) == nil && cnt > 0 {
-				hasHumanReview = true
-			}
+	if !hasHumanGated && e.handles != nil {
+		var cnt int
+		if e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE status = 'active' AND promotion_policy IN ('guardian', 'human_review', 'pr_only')`).Scan(&cnt) == nil && cnt > 0 {
+			hasHumanGated = true
 		}
 	}
-	if (hasGuardian || hasHumanReview) && len(e.cfg.Governance.HumanActors) == 0 {
-		warnings = append(warnings, "guardian or human_review root configured without governance.human_actors; human_review approvals, Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
+	if hasHumanGated && len(e.cfg.Governance.HumanActors) == 0 {
+		warnings = append(warnings, "guardian, human_review, or pr_only root configured without governance.human_actors; human_review/pr_only approvals, Tier-2/protected approvals, deletes, and human-only proposals cannot be approved until governance.human_actors is set in memory.yaml")
 	}
 	if dualWarn := e.dualCurationOverlayWarning(); dualWarn != "" {
 		warnings = append(warnings, dualWarn)

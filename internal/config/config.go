@@ -294,7 +294,30 @@ func Load(path string) (Config, error) {
 	}
 
 	normalize(&cfg)
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// Validate checks declarative root policies and config invariants so typos or
+// retired policy values fail loudly on load instead of silently falling through.
+func (c Config) Validate() error {
+	validPolicies := map[string]bool{
+		"guardian":     true,
+		"human_review": true,
+		"pr_only":      true,
+		"read_only":    true,
+		"auto":         true,
+		"quorum":       true,
+	}
+	for _, r := range append(append([]RootConfig{}, c.ScanRoots...), c.WriteRoots...) {
+		p := strings.ToLower(strings.TrimSpace(r.PromotionPolicy))
+		if p != "" && !validPolicies[p] {
+			return fmt.Errorf("invalid promotion_policy %q on root %q (expected guardian, human_review, pr_only, read_only, or auto)", r.PromotionPolicy, r.ID)
+		}
+	}
+	return nil
 }
 
 func resolveRelativePath(baseDir, raw string) string {
