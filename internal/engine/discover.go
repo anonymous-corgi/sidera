@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1439,51 +1440,171 @@ func unionFoldedStrings(a, b []string) []string {
 	return out
 }
 
-// reindexSingleTarget refreshes one target's full indexed metadata (title, summary,
-// headings, body excerpt, FTS5/trigram, and family/links) while preserving existing
-// curated SQLite columns if curation.yaml is disabled, missing on disk, or
-// temporarily unparseable (#112, #113, #176). If the link/family recompute fails,
-// content_hash is restored to its prior value so the next check_drift retries (P3).
+// reindexSingleTarget refreshes one target's full indexed metadata without
+// pre-write bytes (defensive wrapper around reindexSingleTargetWithPre).
 func (e *CoreEngine) reindexSingleTarget(ctx context.Context, root memory.RootEntry, relPath, confined string) error {
+	return e.reindexSingleTargetWithPre(ctx, root, relPath, confined, nil, false, false)
+}
+
+// reindexSingleTargetWithPre refreshes one target's full indexed metadata
+// (title, summary, headings, body excerpt, FTS5/trigram, and family/links).
+//
+// Missing/unparseable overlay handling (#176, #180, Arch P2b):
+//   - When curation.yaml is missing or unparseable and pre-write bytes are
+//     available, diff existing SQLite columns against a crawl of the pre-write
+//     file (plus replayCurationAudit for config-dependent role/kind/volatility)
+//     so genuine curation (including curated title/summary/tags) survives while
+//     non-curated frontmatter edits follow the new file and never create a
+//     spurious curation.yaml.
+//
+// Atomic hash advance (Arch P3a):
+//   - Tx 1 stages updated target content while leaving content_hash at prevHash
+//     (or "" for a brand-new row); tx 2 commits links, inlinks, family status,
+//     AND advances content_hash atomically in one transaction. Zero compensating
+//     write is needed if tx 2 fails or ctx is cancelled.
+func (e *CoreEngine) reindexSingleTargetWithPre(
+	ctx context.Context,
+	root memory.RootEntry,
+	relPath, confined string,
+	preBytes []byte,
+	preExisted, hasPre bool,
+) error {
 	meta, hashHex, merr := extractFileMetadata(confined, relPath, root)
 	if merr != nil {
 		return merr
 	}
 	targetKey := makeTargetKey(root.RootID, relPath)
-	var prevHash string
-	hasPrev := e.handles.RO.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(&prevHash) == nil
+
+	var prevHash, prevChangedAt, prevRole, prevScope, prevTitle, prevSummary, prevTags string
+	var prevKnowledgeKind, prevVolatility, prevCanonicalStatus, prevSupersededBy string
+	var prevEnrichedSummary, prevAliases, prevVerifiedAt, prevEnrichedHash string
+	var prevAuthWeight float64
+	hasExisting := e.handles.RO.QueryRowContext(ctx, `
+		SELECT content_hash, content_changed_at, role, scope, title, summary, tags_json,
+		       knowledge_kind, volatility, canonical_status, superseded_by, authority_weight,
+		       enriched_summary, aliases_json, verified_at, enriched_hash
+		FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(
+		&prevHash, &prevChangedAt, &prevRole, &prevScope, &prevTitle, &prevSummary, &prevTags,
+		&prevKnowledgeKind, &prevVolatility, &prevCanonicalStatus, &prevSupersededBy, &prevAuthWeight,
+		&prevEnrichedSummary, &prevAliases, &prevVerifiedAt, &prevEnrichedHash,
+	) == nil
 
 	curPath := e.CurationFilePath()
-	preserveCurated := curPath == ""
-	if !preserveCurated {
+	overlayMissingOrBroken := curPath == ""
+	if !overlayMissingOrBroken {
 		if _, statErr := os.Stat(curPath); statErr != nil {
-			preserveCurated = true
+			overlayMissingOrBroken = true
 		}
 	}
 	ov, oerr := e.loadCurationOverlay()
 	var ovEntry CurationEntry
+	preserveCurated := false
 	if oerr != nil {
-		preserveCurated = true
-	} else if !preserveCurated {
+		overlayMissingOrBroken = true
+	} else if !overlayMissingOrBroken {
 		ovEntry = ov.Targets[targetKey]
 	}
-	rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
+
+	if overlayMissingOrBroken {
+		auditEntries, legacyAudit := e.replayCurationAudit(ctx)
+		ae, hasAudit := auditEntries[targetKey]
+		if hasAudit && isEmptyCurationEntry(ae) {
+			hasAudit = false
+		}
+		isLegacy := legacyAudit[targetKey]
+
+		switch {
+		case hasExisting && hasPre && preExisted:
+			preMeta, preHash := extractFileMetadataFromBytes(preBytes, "", relPath, root)
+			preBase := mergeTargetPrecedence(root, relPath, preMeta, preHash, CurationEntry{}, nil)
+			prevAliasesSlice := unmarshalStringSlice(prevAliases)
+			prevTagsSlice := unmarshalStringSlice(prevTags)
+
+			if strings.TrimSpace(prevEnrichedSummary) != "" {
+				ovEntry.EnrichedSummary = strings.TrimSpace(prevEnrichedSummary)
+			}
+			if strings.TrimSpace(prevEnrichedHash) != "" {
+				ovEntry.EnrichedHash = strings.TrimSpace(prevEnrichedHash)
+			}
+			if len(prevAliasesSlice) > 0 && !sameFoldedStringSet(prevAliasesSlice, preBase.Aliases) {
+				ovEntry.Aliases = prevAliasesSlice
+			}
+			if strings.TrimSpace(prevVerifiedAt) != "" && strings.TrimSpace(prevVerifiedAt) != strings.TrimSpace(preBase.VerifiedAt) {
+				ovEntry.VerifiedAt = strings.TrimSpace(prevVerifiedAt)
+			}
+			if isCuratedStatusDiff(relPath, prevCanonicalStatus, prevSupersededBy, preBase.CanonicalStatus, preBase.SupersededBy, ae.CanonicalStatus) {
+				ovEntry.CanonicalStatus = prevCanonicalStatus
+				if strings.TrimSpace(prevSupersededBy) != "" {
+					ovEntry.SupersededBy = strings.TrimSpace(prevSupersededBy)
+				}
+			}
+			if prevAuthWeight >= 0.5 && prevAuthWeight <= 2.0 && math.Abs(prevAuthWeight-preBase.AuthorityWeight) > 0.0001 {
+				w := clampAuthorityWeight(prevAuthWeight)
+				ovEntry.AuthorityWeight = &w
+			}
+			if prevScope != "" && prevScope != preBase.Scope {
+				ovEntry.Scope = prevScope
+			}
+			if prevTitle != "" && prevTitle != preBase.Title {
+				ovEntry.Title = prevTitle
+			}
+			if prevSummary != "" && prevSummary != preBase.Summary {
+				ovEntry.Summary = prevSummary
+			}
+			if len(prevTagsSlice) > 0 && !sameFoldedStringSet(prevTagsSlice, preBase.Tags) {
+				ovEntry.Tags = prevTagsSlice
+			}
+			if (isLegacy || ae.Role != "") && prevRole != "" && prevRole != preBase.Role {
+				ovEntry.Role = prevRole
+			}
+			if (isLegacy || ae.KnowledgeKind != "") && prevKnowledgeKind != "" && prevKnowledgeKind != preBase.KnowledgeKind {
+				ovEntry.KnowledgeKind = prevKnowledgeKind
+			}
+			if (isLegacy || ae.Volatility != "") && prevVolatility != "" && prevVolatility != preBase.Volatility {
+				ovEntry.Volatility = prevVolatility
+			}
+		case hasAudit:
+			ovEntry = ae
+		case hasPre && !preExisted:
+			// Newly created file with no curation audit: follow new file metadata.
+		default:
+			preserveCurated = true
+		}
+	}
+
+	finalChangedAt := e.nowRFC3339()
+	if hasExisting && prevHash == hashHex && prevChangedAt != "" {
+		finalChangedAt = prevChangedAt
+	} else if !hasExisting && meta.ModTime != "" {
+		finalChangedAt = meta.ModTime
+	}
+
+	// Arch P3a: Stage row update with unadvanced content_hash (prevHash or ""),
+	// then atomically advance content_hash together with links & family in tx 2.
+	stagedHash := ""
+	if hasExisting {
+		stagedHash = prevHash
+	}
+	rowInput := mergeTargetPrecedence(root, relPath, meta, stagedHash, ovEntry, nil)
 	if _, uerr := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated); uerr != nil {
 		return uerr
 	}
-	if rerr := e.recomputeSingleTargetAndFamily(ctx, root, targetKey, relPath); rerr != nil {
-		if hasPrev && prevHash != "" && prevHash != hashHex {
-			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET content_hash = ? WHERE target_key = ?`, prevHash, targetKey)
-		}
+	if rerr := e.recomputeSingleTargetAndFamilyWithHash(ctx, root, targetKey, relPath, hashHex, finalChangedAt); rerr != nil {
 		return fmt.Errorf("recompute links and family for %q: %w", targetKey, rerr)
 	}
 	return nil
 }
 
-// reindexSingleTargetBestEffort refreshes one target after apply/revert without
-// failing the already-committed file transition.
-func (e *CoreEngine) reindexSingleTargetBestEffort(ctx context.Context, root memory.RootEntry, relPath, confined string) {
-	_ = e.reindexSingleTarget(ctx, root, relPath, confined)
+// reindexSingleTargetBestEffortWithPre refreshes one target after apply/revert
+// without failing the already-committed file transition.
+func (e *CoreEngine) reindexSingleTargetBestEffortWithPre(
+	ctx context.Context,
+	root memory.RootEntry,
+	relPath, confined string,
+	preBytes []byte,
+	preExisted, hasPre bool,
+) {
+	_ = e.reindexSingleTargetWithPre(ctx, root, relPath, confined, preBytes, preExisted, hasPre)
 }
 
 type targetUpsertInput struct {
@@ -2246,25 +2367,27 @@ func (e *CoreEngine) computeDriftDetailed(
 			// #34: Check if the new file hash matches the latest applied proposal
 			// snapshot for this target (e.g. applied by another host sharing proposal_store).
 			var appliedPropID, appliedPostSHA string
+			var appliedPreContent []byte
+			var appliedPreExisted int
 			snapErr := e.handles.RO.QueryRowContext(ctx, `
-				SELECT fs.proposal_id, fs.post_sha
+				SELECT fs.proposal_id, fs.post_sha, fs.pre_content, fs.existed
 				FROM file_snapshots fs
 				JOIN proposals p ON p.proposal_id = fs.proposal_id
 				WHERE fs.root_id = ? AND fs.rel_path = ? AND p.status = 'applied'
 				  AND (p.snapshot_id = '' OR fs.snapshot_id = p.snapshot_id)
 				ORDER BY fs.created_at DESC LIMIT 1`,
 				t.rootID, cleanRelPath(t.relPath),
-			).Scan(&appliedPropID, &appliedPostSHA)
+			).Scan(&appliedPropID, &appliedPostSHA, &appliedPreContent, &appliedPreExisted)
 			if snapErr == nil && appliedPostSHA != "" && appliedPostSHA == newHash {
 				if markMissing {
-					// P2b: Refresh the FULL search index (title, summary, headings, body_excerpt,
-					// FTS5/trigram) before marking the new revision current; if refresh fails,
-					// keep content_hash unadvanced and report modified so the next check retries.
+					// P2b + #180: Refresh the FULL search index using the snapshot's
+					// pre_content to separate curated columns from frontmatter changes;
+					// content_hash advances atomically with link/family recompute (Arch P3a).
 					var reindexErr error
 					if root, rerr := e.getRootByID(ctx, t.rootID); rerr != nil {
 						reindexErr = rerr
 					} else {
-						reindexErr = e.reindexSingleTarget(ctx, root, t.relPath, confined)
+						reindexErr = e.reindexSingleTargetWithPre(ctx, root, t.relPath, confined, appliedPreContent, appliedPreExisted == 1, true)
 					}
 					if reindexErr != nil {
 						drift = append(drift, memory.DriftItem{
@@ -2848,6 +2971,11 @@ func extractFileMetadata(absPath, relPath string, root memory.RootEntry) (parsed
 	if fi, serr := os.Stat(absPath); serr == nil {
 		modTime = fi.ModTime().UTC().Format(time.RFC3339)
 	}
+	meta, hashHex := extractFileMetadataFromBytes(data, modTime, relPath, root)
+	return meta, hashHex, nil
+}
+
+func extractFileMetadataFromBytes(data []byte, modTime, relPath string, root memory.RootEntry) (parsedFileMeta, string) {
 	hashHex := sha256Hex(data)
 	relSlash := cleanRelPath(relPath)
 
@@ -3018,7 +3146,7 @@ func extractFileMetadata(absPath, relPath string, root memory.RootEntry) (parsed
 	if !hasFrontmatterSummary {
 		meta.Unresolved = true
 	}
-	return meta, hashHex, nil
+	return meta, hashHex
 }
 
 func inferGenericRole(relPath, defaultRole string) string {

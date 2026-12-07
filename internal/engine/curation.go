@@ -395,11 +395,168 @@ func sameFoldedStringSet(a, b []string) bool {
 	return true
 }
 
-// exportSQLiteCurationIfMissing (#139, #143, #158): when curation.yaml does NOT
-// exist on disk yet (e.g., upgrading a DB curated before curation.file defaulted
-// to durable YAML, or a deleted overlay file), export ALL curated SQLite columns
-// into ov and write curation.yaml instead of wiping them on crawl.
-// Refuses to recreate a missing parent directory when curation.file is explicitly set.
+// replayCurationAudit replays target curation and root-adoption audit events
+// chronologically so missing-overlay rebuild and missing-overlay single-target
+// reindex can recover exact explicit curation entries (including across
+// root_id adoption — #166, #169, #181, Arch P2b).
+func (e *CoreEngine) replayCurationAudit(ctx context.Context) (map[string]CurationEntry, map[string]bool) {
+	auditEntries := make(map[string]CurationEntry)
+	legacyAuditCurated := make(map[string]bool)
+	aRows, aerr := e.handles.RO.QueryContext(ctx, `
+		SELECT event_type, entity_id, COALESCE(before_json, ''), COALESCE(after_json, '')
+		FROM audit_events
+		WHERE event_type IN ('target.upsert', 'target.curation_remove', 'target.curation_rename', 'target.curation_update', 'target.feedback', 'root.adopt_id')
+		ORDER BY rowid ASC`)
+	if aerr != nil {
+		return auditEntries, legacyAuditCurated
+	}
+	defer aRows.Close()
+
+	for aRows.Next() {
+		var evType, eid, beforeRaw, afterRaw string
+		if aRows.Scan(&evType, &eid, &beforeRaw, &afterRaw) != nil || eid == "" {
+			continue
+		}
+		switch evType {
+		case "target.upsert":
+			var after struct {
+				CurationWrite bool           `json:"curation_write"`
+				CurationEntry *CurationEntry `json:"curation_entry"`
+			}
+			if json.Unmarshal([]byte(afterRaw), &after) == nil && after.CurationWrite {
+				if after.CurationEntry != nil {
+					if isEmptyCurationEntry(*after.CurationEntry) {
+						delete(auditEntries, eid)
+					} else {
+						auditEntries[eid] = *after.CurationEntry
+					}
+					delete(legacyAuditCurated, eid)
+				} else {
+					legacyAuditCurated[eid] = true
+				}
+			}
+		case "target.curation_remove":
+			delete(auditEntries, eid)
+			delete(legacyAuditCurated, eid)
+		case "target.curation_rename":
+			var before struct {
+				OldKey string `json:"old_key"`
+			}
+			_ = json.Unmarshal([]byte(beforeRaw), &before)
+			var after struct {
+				CurationEntry *CurationEntry `json:"curation_entry"`
+			}
+			_ = json.Unmarshal([]byte(afterRaw), &after)
+			if after.CurationEntry != nil {
+				if !isEmptyCurationEntry(*after.CurationEntry) {
+					auditEntries[eid] = *after.CurationEntry
+				}
+				delete(legacyAuditCurated, eid)
+			} else if before.OldKey != "" {
+				if oldEntry, ok := auditEntries[before.OldKey]; ok {
+					auditEntries[eid] = oldEntry
+				} else if legacyAuditCurated[before.OldKey] {
+					legacyAuditCurated[eid] = true
+				}
+			}
+			if before.OldKey != "" && before.OldKey != eid {
+				delete(auditEntries, before.OldKey)
+				delete(legacyAuditCurated, before.OldKey)
+			}
+		case "target.curation_update":
+			var after struct {
+				CurationEntry *CurationEntry `json:"curation_entry"`
+			}
+			if json.Unmarshal([]byte(afterRaw), &after) == nil && after.CurationEntry != nil {
+				if isEmptyCurationEntry(*after.CurationEntry) {
+					delete(auditEntries, eid)
+				} else {
+					auditEntries[eid] = *after.CurationEntry
+				}
+				delete(legacyAuditCurated, eid)
+			}
+		case "target.feedback":
+			var after struct {
+				Signal     string `json:"signal"`
+				VerifiedAt string `json:"verified_at"`
+			}
+			if json.Unmarshal([]byte(afterRaw), &after) == nil && after.Signal == "verified" && strings.TrimSpace(after.VerifiedAt) != "" {
+				cur := auditEntries[eid]
+				cur.VerifiedAt = strings.TrimSpace(after.VerifiedAt)
+				auditEntries[eid] = cur
+			}
+		case "root.adopt_id":
+			var before, after struct {
+				RootID string `json:"root_id"`
+			}
+			_ = json.Unmarshal([]byte(beforeRaw), &before)
+			_ = json.Unmarshal([]byte(afterRaw), &after)
+			oldID := strings.TrimSpace(before.RootID)
+			newID := strings.TrimSpace(after.RootID)
+			if oldID != "" && newID != "" && oldID != newID {
+				oldPref := oldID + ":"
+				newPref := newID + ":"
+				rekeyed := make(map[string]CurationEntry, len(auditEntries))
+				for k, v := range auditEntries {
+					nk := k
+					if strings.HasPrefix(k, oldPref) {
+						nk = newPref + strings.TrimPrefix(k, oldPref)
+					}
+					if strings.HasPrefix(v.SupersededBy, oldPref) {
+						v.SupersededBy = newPref + strings.TrimPrefix(v.SupersededBy, oldPref)
+					}
+					rekeyed[nk] = v
+				}
+				auditEntries = rekeyed
+				rekeyedLegacy := make(map[string]bool, len(legacyAuditCurated))
+				for k, v := range legacyAuditCurated {
+					if strings.HasPrefix(k, oldPref) {
+						rekeyedLegacy[newPref+strings.TrimPrefix(k, oldPref)] = v
+					} else {
+						rekeyedLegacy[k] = v
+					}
+				}
+				legacyAuditCurated = rekeyedLegacy
+			}
+		}
+	}
+	return auditEntries, legacyAuditCurated
+}
+
+// isCuratedStatusDiff reports whether (rowStatus, rowSupBy) represents a genuine
+// curation override over (baseStatus, baseSupBy), ignoring version-family
+// heuristics (superseded_heuristic, draft stem, master stem) unless explicitly
+// curated in audit_events.
+func isCuratedStatusDiff(relPath, rowStatus, rowSupBy, baseStatus, baseSupBy, auditedStatus string) bool {
+	rowStatus = strings.TrimSpace(rowStatus)
+	rowSupBy = strings.TrimSpace(rowSupBy)
+	baseStatus = strings.TrimSpace(baseStatus)
+	baseSupBy = strings.TrimSpace(baseSupBy)
+	if rowStatus == "" || rowStatus == "superseded_heuristic" {
+		return false
+	}
+	fam := computeVersionFamily(relPath)
+	if rowStatus == "draft" && fam.IsDraft && auditedStatus != "draft" {
+		return false
+	}
+	if rowStatus == "canonical" && fam.IsMaster && rowSupBy == "" && baseStatus == "active" && auditedStatus != "canonical" {
+		return false
+	}
+	if rowStatus != baseStatus {
+		return true
+	}
+	if rowSupBy != "" && rowSupBy != baseSupBy {
+		return true
+	}
+	return false
+}
+
+// exportSQLiteCurationIfMissing (#139, #143, #158, #162, #166, #169, #181): when
+// curation.yaml does NOT exist on disk yet, export genuinely curated SQLite
+// columns into ov and write curation.yaml instead of wiping them on crawl,
+// without mistaking frontmatter metadata or role_rules/default_role config
+// changes for curation. Refuses to recreate a missing parent directory when
+// curation.file is explicitly set.
 func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *CurationOverlay) (int, string, error) {
 	curPath, err := e.curationFilePath()
 	if err != nil || curPath == "" {
@@ -418,94 +575,7 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		}
 	}
 
-	// #166: Replay curation audit events chronologically so missing overlays can be
-	// rebuilt directly from the exact CurationEntry values recorded on curation writes
-	// (respecting subsequent remove/rename/verified events) without guessing from
-	// potentially stale crawl-derived SQLite columns.
-	auditEntries := make(map[string]CurationEntry)
-	legacyAuditCurated := make(map[string]bool)
-	if aRows, aerr := e.handles.RO.QueryContext(ctx, `
-		SELECT event_type, entity_id, COALESCE(before_json, ''), COALESCE(after_json, '')
-		FROM audit_events
-		WHERE event_type IN ('target.upsert', 'target.curation_remove', 'target.curation_rename', 'target.curation_update', 'target.feedback')
-		ORDER BY rowid ASC`); aerr == nil {
-		for aRows.Next() {
-			var evType, eid, beforeRaw, afterRaw string
-			if aRows.Scan(&evType, &eid, &beforeRaw, &afterRaw) != nil || eid == "" {
-				continue
-			}
-			switch evType {
-			case "target.upsert":
-				var after struct {
-					CurationWrite bool           `json:"curation_write"`
-					CurationEntry *CurationEntry `json:"curation_entry"`
-				}
-				if json.Unmarshal([]byte(afterRaw), &after) == nil && after.CurationWrite {
-					if after.CurationEntry != nil {
-						if isEmptyCurationEntry(*after.CurationEntry) {
-							delete(auditEntries, eid)
-						} else {
-							auditEntries[eid] = *after.CurationEntry
-						}
-						delete(legacyAuditCurated, eid)
-					} else {
-						legacyAuditCurated[eid] = true
-					}
-				}
-			case "target.curation_remove":
-				delete(auditEntries, eid)
-				delete(legacyAuditCurated, eid)
-			case "target.curation_rename":
-				var before struct {
-					OldKey string `json:"old_key"`
-				}
-				_ = json.Unmarshal([]byte(beforeRaw), &before)
-				var after struct {
-					CurationEntry *CurationEntry `json:"curation_entry"`
-				}
-				_ = json.Unmarshal([]byte(afterRaw), &after)
-				if after.CurationEntry != nil {
-					if !isEmptyCurationEntry(*after.CurationEntry) {
-						auditEntries[eid] = *after.CurationEntry
-					}
-					delete(legacyAuditCurated, eid)
-				} else if before.OldKey != "" {
-					if oldEntry, ok := auditEntries[before.OldKey]; ok {
-						auditEntries[eid] = oldEntry
-					} else if legacyAuditCurated[before.OldKey] {
-						legacyAuditCurated[eid] = true
-					}
-				}
-				if before.OldKey != "" && before.OldKey != eid {
-					delete(auditEntries, before.OldKey)
-					delete(legacyAuditCurated, before.OldKey)
-				}
-			case "target.curation_update":
-				var after struct {
-					CurationEntry *CurationEntry `json:"curation_entry"`
-				}
-				if json.Unmarshal([]byte(afterRaw), &after) == nil && after.CurationEntry != nil {
-					if isEmptyCurationEntry(*after.CurationEntry) {
-						delete(auditEntries, eid)
-					} else {
-						auditEntries[eid] = *after.CurationEntry
-					}
-					delete(legacyAuditCurated, eid)
-				}
-			case "target.feedback":
-				var after struct {
-					Signal     string `json:"signal"`
-					VerifiedAt string `json:"verified_at"`
-				}
-				if json.Unmarshal([]byte(afterRaw), &after) == nil && after.Signal == "verified" && strings.TrimSpace(after.VerifiedAt) != "" {
-					cur := auditEntries[eid]
-					cur.VerifiedAt = strings.TrimSpace(after.VerifiedAt)
-					auditEntries[eid] = cur
-				}
-			}
-		}
-		aRows.Close()
-	}
+	auditEntries, legacyAuditCurated := e.replayCurationAudit(ctx)
 
 	rootCache := make(map[string]memory.RootEntry)
 	loadRoot := func(rid string) (memory.RootEntry, bool) {
@@ -552,25 +622,12 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		if hasAuditEntry && isEmptyCurationEntry(exactEntry) {
 			hasAuditEntry = false
 		}
+		isLegacyAudit := legacyAuditCurated[tk]
 		tags := unmarshalStringSlice(tagsJSON)
 		aliases := unmarshalStringSlice(aliasJSON)
-		hasEnriched := strings.TrimSpace(enrSum) != "" || len(aliases) > 0 || strings.TrimSpace(verAt) != "" || strings.TrimSpace(enrHash) != ""
-		hasCuratedStatus := canon == "superseded" || canon == "archived" || (canon == "canonical" && !computeVersionFamily(relPath).IsMaster)
-		hasCuratedWeight := math.Abs(weight-1.0) > 0.0001 && weight >= 0.5 && weight <= 2.0
-		isLegacyAudit := legacyAuditCurated[tk]
-		// #162: Fast-skip targets with zero curation signals so ordinary file edits
-		// or config changes (default_role / role_rules) are NEVER pinned as curation.
-		if !hasAuditEntry && !isLegacyAudit && !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
-			continue
-		}
 
-		// Compare against a fresh crawl of the file on disk and check content_hash:
-		//   - #169: When the file on disk is UNCHANGED (base != nil && !fileChanged),
-		//     live SQLite reflects the latest state (including multi-machine shared
-		//     curation.yaml, hand-edits, adopted root IDs, and rewritten superseded_by),
-		//     so diff live SQLite against base instead of rolling back to stale local audit.
-		//   - #166: When the file on disk CHANGED (or is unreadable), prefer audit_events'
-		//     exact CurationEntry so post-curation file edits are never pinned stale.
+		// Compare against a fresh crawl of the file on disk FIRST so frontmatter
+		// aliases/status/weight on never-curated docs never count as curation (#181).
 		var base *targetUpsertInput
 		if root, ok := loadRoot(rootID); ok {
 			if confined, cerr := confinedPath(root.AbsPath, relPath, false); cerr == nil {
@@ -582,6 +639,31 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		}
 		fileChanged := base != nil && rowHash != "" && !strings.EqualFold(rowHash, base.ContentHash)
 
+		hasEnrichedOnly := strings.TrimSpace(enrSum) != "" || strings.TrimSpace(enrHash) != ""
+		hasDiffedAliases := len(aliases) > 0 && (base == nil || (!fileChanged && !sameFoldedStringSet(aliases, base.Aliases)))
+		hasDiffedVerifiedAt := strings.TrimSpace(verAt) != "" && (base == nil || (!fileChanged && strings.TrimSpace(verAt) != strings.TrimSpace(base.VerifiedAt)))
+		hasDiffedStatus := false
+		if base != nil && !fileChanged {
+			hasDiffedStatus = isCuratedStatusDiff(relPath, canon, supBy, base.CanonicalStatus, base.SupersededBy, exactEntry.CanonicalStatus)
+		} else if base == nil {
+			hasDiffedStatus = canon == "superseded" || canon == "archived" || (canon == "canonical" && !computeVersionFamily(relPath).IsMaster)
+		}
+		hasDiffedWeight := weight >= 0.5 && weight <= 2.0 && ((base == nil && math.Abs(weight-1.0) > 0.0001) || (base != nil && !fileChanged && math.Abs(weight-base.AuthorityWeight) > 0.0001))
+		hasDiffedFileFields := base != nil && !fileChanged && (
+			(title != "" && title != base.Title) ||
+				(summary != "" && summary != base.Summary) ||
+				(len(tags) > 0 && !sameFoldedStringSet(tags, base.Tags)) ||
+				(scope != "" && scope != base.Scope))
+
+		// #162 + #181: Fast-skip targets with zero genuine curation signals so
+		// ordinary file edits, frontmatter metadata, or role_rules/default_role
+		// config changes are NEVER pinned as curation.
+		if !hasAuditEntry && !isLegacyAudit && !hasEnrichedOnly && !hasDiffedAliases && !hasDiffedVerifiedAt && !hasDiffedStatus && !hasDiffedWeight && !hasDiffedFileFields {
+			continue
+		}
+
+		// #166: When the file on disk CHANGED (or is unreadable), prefer audit_events'
+		// exact CurationEntry so post-curation file edits are never pinned stale.
 		if hasAuditEntry && (fileChanged || base == nil) {
 			exactEntry.UpdatedAt = nowStr
 			exactEntry.UpdatedBy = "sqlite-auto-export"
@@ -602,9 +684,8 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		}
 
 		// #166a: When the file changed on disk and the target has NO curation audit
-		// record, frontmatter fields (aliases, verified_at, canonical_status,
-		// authority_weight) cannot be distinguished from edited frontmatter — export
-		// ONLY enriched_summary and enriched_hash above.
+		// record, frontmatter fields cannot be distinguished from edited frontmatter —
+		// export ONLY enriched_summary and enriched_hash above.
 		if fileChanged && !isLegacyAudit {
 			if !changed {
 				continue
@@ -616,36 +697,39 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			continue
 		}
 
-		if !fileChanged {
-			if len(aliases) > 0 && (base == nil || !sameFoldedStringSet(aliases, base.Aliases)) {
-				entry.Aliases = aliases
-				changed = true
-			}
-			if strings.TrimSpace(verAt) != "" && (base == nil || strings.TrimSpace(verAt) != strings.TrimSpace(base.VerifiedAt)) {
-				entry.VerifiedAt = strings.TrimSpace(verAt)
-				changed = true
-			}
+		if hasDiffedAliases {
+			entry.Aliases = aliases
+			changed = true
 		}
-		if hasCuratedStatus && (base == nil || canon != base.CanonicalStatus || (strings.TrimSpace(supBy) != "" && strings.TrimSpace(supBy) != strings.TrimSpace(base.SupersededBy))) {
+		if hasDiffedVerifiedAt {
+			entry.VerifiedAt = strings.TrimSpace(verAt)
+			changed = true
+		}
+		if hasDiffedStatus || (isLegacyAudit && fileChanged && isCuratedStatusDiff(relPath, canon, supBy, base.CanonicalStatus, base.SupersededBy, "")) {
 			entry.CanonicalStatus = canon
 			if strings.TrimSpace(supBy) != "" {
 				entry.SupersededBy = strings.TrimSpace(supBy)
 			}
 			changed = true
 		}
-		if hasCuratedWeight && (base == nil || math.Abs(weight-base.AuthorityWeight) > 0.0001) {
+		if hasDiffedWeight || (isLegacyAudit && fileChanged && weight >= 0.5 && weight <= 2.0 && math.Abs(weight-base.AuthorityWeight) > 0.0001) {
 			w := clampAuthorityWeight(weight)
 			entry.AuthorityWeight = &w
 			changed = true
 		}
 
-		// #162 + #166b + #169: Export diffed crawl-derived metadata when the file is
-		// unchanged (live SQLite truth for local, multi-machine, hand-edited, and
-		// adopted-root rows) or for legacy pre-curation_entry audit rows (omitting
-		// file-body fields when fileChanged so edits are never pinned stale).
+		// #162 + #166b + #169 + #181 + Arch P2b:
+		// - Config-independent file fields (scope, title, summary, tags): when
+		//   the file is unchanged (!fileChanged && base != nil), a SQLite diff
+		//   against base can only come from curation (local, multi-machine, or
+		//   hand-edit), never from role_rules/default_role changes.
+		// - Config-dependent fields (role, knowledge_kind, volatility): export
+		//   ONLY when backed by curation evidence for that field (exactEntry sets
+		//   that field, or legacy pre-curation_entry audit) so adding role_rules
+		//   or changing default_role never pins old roles onto curated docs (#181).
 		if (!fileChanged && base != nil) || isLegacyAudit {
 			if base != nil {
-				if role != "" && role != base.Role {
+				if (isLegacyAudit || exactEntry.Role != "") && role != "" && role != base.Role {
 					entry.Role = role
 					changed = true
 				}
@@ -667,37 +751,43 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 						changed = true
 					}
 				}
-				if kk != "" && kk != base.KnowledgeKind {
+				if (isLegacyAudit || exactEntry.KnowledgeKind != "") && kk != "" && kk != base.KnowledgeKind {
 					entry.KnowledgeKind = kk
 					changed = true
 				}
-				if vol != "" && vol != base.Volatility {
+				if (isLegacyAudit || exactEntry.Volatility != "") && vol != "" && vol != base.Volatility {
 					entry.Volatility = vol
 					changed = true
 				}
 			} else {
-				if role != "" {
+				if (isLegacyAudit || exactEntry.Role != "") && role != "" {
 					entry.Role = role
+					changed = true
 				}
 				if scope != "" {
 					entry.Scope = scope
+					changed = true
 				}
 				if title != "" {
 					entry.Title = title
+					changed = true
 				}
 				if summary != "" {
 					entry.Summary = summary
+					changed = true
 				}
 				if len(tags) > 0 {
 					entry.Tags = tags
+					changed = true
 				}
-				if kk != "" {
+				if (isLegacyAudit || exactEntry.KnowledgeKind != "") && kk != "" {
 					entry.KnowledgeKind = kk
+					changed = true
 				}
-				if vol != "" {
+				if (isLegacyAudit || exactEntry.Volatility != "") && vol != "" {
 					entry.Volatility = vol
+					changed = true
 				}
-				changed = true
 			}
 		}
 
@@ -1455,6 +1545,15 @@ func (e *CoreEngine) recomputeLinksAndFamilies(ctx context.Context) (int, error)
 // affected destination inlink_counts, parent_skill_key, and its single version
 // family without re-reading the entire corpus from disk (#113).
 func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root memory.RootEntry, targetKey, relPath string) error {
+	return e.recomputeSingleTargetAndFamilyWithHash(ctx, root, targetKey, relPath, "", "")
+}
+
+// recomputeSingleTargetAndFamilyWithHash runs the single-target link/family
+// recompute and, when commitHash is non-empty, atomically advances the target's
+// content_hash (and content_changed_at) in the SAME transaction (Arch P3a).
+// If the transaction fails or ctx is cancelled, content_hash remains unadvanced
+// with zero compensating writes required so the next check_drift always retries.
+func (e *CoreEngine) recomputeSingleTargetAndFamilyWithHash(ctx context.Context, root memory.RootEntry, targetKey, relPath, commitHash, commitChangedAt string) error {
 	ov, oerr := e.loadCurationOverlay()
 	if oerr != nil {
 		ov = CurationOverlay{Version: 1, Targets: map[string]CurationEntry{}}
@@ -1711,6 +1810,18 @@ func (e *CoreEngine) recomputeSingleTargetAndFamily(ctx context.Context, root me
 				m.info.FamilyKey, effStatus, effSup, m.rec.targetID); err != nil {
 				return err
 			}
+		}
+	}
+
+	if commitHash != "" {
+		nowStr := e.nowRFC3339()
+		changedAt := commitChangedAt
+		if changedAt == "" {
+			changedAt = nowStr
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET content_hash = ?, content_changed_at = ?, updated_at = ? WHERE target_key = ?`,
+			commitHash, changedAt, nowStr, targetKey); err != nil {
+			return err
 		}
 	}
 

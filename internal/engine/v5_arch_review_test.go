@@ -1890,3 +1890,494 @@ path_rules:
 		t.Fatalf("#184: expected original content restored, got %q", string(got))
 	}
 }
+
+func TestRound10_180_NoOverlayFrontmatterPatchApplyRevertAndSecondHost(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+
+	origFM := "---\ntitle: Beacon Runbook\nstatus: archived\nauthority_weight: 1.5\naliases:\n  - legacy-beacon\n---\n# Beacon Runbook\nUnique_180_token runbook steps.\n"
+	docPath := filepath.Join(wsDir, "docs", "beacon.md")
+	_ = os.WriteFile(docPath, []byte(origFM), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, ".sidera-policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	makeCfg := func(dbSubdir string) config.Config {
+		dbDir := filepath.Join(tmp, dbSubdir)
+		_ = os.MkdirAll(dbDir, 0o755)
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(dbDir, "memory.db")
+		cfg.ProposalStore.Dir = storeDir
+		// Deliberately leave cfg.Curation.File empty (no curation block, default sibling curation.yaml absent).
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+			PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+		}}
+		return cfg
+	}
+
+	m1Cfg := makeCfg("m1")
+	m2Cfg := makeCfg("m2")
+	eng1, err := engine.Open(ctx, m1Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng1.Close()
+	eng2, err := engine.Open(ctx, m2Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	// Both machines index the initial archived frontmatter doc; neither creates curation.yaml.
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Worker proposes removing status: archived, resetting authority_weight to 1.0, and removing aliases.
+	patchUnarchive := strings.Join([]string{
+		"--- a/docs/beacon.md",
+		"+++ b/docs/beacon.md",
+		"@@ -1,9 +1,6 @@",
+		" ---",
+		" title: Beacon Runbook",
+		"-status: archived",
+		"-authority_weight: 1.5",
+		"-aliases:",
+		"-  - legacy-beacon",
+		"+authority_weight: 1.0",
+		" ---",
+		" # Beacon Runbook",
+		" Unique_180_token runbook steps.",
+		"",
+	}, "\n")
+	pResp, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-180-UNARCHIVE",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			RiskClass:  "doc_update",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/beacon.md",
+			BaseSHA:    shaHex(origFM),
+			Summary:    "Unarchive beacon runbook and reset weight/aliases",
+			Patch:      patchUnarchive,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-180-UNARCHIVE", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pResp.Proposal.PatchRev, ExpectedPatchSHA: pResp.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("#180 apply failed: err=%v res=%+v", err, res)
+	}
+
+	// Run guardian SOP steps on Machine 1: check_drift + bare presaturate.
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", IncludeUntracked: true, Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify NO spurious curation.yaml was created, row follows new file, and Recall returns it!
+	if _, serr := os.Stat(filepath.Join(filepath.Dir(m1Cfg.Database.Path), "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("#180: bare discover on Machine 1 created spurious curation.yaml!")
+	}
+	checkRow := func(label string, eng *engine.CoreEngine, wantStatus string, wantWeight float64, wantAliases int) {
+		t.Helper()
+		cat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		if err != nil {
+			t.Fatalf("%s catalog: %v", label, err)
+		}
+		for _, tgt := range cat.Targets {
+			if tgt.TargetKey == "ws:docs/beacon.md" {
+				if tgt.CanonicalStatus != wantStatus || tgt.AuthorityWeight != wantWeight || len(tgt.Aliases) != wantAliases {
+					t.Fatalf("#180 %s: got status=%q weight=%v aliases=%v, want status=%q weight=%v aliases=%d",
+						label, tgt.CanonicalStatus, tgt.AuthorityWeight, tgt.Aliases, wantStatus, wantWeight, wantAliases)
+				}
+				return
+			}
+		}
+		t.Fatalf("#180 %s: ws:docs/beacon.md not found", label)
+	}
+	checkRow("m1-after-apply", eng1, "active", 1.0, 0)
+	rec1, err := eng1.Recall(ctx, memory.RecallRequest{Query: "Unique_180_token", Include: []string{"targets"}, SkipTelemetry: true})
+	if err != nil || len(rec1.Targets) == 0 {
+		t.Fatalf("#180: Machine 1 recall failed to return unarchived doc: err=%v targets=%+v", err, rec1.Targets)
+	}
+
+	// Machine 2 runs sync_proposals -> check_drift (applied_elsewhere) -> bare presaturate.
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil || len(d2.Drift) != 1 || d2.Drift[0].Kind != "applied_elsewhere" {
+		t.Fatalf("#180: expected applied_elsewhere on Machine 2, got err=%v drift=%+v", err, d2.Drift)
+	}
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, serr := os.Stat(filepath.Join(filepath.Dir(m2Cfg.Database.Path), "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("#180: bare discover on Machine 2 created spurious curation.yaml!")
+	}
+	checkRow("m2-after-applied-elsewhere", eng2, "active", 1.0, 0)
+
+	// Revert on Machine 1 -> row MUST immediately return to archived/1.5/1 alias with NO curation.yaml!
+	if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-180-UNARCHIVE", Decision: "revert", Actor: "guardian-agent",
+	}); err != nil || res.Status != "reverted" {
+		t.Fatalf("#180 revert failed: err=%v res=%+v", err, res)
+	}
+	checkRow("m1-after-revert", eng1, "archived", 1.5, 1)
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, serr := os.Stat(filepath.Join(filepath.Dir(m1Cfg.Database.Path), "curation.yaml")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("#180: bare discover after revert created spurious curation.yaml!")
+	}
+	checkRow("m1-after-revert-discover", eng1, "archived", 1.5, 1)
+}
+
+func TestRound10_181_NoOverlayRoleRulesAndAdoptedRootAuditReplay(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "other"), 0o755)
+
+	// a.md: never curated, carries frontmatter aliases & weight.
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "a.md"), []byte("---\naliases:\n  - gateway\nauthority_weight: 1.4\n---\n# Doc A\nFrontmatter only.\n"), 0o644)
+	// b.md: curated with aliases ONLY (no role curation), then overlay deleted.
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "b.md"), []byte("# Doc B\nAlias curated.\n"), 0o644)
+	// c.md: plain uncurated doc.
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "c.md"), []byte("# Doc C\nPlain doc.\n"), 0o644)
+	// d.md: curated with role=domain under an ad-hoc root ID that will be adopted into ws.
+	_ = os.WriteFile(filepath.Join(wsDir, "other", "d.md"), []byte("# Doc D\nAdopted root role curation.\n"), 0o644)
+
+	dbPath := filepath.Join(tmp, "memory.db")
+	curPath := filepath.Join(tmp, "curation.yaml")
+
+	// Start with ad-hoc root (no config roots) and curate d.md with role=domain so adoptRootID is exercised too!
+	cfg0 := config.Default()
+	cfg0.Database.Path = dbPath
+	cfg0.Curation.File = curPath
+	eng0, err := engine.Open(ctx, cfg0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng0.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", RootPaths: []string{wsDir}, Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	catRoots, _ := eng0.Catalog(ctx, memory.CatalogRequest{View: "roots"})
+	if len(catRoots.ScanRoots) != 1 {
+		t.Fatalf("expected 1 ad-hoc root, got %+v", catRoots.ScanRoots)
+	}
+	adhocID := catRoots.ScanRoots[0].RootID
+	if _, err := eng0.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: adhocID, RelPath: "other/d.md", Role: "domain", Actor: "guardian-agent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng0.Close()
+
+	// Adopt adhocID -> ws in config, curate b.md with aliases ONLY (no role!).
+	cfg1 := config.Default()
+	cfg1.Database.Path = dbPath
+	cfg1.Curation.File = curPath
+	cfg1.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+	eng1, err := engine.Open(ctx, cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "docs/b.md", Aliases: []string{"curated-b"}, Actor: "guardian-agent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng1.Close()
+
+	// Delete curation.yaml, add role_rules: [{glob: "docs/**", role: domain}], reopen and discover!
+	if err := os.Remove(curPath); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := config.Default()
+	cfg2.Database.Path = dbPath
+	cfg2.Curation.File = curPath
+	cfg2.ScanRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge",
+		RoleRules: []config.RoleRuleConfig{{Glob: "docs/**", Role: "domain"}},
+	}}
+	eng2, err := engine.Open(ctx, cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := eng2.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]memory.TargetSummary{}
+	for _, tgt := range cat.Targets {
+		byKey[tgt.TargetKey] = tgt
+	}
+	// All three docs/** files MUST pick up role: domain from role_rules!
+	for _, k := range []string{"ws:docs/a.md", "ws:docs/b.md", "ws:docs/c.md"} {
+		if byKey[k].Role != "domain" {
+			t.Fatalf("#181: expected %s to take new role_rules role=domain, got %q", k, byKey[k].Role)
+		}
+	}
+	// b.md MUST keep its curated alias; d.md MUST keep its pre-adoption curated role=domain!
+	if len(byKey["ws:docs/b.md"].Aliases) != 1 || byKey["ws:docs/b.md"].Aliases[0] != "curated-b" {
+		t.Fatalf("#181: expected b.md curated alias preserved, got %+v", byKey["ws:docs/b.md"].Aliases)
+	}
+	if byKey["ws:other/d.md"].Role != "domain" {
+		t.Fatalf("#181/#169: expected adopted-root curated role=domain on other/d.md preserved, got %q", byKey["ws:other/d.md"].Role)
+	}
+	// Verify rebuilt curation.yaml does NOT mention a.md or c.md, and does NOT pin role on b.md!
+	rawCur, err := os.ReadFile(curPath)
+	if err != nil {
+		t.Fatalf("#181: expected rebuilt curation.yaml for b.md & d.md: %v", err)
+	}
+	curText := string(rawCur)
+	if strings.Contains(curText, "ws:docs/a.md") || strings.Contains(curText, "ws:docs/c.md") {
+		t.Fatalf("#181: uncurated a.md/c.md must NOT be exported into curation.yaml:\n%s", curText)
+	}
+	if strings.Contains(curText, "role: knowledge") || strings.Contains(curText, "knowledge_kind: note") {
+		t.Fatalf("#181: old config role/knowledge_kind must NOT be pinned into curation.yaml:\n%s", curText)
+	}
+}
+
+func TestArchReReview_P2bAndP3a_CuratedTitleSummaryTagsAndAtomicHashRetry(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+
+	origGuide := "# Orig Guide\nOriginal summary paragraph.\n"
+	origPlain := "# Orig Plain\nPlain uncurated paragraph.\n"
+	targetDoc := "# Target Doc\nReferenced destination.\n"
+	guidePath := filepath.Join(wsDir, "docs", "guide.md")
+	plainPath := filepath.Join(wsDir, "docs", "plain.md")
+	_ = os.WriteFile(guidePath, []byte(origGuide), 0o644)
+	_ = os.WriteFile(plainPath, []byte(origPlain), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "target.md"), []byte(targetDoc), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, ".sidera-policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	makeCfg := func(dbName, curName string) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Curation.File = filepath.Join(tmp, curName)
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+			PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+		}}
+		return cfg
+	}
+
+	engA, err := engine.Open(ctx, makeCfg("hostA.db", "curA.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engA.Close()
+	curBPath := filepath.Join(tmp, "curB.yaml")
+	engB, err := engine.Open(ctx, makeCfg("hostB.db", "curB.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engB.Close()
+
+	if _, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Arch P2b: Curate explicit title, summary, and tags on ws:docs/guide.md on Host B,
+	// leave ws:docs/plain.md uncurated, then delete curB.yaml!
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "docs/guide.md", Actor: "guardian-agent",
+		Title: "Curated Guide Title", Summary: "Curated Guide Summary", Tags: []string{"ops", "curated-tag"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(curBPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host A patches BOTH docs/guide.md (adding link to target.md + changing heading) and docs/plain.md.
+	p1, err := engA.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-P2B-GUIDE", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+			Scope: "docs", TargetRef: "ws:docs/guide.md", BaseSHA: shaHex(origGuide), Summary: "Update guide heading & link",
+			Patch: "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,2 +1,2 @@\n-# Orig Guide\n-Original summary paragraph.\n+# Rewritten Heading\n+See [Target](target.md) for details.\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := engA.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-P2B-GUIDE", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: p1.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("apply guide: err=%v res=%+v", err, res)
+	}
+	p2, err := engA.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-P2B-PLAIN", Kind: "file_patch", ChangeKind: "modify", RiskClass: "doc_update",
+			Scope: "docs", TargetRef: "ws:docs/plain.md", BaseSHA: shaHex(origPlain), Summary: "Update plain heading",
+			Patch: "--- a/docs/plain.md\n+++ b/docs/plain.md\n@@ -1,2 +1,2 @@\n-# Orig Plain\n-Plain uncurated paragraph.\n+# Fresh Plain Heading\n+Fresh plain summary.\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := engA.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-P2B-PLAIN", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: p2.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("apply plain: err=%v res=%+v", err, res)
+	}
+
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Arch P3a: Block BOTH knowledge_links insert AND any compensating content_hash update!
+	// Because content_hash is NOT advanced in tx 1 (it advances atomically inside tx 2),
+	// failure leaves content_hash at origGuide even when compensating writes are blocked!
+	hostBDB, err := sql.Open("sqlite", filepath.Join(tmp, "hostB.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostBDB.Close()
+	if _, err := hostBDB.Exec(`
+		CREATE TRIGGER fail_links_p3a BEFORE INSERT ON knowledge_links
+		BEGIN SELECT RAISE(ABORT, 'simulated link failure'); END;
+		CREATE TRIGGER fail_comp_hash_p3a BEFORE UPDATE OF content_hash ON knowledge_targets
+		WHEN NEW.target_key = 'ws:docs/guide.md' AND OLD.content_hash != NEW.content_hash AND NEW.content_hash = '` + shaHex(origGuide) + `'
+		BEGIN SELECT RAISE(ABORT, 'simulated compensating write failure'); END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	dFail, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawGuideMod := false
+	for _, item := range dFail.Drift {
+		if item.RelPath == "docs/guide.md" && item.Kind == "modified" {
+			sawGuideMod = true
+		}
+	}
+	if !sawGuideMod {
+		t.Fatalf("Arch P3a: expected docs/guide.md to report modified on tx 2 failure, got %+v", dFail.Drift)
+	}
+	var hashStillOld string
+	_ = hostBDB.QueryRow(`SELECT content_hash FROM knowledge_targets WHERE target_key = 'ws:docs/guide.md'`).Scan(&hashStillOld)
+	if hashStillOld != shaHex(origGuide) {
+		t.Fatalf("Arch P3a: content_hash must remain unadvanced on tx 2 failure without compensating write (got %s, want %s)", hashStillOld, shaHex(origGuide))
+	}
+
+	// Drop failure triggers -> next check_drift retries atomically and restores inlink_count = 1!
+	if _, err := hostBDB.Exec(`DROP TRIGGER fail_links_p3a; DROP TRIGGER fail_comp_hash_p3a;`); err != nil {
+		t.Fatal(err)
+	}
+	dRetry, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawApplied := false
+	for _, item := range dRetry.Drift {
+		if item.RelPath == "docs/guide.md" && item.Kind == "applied_elsewhere" {
+			sawApplied = true
+		}
+	}
+	if !sawApplied {
+		t.Fatalf("Arch P3a: expected applied_elsewhere on retry, got %+v", dRetry.Drift)
+	}
+	var inlinks int
+	_ = hostBDB.QueryRow(`SELECT inlink_count FROM knowledge_targets WHERE target_key = 'ws:docs/target.md'`).Scan(&inlinks)
+	if inlinks != 1 {
+		t.Fatalf("Arch P3a: expected target.md inlink_count=1 after retry, got %d", inlinks)
+	}
+
+	// Arch P2b: Verify SQLite row kept curated title/summary/tags on guide.md while plain.md picked up new heading!
+	checkTargets := func(stage string) {
+		t.Helper()
+		cat, err := engB.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byKey := map[string]memory.TargetSummary{}
+		for _, tgt := range cat.Targets {
+			byKey[tgt.TargetKey] = tgt
+		}
+		g := byKey["ws:docs/guide.md"]
+		if g.Title != "Curated Guide Title" || g.Summary != "Curated Guide Summary" || len(g.Tags) != 2 {
+			t.Fatalf("Arch P2b (%s): curated title/summary/tags lost on guide.md: got %+v", stage, g)
+		}
+		p := byKey["ws:docs/plain.md"]
+		if p.Title != "Fresh Plain Heading" || p.Summary != "Fresh plain summary." {
+			t.Fatalf("Arch P2b (%s): uncurated plain.md failed to pick up new file heading/summary: got %+v", stage, p)
+		}
+	}
+	checkTargets("after-applied-elsewhere")
+
+	// Now run bare presaturate on Host B with curB.yaml STILL missing -> rebuilt curB.yaml MUST contain
+	// guide.md's curated title, summary, and tags, and MUST NOT contain plain.md!
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	checkTargets("after-overlay-rebuild")
+	rebuiltBytes, err := os.ReadFile(curBPath)
+	if err != nil {
+		t.Fatalf("Arch P2b: expected rebuilt curB.yaml to exist: %v", err)
+	}
+	rebuilt := string(rebuiltBytes)
+	if !strings.Contains(rebuilt, "Curated Guide Title") || !strings.Contains(rebuilt, "Curated Guide Summary") || !strings.Contains(rebuilt, "curated-tag") {
+		t.Fatalf("Arch P2b: rebuilt curB.yaml omitted curated title/summary/tags:\n%s", rebuilt)
+	}
+	if strings.Contains(rebuilt, "ws:docs/plain.md") {
+		t.Fatalf("Arch P2b: uncurated plain.md must not appear in rebuilt curB.yaml:\n%s", rebuilt)
+	}
+}

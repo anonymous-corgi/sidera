@@ -1005,7 +1005,7 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 	if isDelete {
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, relPath)
 	} else {
-		e.reindexSingleTargetBestEffort(ctx, root, relPath, confined)
+		e.reindexSingleTargetBestEffortWithPre(ctx, root, relPath, confined, preBytes, existed, true)
 	}
 
 	updated, err := e.getProposalByID(ctx, prop.ProposalID)
@@ -1554,7 +1554,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	}
 
 	if existed {
-		e.reindexSingleTargetBestEffort(ctx, root, relPath, confined)
+		e.reindexSingleTargetBestEffortWithPre(ctx, root, relPath, confined, curBytes, curExisted, true)
 	} else {
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, cleanRelPath(relPath))
 	}
@@ -1954,7 +1954,8 @@ func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory
 		if mirror.PostSHA == "" {
 			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, relPath)
 		} else if confined, _, _, cerr := confinedPathWithRel(root.AbsPath, relPath, true); cerr == nil {
-			e.reindexSingleTargetBestEffort(ctx, root, relPath, confined)
+			preMirrorBytes, _ := base64.StdEncoding.DecodeString(mirror.PreContentB64)
+			e.reindexSingleTargetBestEffortWithPre(ctx, root, relPath, confined, preMirrorBytes, mirror.Existed, true)
 		}
 	}
 
