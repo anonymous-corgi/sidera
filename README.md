@@ -12,14 +12,13 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
 2. **Two Explicit Directory Categories:** Separates read-only `scan_roots` (where existing repos, notes, and docs live) from `write_roots` (where distilled skills, rules, and knowledge are allowed to be promoted).
 3. **Unified Atlas Over Everything:** Indexes **memories**, **host skills/rules/knowledge docs**, and **externally-managed task tables** (agent-created SQLite/CSV tables or n8n Data Tables) in one FTS5 + CJK `trigram` engine.
 4. **Federated External Tables (Path B) & Optional Markdown SoT:** Agents, skills, and n8n own their own tables; Sidera registers their metadata and access hints. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`), per-session immutable evidence files (`evidence/<id>/<conv>--<task>--rev<N>--<kind>.md`), and snapshot mirrors (`snapshots/<id>.json`) on any synced volume, making `knowledge_targets` and `proposals` rebuildable from disk. **Recovery boundary:** L1 `memories` (including supersession history), `recall_logs`, `target_stats`, and `audit_events` live **only** in local `memory.db` and require regular SQLite backups (`VACUUM INTO` / `.backup`). (Hand-written proposal Markdown files must place section headings `## Problem` / `## Patch` / `## Discussion` and code fences at column 0 so unified diff context lines can never close a block or switch sections.)
-5. **Three Governance Modes for `Resolve`:**
-   - **Human operator** (`human_review` / `pr_only` / `protected` paths)
-   - **Guardian background agent session** (`examples/prompts/maintenance-session.md`) resolving within configured root policy bounds
-   - **Deterministic `quorum` settlement** (`promotion_policy: quorum`, declarative `policy_file`, independent typed evidence, unified diff 3-way apply, pre-write snapshots, and one-step `revert`)
+5. **Two Governance Modes for `Resolve`:**
+   - **Human operator** (`human_review` / `pr_only` / Tier 2 `protected` paths and deletes, verified against configured `governance.human_actors`)
+   - **Guardian background agent session** (`promotion_policy: guardian`, declarative default-deny `policy_file`, `examples/prompts/maintenance-session.md`, unified diff apply, pre-write snapshots, and one-step `revert`)
 6. **Go-First `Engine` API + Thin Wrappers:** One public Go interface (`pkg/memory.Engine`) with **6 orthogonal verbs** wrapped thinly by Stdio MCP, HTTP REST (`POST /v1/{verb}`), and CLI.
 
 > **SQLite Placement & Single Live-Writer Host Contract:** Always keep `database.path` (`memory.db`) on **local disk**. SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, cloud-sync mounts). On Linux, Sidera resolves symlinks and checks `statfs` on startup, refusing network/FUSE mounts unless `--allow-network-fs` / `database.allow_network_fs: true` is explicitly set.
-> When sharing a `proposal_store` directory across multiple machines, any host may read, run `--dry-run`, or append independent immutable `evidence/` files (with `patch_sha` integrity binding and CAS write-back), while **live mutating writes** (`curator run`, `resolve --approve --apply-write`, `revert`) should run on **one designated live-writer host** (paired with pre-rename `pre_sha` verification and `O_EXCL` snapshot mirrors as defense-in-depth).
+> When sharing a `proposal_store` directory across multiple machines, any host may read, run `--dry-run`, or append independent immutable `evidence/` files (with `patch_sha` integrity binding and CAS write-back), while **live mutating writes** (`resolve --approve --apply-write`, `revert`) should run on **one designated live-writer host** (paired with pre-rename `pre_sha` verification and `O_EXCL` snapshot mirrors as defense-in-depth).
 
 ---
 
@@ -29,7 +28,7 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
 | :--- | :--- | :--- |
 | **1. World Atlas (L0)** | **`Catalog`** — L0 map, roots, targets, sources, proposals, evidence, audit | **`Discover`** — `register_root` (with `exclude_paths`), `presaturate`, `upsert_target`, `check_drift` (`--untracked`, `--manifest`, `--exclude`), `sync_proposals`, `register_source` |
 | **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, historical version lookup (`as_of`) | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `restore`, atomic `batch` |
-| **3. Evolution Gate** | **`Reflect`** — Read-only diagnostics (`diagnose`), proposal 4-way admission (`propose`), typed session evidence (`evidence`) | **`Resolve`** — Governance gate for Human / Guardian Agent / Deterministic Quorum (`settle_quorum --dry-run`, `--skip-sync`, `--allow-protected`) + one-step snapshot `revert` (`--force`) |
+| **3. Evolution Gate** | **`Reflect`** — Read-only diagnostics (`diagnose`), proposal 4-way admission (`propose`), typed session evidence (`evidence`) | **`Resolve`** — Governance gate for Human & Guardian Agent (`--approve`, `--reject`, `--dry-run`, `--skip-sync`, `--allow-protected`) + one-step snapshot `revert` (`--force`) |
 
 ---
 
@@ -56,19 +55,20 @@ go build -o sidera ./cmd/sidera
 ./sidera recall "Jacket sizing" --payload
 ```
 
-### 3. Quorum-Governed File Evolution (Shadow Dry-Run & One-Step Revert)
+### 3. Governed File Evolution (Shadow Dry-Run & One-Step Revert)
 ```bash
 # Sync Markdown proposals & per-session evidence into local SQLite index
 ./sidera discover --sync-proposals
 
-# Run deterministic quorum evaluation in shadow mode (writes nothing)
-./sidera curator run --dry-run
+# Preview a proposal apply without mutating SQLite, Markdown, or target files (strictly read-only)
+./sidera resolve P-20261129-fix --approve --apply-write --dry-run \
+  --rev 1 --patch-sha <patch_sha> --actor guardian-agent
 
 # Record independent per-session typed evidence (hit | verified | failed | objection)
 ./sidera reflect evidence --proposal-id P-20261129-fix --kind verified \
   --root-conv-id conv-1 --task-id task-42 --note "Verified fix cleanly"
 
-# Approve a human_required / protected proposal explicitly (on guardian roots,
+# Approve a Tier 2 / protected proposal explicitly (on guardian roots,
 # pin --rev and --patch-sha from `sidera reflect` pending_proposals[] and pass
 # an explicit --actor listed in governance.human_actors; never export a human
 # identity in $SIDERA_ACTOR)
@@ -79,18 +79,18 @@ go build -o sidera ./cmd/sidera
 # (captures a pre-revert safety snapshot; --force overrides status/post_sha guards after human review)
 ./sidera revert P-20261129-fix --actor your-handle
 ```
-*(Live writes are disabled by default via `lifecycle.quorum_live_apply: false` and `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded. All relative paths in `memory.yaml` — including `database.path`, `curation.file`, `proposal_store.dir`, root `path`, and `policy_file` — resolve against `memory.yaml`'s directory, not the caller's working directory.)*
+*(Live Tier 1 writes are disabled by default via `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded. All relative paths in `memory.yaml` — including `database.path`, `curation.file`, `proposal_store.dir`, root `path`, and `policy_file` — resolve against `memory.yaml`'s directory, not the caller's working directory.)*
 
-### 4. Guardian Mode & Migrating from `quorum` to `guardian`
+### 4. Guardian Mode & Upgrading from Legacy `quorum` Deployments
 For single-operator or small-team setups where an explicitly launched **Guardian Maintenance Session** curates metadata (Tier 0) and reviews/applies Tier 1 proposals while Tier 2 protected paths and deletes stay human-only:
 
 1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml).
 2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human; set `SIDERA_ACTOR` only to agent identities like `guardian-agent` or `worker-1`, never a `human_actors` handle). Non-human actor names containing the reserved words `guardian` or `maintenance` are treated as Guardian identities (and `governance.human_actors` is always checked first, so a configured human handle such as `maintenance-lead` still counts as human).
-3. Switch a write root's `promotion_policy` from `quorum` to `guardian` and attach a `policy_file`. **Important migration checklist (`quorum` → `guardian`):**
-   - **Default-deny `path_rules`:** Unlike `quorum`, `guardian` roots reject any path matching no `path_rule`. Add explicit `path_rules` globs for every Tier-1 directory (e.g. `docs/**`, `skills/**`) and `protected: true` for Tier-2 paths (`rules/**`, `standards/**`, `INDEX.md`).
-   - **Risk-class names:** Keep your existing `risk_classes` names (e.g. `doc_update`, `fact_fix`, `skill`) in the guardian policy OR rename them before switching; open proposals referencing a removed risk class are blocked for both Guardian and human until the policy includes that class or the proposal is superseded/rejected.
-   - **Pre-existing open proposals:** Proposals created before attribution tracking (empty or adapter-default `created_by` such as `cli`/`mcp`/`http`) are surfaced as `awaiting_human: true` — either approve them explicitly as a configured `governance.human_actors` identity (`--actor your-handle --rev <N> --patch-sha <sha>`) or have a named worker re-submit (`--actor worker-1`).
-4. Run `sidera doctor` to verify all resolved paths and every root's `policy_file`, test shadow dry-runs (`resolve ... --approve --apply-write --dry-run`), and then set `lifecycle.guardian_live_apply: true`.
+3. **Upgrading legacy `quorum` deployments (retired):** Quorum automatic settlement (`promotion_policy: quorum`, `lifecycle.quorum_live_apply`, `sidera curator run`) has been retired.
+   - Remove `lifecycle.quorum_live_apply` from `memory.yaml` and replace `promotion_policy: quorum` with `guardian`, `human_review`, `pr_only`, or `read_only`.
+   - Existing SQLite databases with legacy `promotion_policy = 'quorum'` rows continue to open cleanly (emitting a `ConfigWarnings` notice); approvals/applies on those legacy rows are hard-blocked until explicitly migrated in `memory.yaml`, while configured `governance.human_actors` can still `reject` open legacy proposals and `revert` already-applied legacy writes via preserved `file_snapshots`.
+   - **Switching to `guardian`:** Add explicit default-deny `path_rules` globs for Tier 1 paths (`docs/**`, `skills/**`) and `protected: true` for Tier 2 paths (`rules/**`, `standards/**`, `INDEX.md`). Keep existing `risk_classes` names (or supersede/reject old proposals) and note that unattributed/adapter-default open proposals surface as `awaiting_human: true`.
+4. Run `sidera doctor` to verify all resolved paths and every root's `policy_file`, test strictly read-only shadow dry-runs (`resolve ... --approve --apply-write --dry-run`), and then set `lifecycle.guardian_live_apply: true`.
 5. Keep `curation.file` versioned as your durable Tier 0 overlay. When unset, Sidera keeps using `<config_dir>/curation.yaml` if it already exists, and otherwise defaults to `curation.yaml` next to `memory.db`. If you share one `memory.yaml` across machines with local per-machine DBs, set `curation.file` explicitly (relative values resolve against `memory.yaml`'s directory).
 6. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha` from `sidera reflect`, refuse self-approval across all authors/revisers, require `--expect-post-sha <preview_post_sha>` from `--allow-fuzzy --dry-run` before any `--allow-fuzzy` live write, restrict non-human `revert` to guardian/maintenance actors who did not author the proposal, and hard-block Tier 2 paths and deletes).
 
@@ -105,15 +105,15 @@ For single-operator or small-team setups where an explicitly launched **Guardian
   }
 }
 ```
-Pass `--actor <worker-name>` (or set `SIDERA_ACTOR=<worker-name>` to a non-human agent identity) so worker proposals on `guardian` roots carry an attributed non-default author and can be reviewed/applied by Guardian sessions (without `--actor`, MCP defaults to `"mcp"` and proposals are marked `awaiting_human`). By default, `sidera mcp` runs in **safe worker mode** (5 tools: `sidera_resolve` is omitted and Tier-0 target metadata/curation mutations are blocked on `sidera_discover`). Pass `--enable-resolve` only on dedicated trusted operator/Guardian MCP sessions (or run privileged maintenance via CLI / `SIDERA_ADMIN_TOKEN` HTTP).
+Pass `--actor <worker-name>` (or set `SIDERA_ACTOR=<worker-name>` to a non-human agent identity) so worker proposals on `guardian` roots carry an attributed non-default author and can be reviewed/applied by Guardian sessions (without `--actor`, MCP defaults to `"mcp"` and proposals are marked `awaiting_human`). By default, `sidera mcp` runs in **safe worker mode** (5 tools: `sidera_resolve` is omitted, and privileged curation/root mutations on `sidera_discover` plus `dismiss`/`verified`/`clear_misleading` mutations on `sidera_reflect` are blocked). Pass `--enable-resolve` only on dedicated trusted operator/Guardian MCP sessions (or run privileged maintenance via CLI / `SIDERA_ADMIN_TOKEN` HTTP).
 
 ### 6. Run the HTTP REST API (for n8n & External Orchestrators)
 ```bash
 export SIDERA_HTTP_TOKEN="your-secret-token"
-export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: restricts /v1/resolve separately
+export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: binds /v1/resolve and privileged mutations separately
 ./sidera serve --listen 127.0.0.1:8765
 ```
-All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve}` plus `GET /healthz`.
+All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve}` plus `GET /healthz`. When `SIDERA_ADMIN_TOKEN` is set, worker `SIDERA_HTTP_TOKEN` callers are blocked from `/v1/resolve`, from privileged `/v1/discover` & `/v1/reflect` mutations (`upsert_target` curation, `register_root`/`retire_root`/`mark_missing`, `dismiss`, `verified`/`clear_misleading`), and from impersonating `governance.human_actors`.
 
 ### 7. CLI Exit Codes
 Sidera returns semantic exit codes for scripting and agent automation: `0` success, `1` internal/IO error, `2` usage/validation/policy-config error, `3` not found, `4` policy/auth forbidden, `5` conflict (`base_sha` divergence requiring rebase or `--allow-fuzzy`, `patch_rev`/`patch_sha` mismatch, or snapshot/CAS conflict).
@@ -174,7 +174,6 @@ atlas, _ := eng.Catalog(context.Background(), memory.CatalogRequest{View: "l0"})
 - Blank-slate config: [examples/configs/blank-slate.yaml](examples/configs/blank-slate.yaml)
 - Guardian config + policy: [examples/configs/guardian.yaml](examples/configs/guardian.yaml), [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml)
 - Workspace + n8n federated config: [examples/configs/workspace-federated.yaml](examples/configs/workspace-federated.yaml)
-- Quorum + Markdown SoT config: [examples/configs/quorum-evolution.yaml](examples/configs/quorum-evolution.yaml)
 - Guardian / Maintenance Conversation Session SOP: [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md)
 
 ## License
