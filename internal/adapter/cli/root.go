@@ -26,10 +26,10 @@ func NewRootCmd() *cobra.Command {
 	var allowNetworkFS bool
 	var rootCmd *cobra.Command
 
-	openEngine := func(ctx context.Context) (*engine.CoreEngine, config.Config, error) {
+	loadConfigForCLI := func() (config.Config, error) {
 		cfg, err := config.Load(cfgPath)
 		if err != nil {
-			return nil, cfg, err
+			return cfg, err
 		}
 		if dbOverride != "" {
 			cfg.Database.Path = dbOverride
@@ -40,7 +40,27 @@ func NewRootCmd() *cobra.Command {
 		if cfg.LoadedFrom == "" && dbOverride == "" && os.Getenv("SIDERA_DB") == "" {
 			fmt.Fprintf(rootCmd.ErrOrStderr(), "sidera: notice: no memory.yaml loaded; using default DB %s (pass -c / set SIDERA_CONFIG, or set SIDERA_REQUIRE_CONFIG=1 to fail closed)\n", cfg.Database.Path)
 		}
+		return cfg, nil
+	}
+
+	openEngine := func(ctx context.Context) (*engine.CoreEngine, config.Config, error) {
+		cfg, err := loadConfigForCLI()
+		if err != nil {
+			return nil, cfg, err
+		}
 		eng, err := engine.Open(ctx, cfg)
+		if err != nil {
+			return nil, cfg, err
+		}
+		return eng, cfg, nil
+	}
+
+	openEngineReadOnly := func(ctx context.Context) (*engine.CoreEngine, config.Config, error) {
+		cfg, err := loadConfigForCLI()
+		if err != nil {
+			return nil, cfg, err
+		}
+		eng, err := engine.OpenReadOnly(ctx, cfg)
 		if err != nil {
 			return nil, cfg, err
 		}
@@ -944,7 +964,14 @@ func NewRootCmd() *cobra.Command {
 				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for resolve", memory.ErrInvalidInput)
 			}
 
-			eng, cfg, err := openEngine(cmd.Context())
+			var eng *engine.CoreEngine
+			var cfg config.Config
+			var err error
+			if resDryRun {
+				eng, cfg, err = openEngineReadOnly(cmd.Context())
+			} else {
+				eng, cfg, err = openEngine(cmd.Context())
+			}
 			if err != nil {
 				return err
 			}
@@ -1005,7 +1032,14 @@ func NewRootCmd() *cobra.Command {
 			if strings.TrimSpace(revActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
 				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for revert", memory.ErrInvalidInput)
 			}
-			eng, cfg, err := openEngine(cmd.Context())
+			var eng *engine.CoreEngine
+			var cfg config.Config
+			var err error
+			if revDryRun {
+				eng, cfg, err = openEngineReadOnly(cmd.Context())
+			} else {
+				eng, cfg, err = openEngine(cmd.Context())
+			}
 			if err != nil {
 				return err
 			}

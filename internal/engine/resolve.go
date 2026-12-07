@@ -63,6 +63,9 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 			return memory.ResolveResponse{}, lerr
 		}
 	} else {
+		if e.handles == nil || e.handles.RW == nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden)
+		}
 		unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
 		if err != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire resolve lock: %v", memory.ErrConflict, err)
@@ -1139,6 +1142,9 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			return memory.ResolveResponse{}, err
 		}
 	} else {
+		if e.handles == nil || e.handles.RW == nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden)
+		}
 		unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
 		if lerr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire revert lock: %v", memory.ErrConflict, lerr)

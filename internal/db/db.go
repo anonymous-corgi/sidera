@@ -3,11 +3,14 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
+	"github.com/anonymous-corgi/sidera/pkg/memory"
 	_ "modernc.org/sqlite"
 )
 
@@ -102,6 +105,79 @@ func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Han
 	return &Handles{
 		Path: absPath,
 		RW:   rw,
+		RO:   ro,
+	}, nil
+}
+
+// OpenReadOnly opens an existing, already-migrated SQLite database strictly
+// read-only (mode=ro, PRAGMA query_only=ON) without creating parent
+// directories, database files, migration lockfiles, or running migrations.
+// Returns Handles with RW == nil.
+func OpenReadOnly(ctx context.Context, dbPath string, opts OpenOptions) (*Handles, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	absPath = resolveRealDBPath(absPath)
+	if !opts.AllowNetworkFS {
+		if err := CheckLocalDisk(absPath); err != nil {
+			return nil, err
+		}
+	}
+	fi, err := os.Stat(absPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: database %q does not exist; run 'sidera init' or 'sidera doctor' before --dry-run", memory.ErrNotFound, absPath)
+		}
+		return nil, fmt.Errorf("stat db path %q: %w", absPath, err)
+	}
+	if fi.IsDir() {
+		return nil, fmt.Errorf("%w: database path %q is a directory", memory.ErrInvalidInput, absPath)
+	}
+
+	roDSN := buildDSN(absPath, true)
+	ro, err := sql.Open("sqlite", roDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open ro sqlite: %w", err)
+	}
+	ro.SetMaxOpenConns(4)
+	ro.SetMaxIdleConns(2)
+
+	if err := ro.PingContext(ctx); err != nil {
+		_ = ro.Close()
+		return nil, fmt.Errorf("ping ro sqlite: %w", err)
+	}
+
+	var uv int
+	if err := ro.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
+		_ = ro.Close()
+		return nil, fmt.Errorf("read user_version: %w", err)
+	}
+	if uv > currentSchemaVersion {
+		_ = ro.Close()
+		return nil, fmt.Errorf("database schema user_version %d is newer than this sidera binary supports (%d); upgrade sidera before opening %q", uv, currentSchemaVersion, absPath)
+	}
+	if uv < currentSchemaVersion {
+		_ = ro.Close()
+		return nil, fmt.Errorf("%w: database %q is at schema user_version %d (expected %d); run 'sidera doctor' to migrate before --dry-run", memory.ErrConflict, absPath, uv, currentSchemaVersion)
+	}
+	if opts.EnableTrigram {
+		var triCount int
+		if err := ro.QueryRowContext(ctx, `
+			SELECT count(*) FROM sqlite_master
+			WHERE type='table' AND name IN ('memories_fts_trigram', 'targets_fts_trigram', 'sources_fts_trigram')`).Scan(&triCount); err != nil {
+			_ = ro.Close()
+			return nil, fmt.Errorf("check trigram tables: %w", err)
+		}
+		if triCount < 3 {
+			_ = ro.Close()
+			return nil, fmt.Errorf("%w: database %q is missing trigram search tables; run 'sidera doctor' to initialize before --dry-run", memory.ErrConflict, absPath)
+		}
+	}
+
+	return &Handles{
+		Path: absPath,
+		RW:   nil,
 		RO:   ro,
 	}, nil
 }

@@ -691,3 +691,211 @@ write_roots:
 		t.Fatalf("#139/#153: expected doctor with bad policy_file to fail with ExitUsage (2), got err=%v code=%d", err, cli.ExitCodeForError(err))
 	}
 }
+
+func TestReReview_P2a_CLIDryRunStrictlyReadOnlyFromStartup(t *testing.T) {
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	propDir := filepath.Join(tmp, "proposals")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "note.md"), []byte("# Note\nline 1\n"), 0o644)
+
+	polPath := filepath.Join(wsDir, "sidera-policy.yaml")
+	_ = os.WriteFile(polPath, []byte(`max_diff_lines_default: 100
+risk_classes:
+  doc_edit:
+    max_added_lines: 100
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_edit
+`), 0o644)
+
+	// 1. Non-existent DB path: resolve --dry-run MUST fail without creating the DB or its parent dir.
+	freshDBDir := filepath.Join(tmp, "fresh-sub")
+	freshDB := filepath.Join(freshDBDir, "memory.db")
+	freshCfgPath := filepath.Join(tmp, "fresh.yaml")
+	_ = os.WriteFile(freshCfgPath, []byte(fmt.Sprintf(`version: 1
+database:
+  path: %s
+proposal_store:
+  dir: %s
+governance:
+  human_actors: ["alice"]
+lifecycle:
+  guardian_live_apply: true
+write_roots:
+  - id: ws
+    path: %s
+    access_mode: read_write
+    default_role: reference
+    promotion_policy: guardian
+    policy_file: sidera-policy.yaml
+`, freshDB, propDir, wsDir)), 0o644)
+
+	runCLI := func(args ...string) (string, error) {
+		cmd := cli.NewRootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	_, err := runCLI("--config", freshCfgPath, "resolve", "prop_missing", "--approve", "--dry-run", "--actor", "guardian-agent", "--rev", "1")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitNotFound {
+		t.Fatalf("P2a: expected ExitNotFound (3) for --dry-run on non-existent DB, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+	if _, statErr := os.Stat(freshDBDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("P2a: resolve --dry-run MUST NOT create DB directory %s (statErr=%v)", freshDBDir, statErr)
+	}
+	if _, statErr := os.Stat(freshDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("P2a: resolve --dry-run MUST NOT create DB file %s (statErr=%v)", freshDB, statErr)
+	}
+
+	// 2. Initialize DB cleanly via doctor and create a real proposal.
+	if out, err := runCLI("--config", freshCfgPath, "doctor"); err != nil {
+		t.Fatalf("doctor init failed: %v\n%s", err, out)
+	}
+	baseBytes, _ := os.ReadFile(filepath.Join(wsDir, "docs", "note.md"))
+	sum := sha256.Sum256(baseBytes)
+	baseSHA := hex.EncodeToString(sum[:])
+	patch := "--- a/docs/note.md\n+++ b/docs/note.md\n@@ -1,2 +1,3 @@\n # Note\n line 1\n+line 2\n"
+	patchFile := filepath.Join(tmp, "note.patch")
+	_ = os.WriteFile(patchFile, []byte(patch), 0o644)
+	propOut, err := runCLI(
+		"--config", freshCfgPath, "reflect", "propose",
+		"--kind", "file_patch",
+		"--target-ref", "ws:docs/note.md",
+		"--summary", "Add line 2",
+		"--rationale", "Dry-run read-only verification",
+		"--base-sha", baseSHA,
+		"--patch-file", patchFile,
+		"--actor", "worker-1",
+	)
+	if err != nil {
+		t.Fatalf("propose failed: %v\n%s", err, propOut)
+	}
+	var propResp memory.ReflectResponse
+	if err := json.Unmarshal([]byte(propOut), &propResp); err != nil || propResp.Proposal == nil {
+		t.Fatalf("decode propose response: err=%v out=%s", err, propOut)
+	}
+	pid := propResp.Proposal.ProposalID
+	patchSHA := propResp.Proposal.PatchSHA
+
+	queryCounts := func() (role string, audits int) {
+		sdb, err := sql.Open("sqlite", freshDB)
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		defer sdb.Close()
+		if err := sdb.QueryRow(`SELECT default_role FROM knowledge_roots WHERE root_id = 'ws'`).Scan(&role); err != nil {
+			t.Fatalf("query root role: %v", err)
+		}
+		if err := sdb.QueryRow(`SELECT COUNT(*) FROM audit_events`).Scan(&audits); err != nil {
+			t.Fatalf("query audit count: %v", err)
+		}
+		return role, audits
+	}
+	roleBefore, auditsBefore := queryCounts()
+
+	// 3. Edit memory.yaml (pending default_role change) WITHOUT running doctor.
+	// Both resolve --dry-run and revert --dry-run MUST fail with ExitConflict (5)
+	// and MUST NOT sync knowledge_roots or append audit_events!
+	driftedCfg := strings.Replace(func() string {
+		b, _ := os.ReadFile(freshCfgPath)
+		return string(b)
+	}(), "default_role: reference", "default_role: knowledge", 1)
+	_ = os.WriteFile(freshCfgPath, []byte(driftedCfg), 0o644)
+
+	_, err = runCLI("--config", freshCfgPath, "resolve", pid, "--approve", "--apply-write", "--dry-run", "--actor", "guardian-agent", "--rev", "1", "--patch-sha", patchSHA)
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitConflict || !strings.Contains(err.Error(), "sidera doctor") {
+		t.Fatalf("P2a: expected ExitConflict prompting sidera doctor on unsynced config in resolve --dry-run, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+	_, err = runCLI("--config", freshCfgPath, "revert", pid, "--dry-run", "--actor", "guardian-agent")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitConflict || !strings.Contains(err.Error(), "sidera doctor") {
+		t.Fatalf("P2a: expected ExitConflict prompting sidera doctor on unsynced config in revert --dry-run, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+	roleAfterDrift, auditsAfterDrift := queryCounts()
+	if roleAfterDrift != roleBefore || auditsAfterDrift != auditsBefore {
+		t.Fatalf("P2a: --dry-run mutated DB on unsynced config! role %q->%q audits %d->%d", roleBefore, roleAfterDrift, auditsBefore, auditsAfterDrift)
+	}
+
+	// 4. Sync config with doctor; now resolve --dry-run succeeds with ZERO mutations/lockfiles.
+	if out, err := runCLI("--config", freshCfgPath, "doctor"); err != nil {
+		t.Fatalf("doctor sync failed: %v\n%s", err, out)
+	}
+	_, auditsAfterDoctor := queryCounts()
+	_ = os.Remove(freshDB + ".lock")
+	_ = os.Remove(freshDB + ".migrate.lock")
+
+	dryOut, err := runCLI("--config", freshCfgPath, "resolve", pid, "--approve", "--apply-write", "--dry-run", "--actor", "guardian-agent", "--rev", "1", "--patch-sha", patchSHA)
+	if err != nil {
+		t.Fatalf("P2a: synced resolve --dry-run failed: %v\n%s", err, dryOut)
+	}
+	var dryResp memory.ResolveResponse
+	if err := json.Unmarshal([]byte(dryOut), &dryResp); err != nil || !dryResp.DryRun || dryResp.Status != "dry_run" {
+		t.Fatalf("P2a: unexpected resolve --dry-run response: err=%v out=%s", err, dryOut)
+	}
+	if _, statErr := os.Stat(freshDB + ".lock"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("P2a: resolve --dry-run created .lock file")
+	}
+	if _, statErr := os.Stat(freshDB + ".migrate.lock"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("P2a: resolve --dry-run created .migrate.lock file")
+	}
+	_, auditsAfterDryResolve := queryCounts()
+	if auditsAfterDryResolve != auditsAfterDoctor {
+		t.Fatalf("P2a: resolve --dry-run wrote audit_events (%d -> %d)", auditsAfterDoctor, auditsAfterDryResolve)
+	}
+
+	// 5. Live-apply, remove lockfiles, then verify revert --dry-run also leaves zero side effects.
+	if out, err := runCLI("--config", freshCfgPath, "resolve", pid, "--approve", "--apply-write", "--actor", "guardian-agent", "--rev", "1", "--patch-sha", patchSHA); err != nil {
+		t.Fatalf("live resolve failed: %v\n%s", err, out)
+	}
+	_, auditsAfterLive := queryCounts()
+	_ = os.Remove(freshDB + ".lock")
+	_ = os.Remove(freshDB + ".migrate.lock")
+
+	revDryOut, err := runCLI("--config", freshCfgPath, "revert", pid, "--dry-run", "--actor", "guardian-agent")
+	if err != nil {
+		t.Fatalf("P2a: synced revert --dry-run failed: %v\n%s", err, revDryOut)
+	}
+	var revDryResp memory.ResolveResponse
+	if err := json.Unmarshal([]byte(revDryOut), &revDryResp); err != nil || !revDryResp.DryRun || revDryResp.Status != "dry_run" {
+		t.Fatalf("P2a: unexpected revert --dry-run response: err=%v out=%s", err, revDryOut)
+	}
+	if _, statErr := os.Stat(freshDB + ".lock"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("P2a: revert --dry-run created .lock file")
+	}
+	_, auditsAfterDryRevert := queryCounts()
+	if auditsAfterDryRevert != auditsAfterLive {
+		t.Fatalf("P2a: revert --dry-run wrote audit_events (%d -> %d)", auditsAfterLive, auditsAfterDryRevert)
+	}
+
+	// 6. Pending schema migration (user_version < current): --dry-run MUST fail
+	// with ExitConflict prompting sidera doctor and MUST NOT migrate or create .migrate.lock!
+	oldDB := filepath.Join(tmp, "old-schema.db")
+	sdb, err := sql.Open("sqlite", oldDB)
+	if err != nil {
+		t.Fatalf("create old-schema db: %v", err)
+	}
+	if _, err := sdb.Exec(`PRAGMA user_version = 5`); err != nil {
+		t.Fatalf("set user_version=5: %v", err)
+	}
+	_ = sdb.Close()
+	oldCfgPath := filepath.Join(tmp, "old-schema.yaml")
+	_ = os.WriteFile(oldCfgPath, []byte(fmt.Sprintf("version: 1\ndatabase:\n  path: %s\n", oldDB)), 0o644)
+	_, err = runCLI("--config", oldCfgPath, "resolve", pid, "--approve", "--dry-run", "--actor", "guardian-agent", "--rev", "1")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitConflict || !strings.Contains(err.Error(), "sidera doctor") {
+		t.Fatalf("P2a: expected ExitConflict prompting sidera doctor on old schema user_version=5, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+	if _, statErr := os.Stat(oldDB + ".migrate.lock"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("P2a: resolve --dry-run created .migrate.lock on old schema DB")
+	}
+	sdb2, _ := sql.Open("sqlite", oldDB)
+	var uv int
+	_ = sdb2.QueryRow(`PRAGMA user_version`).Scan(&uv)
+	_ = sdb2.Close()
+	if uv != 5 {
+		t.Fatalf("P2a: resolve --dry-run mutated user_version from 5 to %d", uv)
+	}
+}

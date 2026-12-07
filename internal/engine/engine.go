@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -53,6 +55,37 @@ func Open(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
 	if err := eng.syncConfigSeeds(ctx); err != nil {
 		_ = handles.Close()
 		return nil, fmt.Errorf("sync config seeds: %w", err)
+	}
+	return eng, nil
+}
+
+// OpenReadOnly opens an existing, already-migrated Sidera SQLite store strictly
+// read-only (no DB creation, no schema migration, no syncConfigSeeds writes) and
+// fails closed if memory.yaml has unsynchronized root/source changes. Intended
+// for strictly side-effect-free CLI dry-run invocations (re-review P2a).
+func OpenReadOnly(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
+	dbPath, err := config.ExpandPath(cfg.Database.Path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	handles, err := db.OpenReadOnly(ctx, dbPath, db.OpenOptions{
+		EnableTrigram:  cfg.Search.EnableTrigram,
+		AllowNetworkFS: cfg.Database.AllowNetworkFS,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	eng := &CoreEngine{
+		cfg:         cfg,
+		handles:     handles,
+		nowFn:       func() time.Time { return time.Now().UTC() },
+		ulidEntropy: ulid.Monotonic(rand.Reader, 0),
+	}
+
+	if err := eng.verifyConfigSynced(ctx); err != nil {
+		_ = handles.Close()
+		return nil, err
 	}
 	return eng, nil
 }
@@ -286,6 +319,187 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 		}
 		if err := e.upsertConfigSource(ctx, spec); err != nil {
 			return fmt.Errorf("register external_source %q: %w", s.SourceID, err)
+		}
+	}
+	return nil
+}
+
+// verifyConfigSynced verifies read-only that every root and external_source
+// declared in e.cfg already matches SQLite without performing any writes.
+func (e *CoreEngine) verifyConfigSynced(ctx context.Context) error {
+	configuredIDs := make(map[string]bool)
+
+	checkRoot := func(spec memory.RootSpec, kindLabel string) (string, error) {
+		if strings.TrimSpace(spec.Path) == "" {
+			return "", fmt.Errorf("%w: %s path is required", memory.ErrInvalidInput, kindLabel)
+		}
+		absPath, err := resolveRootPath(spec.Path)
+		if err != nil {
+			return "", err
+		}
+		accessMode := spec.AccessMode
+		if accessMode == "" {
+			accessMode = "scan_only"
+		}
+		if !validAccessMode[accessMode] {
+			return "", fmt.Errorf("%w: invalid access_mode %q", memory.ErrInvalidInput, accessMode)
+		}
+		role := spec.DefaultRole
+		if role == "" {
+			role = "reference"
+		}
+		if !validRoles[role] {
+			return "", fmt.Errorf("%w: invalid default_role %q", memory.ErrInvalidInput, role)
+		}
+		policy := spec.PromotionPolicy
+		if policy == "" {
+			if accessMode == "scan_only" {
+				policy = "read_only"
+			} else {
+				policy = "human_review"
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(policy), "quorum") {
+			return "", fmt.Errorf("%w: promotion_policy \"quorum\" has been retired; choose guardian, human_review, pr_only, read_only, or auto", memory.ErrInvalidInput)
+		}
+		if !validPolicies[policy] {
+			return "", fmt.Errorf("%w: invalid promotion_policy %q", memory.ErrInvalidInput, policy)
+		}
+
+		policyFile := strings.TrimSpace(spec.PolicyFile)
+		excludeJSON := marshalJSONString(cleanExcludeList(spec.ExcludePaths), "[]")
+		roleRulesJSON := marshalJSONString(spec.RoleRules, "[]")
+		reqID := strings.TrimSpace(spec.RootID)
+
+		var byPath memory.RootEntry
+		var byPathExcludeJSON, byPathRoleRulesJSON string
+		qerr := e.handles.RO.QueryRowContext(ctx, `
+			SELECT root_id, abs_path, access_mode, default_role, promotion_policy, policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
+			FROM knowledge_roots WHERE abs_path = ?`, absPath).Scan(
+			&byPath.RootID, &byPath.AbsPath, &byPath.AccessMode, &byPath.DefaultRole,
+			&byPath.PromotionPolicy, &byPath.PolicyFile, &byPathExcludeJSON, &byPathRoleRulesJSON,
+			&byPath.Origin, &byPath.Status, &byPath.CreatedAt, &byPath.UpdatedAt,
+		)
+		if qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				return "", fmt.Errorf("%w: memory.yaml %s %q (%s) is not synced in database; run 'sidera doctor' before --dry-run", memory.ErrConflict, kindLabel, reqID, absPath)
+			}
+			return "", fmt.Errorf("check %s %q: %w", kindLabel, absPath, qerr)
+		}
+		if reqID != "" && byPath.RootID != reqID {
+			return "", fmt.Errorf("%w: memory.yaml %s %q (%s) has unsynchronized root_id (database has %q); run 'sidera doctor' before --dry-run", memory.ErrConflict, kindLabel, reqID, absPath, byPath.RootID)
+		}
+		effPolicyFile := policyFile
+		if effPolicyFile == "" {
+			effPolicyFile = byPath.PolicyFile
+		}
+		if byPath.AccessMode != accessMode ||
+			byPath.DefaultRole != role ||
+			byPath.PromotionPolicy != policy ||
+			byPath.PolicyFile != effPolicyFile ||
+			byPathExcludeJSON != excludeJSON ||
+			byPathRoleRulesJSON != roleRulesJSON ||
+			byPath.Status != "active" {
+			return "", fmt.Errorf("%w: memory.yaml %s %q (%s) has unsynchronized configuration changes; run 'sidera doctor' before --dry-run", memory.ErrConflict, kindLabel, byPath.RootID, absPath)
+		}
+		return byPath.RootID, nil
+	}
+
+	for _, r := range e.cfg.ScanRoots {
+		mode := r.AccessMode
+		if mode == "" {
+			mode = "scan_only"
+		}
+		rid, err := checkRoot(memory.RootSpec{
+			RootID:          r.ID,
+			Path:            r.Path,
+			AccessMode:      mode,
+			DefaultRole:     r.DefaultRole,
+			PromotionPolicy: r.PromotionPolicy,
+			PolicyFile:      r.PolicyFile,
+			ExcludePaths:    r.ExcludePaths,
+			RoleRules:       convertRoleRules(r.RoleRules),
+		}, "scan_root")
+		if err != nil {
+			return err
+		}
+		configuredIDs[rid] = true
+	}
+
+	for _, r := range e.cfg.WriteRoots {
+		mode := r.AccessMode
+		if mode == "" {
+			mode = "read_write"
+		}
+		rid, err := checkRoot(memory.RootSpec{
+			RootID:          r.ID,
+			Path:            r.Path,
+			AccessMode:      mode,
+			DefaultRole:     r.DefaultRole,
+			PromotionPolicy: r.PromotionPolicy,
+			PolicyFile:      r.PolicyFile,
+			ExcludePaths:    r.ExcludePaths,
+			RoleRules:       convertRoleRules(r.RoleRules),
+		}, "write_root")
+		if err != nil {
+			return err
+		}
+		configuredIDs[rid] = true
+	}
+
+	if e.cfg.LoadedFrom != "" || len(configuredIDs) > 0 {
+		rows, err := e.handles.RO.QueryContext(ctx, `SELECT root_id FROM knowledge_roots WHERE origin = 'config' AND status = 'active' ORDER BY root_id ASC`)
+		if err != nil {
+			return fmt.Errorf("check active config roots: %w", err)
+		}
+		var removed []string
+		for rows.Next() {
+			var rid string
+			if rows.Scan(&rid) == nil && !configuredIDs[rid] {
+				removed = append(removed, rid)
+			}
+		}
+		rows.Close()
+		if len(removed) > 0 {
+			return fmt.Errorf("%w: active config root(s) [%s] were removed from memory.yaml and are not yet disabled in database; run 'sidera doctor' before --dry-run", memory.ErrConflict, strings.Join(removed, ", "))
+		}
+	}
+
+	for _, s := range e.cfg.ExternalSources {
+		spec := memory.SourceSpec{
+			SourceID:    s.SourceID,
+			Scope:       s.Scope,
+			Kind:        s.Kind,
+			Provider:    s.Provider,
+			Location:    s.Location,
+			Description: s.Description,
+			WhenToUse:   s.WhenToUse,
+			FieldSpec:   s.FieldSpec,
+			AccessHint:  s.AccessHint,
+			Meta:        s.Meta,
+		}
+		if err := validateSourceSpec(&spec); err != nil {
+			return fmt.Errorf("%w: external_source %q: %v", memory.ErrInvalidInput, s.SourceID, err)
+		}
+		fieldSpecJSON := marshalJSONString(spec.FieldSpec, "{}")
+		metaJSON := marshalJSONString(spec.Meta, "{}")
+
+		var curScope, curKind, curProv, curLoc, curDesc, curWhen, curField, curHint, curMeta string
+		err := e.handles.RO.QueryRowContext(ctx, `
+			SELECT scope, kind, provider, location, description, when_to_use, field_spec_json, access_hint, meta_json
+			FROM source_registry WHERE source_id = ?`, spec.SourceID).Scan(
+			&curScope, &curKind, &curProv, &curLoc, &curDesc, &curWhen, &curField, &curHint, &curMeta,
+		)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: memory.yaml external_source %q is not synced in database; run 'sidera doctor' before --dry-run", memory.ErrConflict, spec.SourceID)
+			}
+			return fmt.Errorf("check external_source %q: %w", spec.SourceID, err)
+		}
+		if curScope != spec.Scope || curKind != spec.Kind || curProv != spec.Provider ||
+			curLoc != spec.Location || curDesc != spec.Description || curWhen != spec.WhenToUse ||
+			curField != fieldSpecJSON || curHint != spec.AccessHint || curMeta != metaJSON {
+			return fmt.Errorf("%w: memory.yaml external_source %q has unsynchronized configuration changes; run 'sidera doctor' before --dry-run", memory.ErrConflict, spec.SourceID)
 		}
 	}
 	return nil
