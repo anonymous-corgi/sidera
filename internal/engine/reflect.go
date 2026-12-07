@@ -798,12 +798,20 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 		return
 	}
 	root, err := e.getRootByID(ctx, rootID)
-	if err != nil || root.Status != "active" {
+	if err != nil {
 		return
 	}
 	noHumanNote := ""
 	if len(e.cfg.Governance.HumanActors) == 0 {
 		noHumanNote = " (note: governance.human_actors is empty in memory.yaml)"
+	}
+	// #185: Do not return early for disabled roots — approval is impossible on
+	// any disabled root and guardian cannot reject disabled read_only/scan_only
+	// leftovers, so escalate them to the human digest with an explicit reason.
+	if root.Status != "active" {
+		p.AwaitingHuman = true
+		p.AwaitingHumanReason = fmt.Sprintf("root %q is disabled: approval impossible; human review/cleanup required%s", root.RootID, noHumanNote)
+		return
 	}
 	if root.AccessMode == "scan_only" || root.PromotionPolicy == "read_only" {
 		p.AwaitingHuman = true

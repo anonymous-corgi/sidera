@@ -83,11 +83,28 @@ func stripFilenameExtensions(q string) string {
 	})
 }
 
+func isRootIDChar(b byte) bool {
+	return isFilenameBoundaryChar(b) || b == '.'
+}
+
 // extractFilenameQueries returns deduplicated lowercase filename or path tokens
-// with extensions (e.g. "deploy.md", "roles/oncall/role.md", "/abs/docs/deploy.md")
-// present in q, skipping URLs (e.g. "https://.../docs/deploy.md") and partial
-// tokens embedded inside larger identifiers (#147b, #156, #164, #167).
+// without root-ID context (wrapper around extractFilenameQueriesForRoots).
 func extractFilenameQueries(q string) []string {
+	return extractFilenameQueriesForRoots(q, nil)
+}
+
+// extractFilenameQueriesForRoots returns deduplicated lowercase filename or path
+// tokens with extensions (e.g. "deploy.md", "roles/oncall/role.md", "/abs/docs/deploy.md",
+// or registered "<root_id>:<rel_path>") present in q, skipping URLs (e.g.
+// "https://.../docs/deploy.md") and partial tokens embedded inside larger
+// identifiers (#147b, #156, #164, #167, #170, #182).
+//
+// Only a "<prefix>:" whose lowercased prefix matches a registered root_id in
+// registeredRootIDs (allowing dots inside root IDs, e.g. "my.kb:notes/alpha.md")
+// is kept as a root-scoped target key; any other label such as "path:docs/x.md",
+// "file:docs/x.md", "see:docs/x.md", "Note:docs/x.md", "file:/abs/x.md", or a
+// root directory basename drops "<prefix>:" and matches the path as usual (#182).
+func extractFilenameQueriesForRoots(q string, registeredRootIDs map[string]bool) []string {
 	locs := pathQueryRe.FindAllStringIndex(q, -1)
 	if len(locs) == 0 {
 		return nil
@@ -109,22 +126,24 @@ func extractFilenameQueries(q string) []string {
 		if end+1 < len(q) && q[end] == '.' && isFilenameBoundaryChar(q[end+1]) {
 			continue
 		}
-		// #170: Preserve "<root_id>:<rel_path>" target_key prefixes instead of stripping
-		// "<root_id>:" and matching every root's copy of <rel_path>.
+		// #170 + #182: Check optional "<ident>:" prefix right before the path token.
+		// Keep "<root_id>:<rel_path>" ONLY when <ident> is a registered root_id
+		// (dots included) and the path is relative; skip URL host:port / user@host:
+		// forms; drop non-root prose labels like path:, file:, see:, Note:.
 		tokStart := start
 		if start > 0 && q[start-1] == ':' {
 			p := start - 1
-			for p > 0 && isFilenameBoundaryChar(q[p-1]) {
+			for p > 0 && isRootIDChar(q[p-1]) {
 				p--
 			}
 			if p < start-1 {
-				if p > 0 && (isFilenameBoundaryChar(q[p-1]) || q[p-1] == '.' || q[p-1] == '@' || q[p-1] == ':' || q[p-1] == '/') {
+				if p > 0 && (q[p-1] == '@' || q[p-1] == ':' || q[p-1] == '/') {
 					continue
 				}
-				if strings.HasPrefix(q[start:end], "/") {
-					continue
+				prefix := strings.ToLower(q[p : start-1])
+				if !strings.HasPrefix(q[start:end], "/") && registeredRootIDs[prefix] {
+					tokStart = p
 				}
-				tokStart = p
 			}
 		}
 		lm := strings.ToLower(strings.TrimSpace(q[tokStart:end]))

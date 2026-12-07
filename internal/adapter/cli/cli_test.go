@@ -943,4 +943,42 @@ func TestRound9_175_ConfigLoadAndValidationExitCode2(t *testing.T) {
 	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage {
 		t.Fatalf("#175: expected ExitUsage (2) for SIDERA_REQUIRE_CONFIG=1 without config, got err=%v code=%d", err, cli.ExitCodeForError(err))
 	}
+	t.Setenv("SIDERA_REQUIRE_CONFIG", "")
+
+	// 5. #183: Duplicate root IDs and duplicate resolved paths -> ExitUsage (2) naming both entries!
+	wsDir2 := filepath.Join(tmp, "ws2")
+	_ = os.MkdirAll(wsDir2, 0o755)
+	cfgDupID := filepath.Join(tmp, "dup-id.yaml")
+	_ = os.WriteFile(cfgDupID, []byte(fmt.Sprintf("version: 1\nwrite_roots:\n  - id: kb\n    path: %s\n  - id: kb\n    path: %s\n", wsDir, wsDir2)), 0o644)
+	_, err = runCLI("--config", cfgDupID, "doctor")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage || !strings.Contains(err.Error(), "duplicate root id") || !strings.Contains(err.Error(), "write_roots[0]") || !strings.Contains(err.Error(), "write_roots[1]") {
+		t.Fatalf("#183: expected ExitUsage (2) naming both duplicate root IDs, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+	cfgDupPath := filepath.Join(tmp, "dup-path.yaml")
+	_ = os.WriteFile(cfgDupPath, []byte(fmt.Sprintf("version: 1\nscan_roots:\n  - id: r1\n    path: %s\nwrite_roots:\n  - id: r2\n    path: %s\n", wsDir, wsDir)), 0o644)
+	_, err = runCLI("--config", cfgDupPath, "doctor")
+	if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage || !strings.Contains(err.Error(), "duplicate root path") || !strings.Contains(err.Error(), "scan_roots[0]") || !strings.Contains(err.Error(), "write_roots[0]") {
+		t.Fatalf("#183: expected ExitUsage (2) naming both duplicate root paths, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	}
+
+	// 6. #187: Invalid access_mode, default_role, external_sources[].kind, and overlapping writable roots -> ExitUsage (2) on doctor & normal commands!
+	subDir := filepath.Join(wsDir, "inner")
+	_ = os.MkdirAll(subDir, 0o755)
+	for name, body := range map[string]string{
+		"bad_access_mode":  fmt.Sprintf("version: 1\nwrite_roots:\n  - id: w\n    path: %s\n    access_mode: bogus\n", wsDir),
+		"bad_default_role": fmt.Sprintf("version: 1\nwrite_roots:\n  - id: w\n    path: %s\n    default_role: wizard\n", wsDir),
+		"bad_source_kind":  "version: 1\nexternal_sources:\n  - source_id: s1\n    scope: global\n    kind: nosql\n    location: /tmp/x\n    description: test\n",
+		"overlap_writable": fmt.Sprintf("version: 1\nwrite_roots:\n  - id: outer\n    path: %s\n  - id: inner\n    path: %s\n", wsDir, subDir),
+	} {
+		p := filepath.Join(tmp, name+".yaml")
+		_ = os.WriteFile(p, []byte(body), 0o644)
+		_, err = runCLI("--config", p, "doctor")
+		if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage || !strings.Contains(err.Error(), p) {
+			t.Fatalf("#187 (%s): expected ExitUsage (2) with config path on doctor, got err=%v code=%d", name, err, cli.ExitCodeForError(err))
+		}
+		_, err = runCLI("--config", p, "catalog")
+		if err == nil || cli.ExitCodeForError(err) != cli.ExitUsage {
+			t.Fatalf("#187 (%s): expected ExitUsage (2) on catalog, got err=%v code=%d", name, err, cli.ExitCodeForError(err))
+		}
+	}
 }

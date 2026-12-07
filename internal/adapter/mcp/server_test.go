@@ -3,7 +3,10 @@ package mcpadapter_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mcpadapter "github.com/anonymous-corgi/sidera/internal/adapter/mcp"
@@ -160,9 +163,23 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("expected 5 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
 
-	// Opus B1 + #132 + #135 + #177 + Re-review P2b: restricted MCP MUST block curation,
+	// #186: Registering a real root in eng so we can test presaturate root_paths inside vs outside it.
+	regRootDir := filepath.Join(t.TempDir(), "registered")
+	regSubDir := filepath.Join(regRootDir, "sub")
+	_ = os.MkdirAll(regSubDir, 0o755)
+	_ = os.WriteFile(filepath.Join(regSubDir, "a.md"), []byte("# A\nhello\n"), 0o644)
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "register_root", Actor: "guardian-agent",
+		Root: &memory.RootSpec{RootID: "docs", Path: regRootDir, AccessMode: "scan_only"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Opus B1 + #132 + #135 + #177 + #186 + Re-review P2b: restricted MCP MUST block curation,
 	// role/title/promotion_policy on upsert_target, mark_missing, retire_root, register_root,
-	// and ad-hoc presaturate root_paths, while ALLOWING check_drift(scope=...) and presaturate(role=...).
+	// and ad-hoc presaturate root_paths OUTSIDE active roots (with dedicated new-root error),
+	// while ALLOWING check_drift(scope=...), presaturate(role=...), and presaturate(root_paths)
+	// pointing to an existing active root or its subfolder (#186).
 	for _, args := range []map[string]any{
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "canonical_status": "canonical", "authority_weight": 2.0},
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "role": "rule"},
@@ -179,17 +196,26 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		if err == nil && (curateAttempt == nil || !curateAttempt.IsError) {
 			t.Fatalf("expected restricted MCP to reject %v on sidera_discover, got %+v", args, curateAttempt)
 		}
+		if args["mode"] == "presaturate" {
+			cb, _ := json.Marshal(curateAttempt.Content)
+			gotText := fmt.Sprintf("%v %s", err, string(cb))
+			if !strings.Contains(gotText, "registering a new root") {
+				t.Fatalf("#186: expected dedicated new-root message on unregistered presaturate path, got %s", gotText)
+			}
+		}
 	}
 	for _, args := range []map[string]any{
 		{"mode": "check_drift", "scope": "root:docs"},
 		{"mode": "presaturate", "role": "knowledge"},
+		{"mode": "presaturate", "root_paths": []string{regRootDir}},
+		{"mode": "presaturate", "root_paths": []string{regSubDir}},
 	} {
 		okAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "sidera_discover",
 			Arguments: args,
 		})
 		if err != nil || okAttempt == nil || okAttempt.IsError {
-			t.Fatalf("#177: expected restricted MCP to allow %v on sidera_discover, got err=%v res=%+v", args, err, okAttempt)
+			t.Fatalf("#177/#186: expected restricted MCP to allow %v on sidera_discover, got err=%v res=%+v", args, err, okAttempt)
 		}
 	}
 

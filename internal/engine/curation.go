@@ -221,22 +221,57 @@ func isValidSHA256Hex(s string) bool {
 
 // IsPrivilegedDiscoverRequest reports whether a DiscoverRequest mutates
 // privileged governance/curation state (curation overlay fields on upsert_target,
-// root registration/retirement, ad-hoc presaturate root registration, or
-// destructive target removal). Shared by the MCP and HTTP adapters so worker
-// sessions/tokens cannot bypass guardian/admin gates by self-declaring an actor
-// name, while preserving worker read/crawl filters such as check_drift(scope=...)
-// and presaturate(role=...).
+// root registration/retirement, or destructive target removal). Shared by the
+// MCP and HTTP adapters so worker sessions/tokens cannot bypass guardian/admin
+// gates by self-declaring an actor name, while preserving worker read/crawl
+// filters such as check_drift(scope=...) and presaturate(role=...).
+// Note: presaturate with root_paths is checked dynamically via
+// PresaturateWouldRegisterNewRoot (#186) so crawling an existing active root
+// (or its subfolder) remains permitted for workers.
 func IsPrivilegedDiscoverRequest(req memory.DiscoverRequest) bool {
 	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
 	case "remove_curation", "rename_curation", "mark_missing", "retire_root", "register_root":
 		return true
 	case "upsert_target":
 		return HasCurationFields(req)
-	case "presaturate":
-		return len(req.RootPaths) > 0
 	default:
 		return false
 	}
+}
+
+// PresaturateWouldRegisterNewRoot reports whether a presaturate request's
+// root_paths contain any path that does not resolve to (or inside) an existing
+// active root (#186). Matches discoverPresaturate's enclosing-root check so
+// workers can presaturate an already-registered root or subfolder while ad-hoc
+// registration of a new root remains guardian/admin-only.
+func (e *CoreEngine) PresaturateWouldRegisterNewRoot(ctx context.Context, rootPaths []string) bool {
+	if len(rootPaths) == 0 {
+		return false
+	}
+	scanRoots, writeRoots, err := e.listRoots(ctx, false)
+	if err != nil {
+		return true
+	}
+	existingActive := append(scanRoots, writeRoots...)
+	for _, p := range rootPaths {
+		absP, aerr := resolveRootPath(p)
+		if aerr != nil {
+			return true
+		}
+		cleanP := filepath.Clean(absP)
+		enclosed := false
+		for i := range existingActive {
+			erClean := filepath.Clean(existingActive[i].AbsPath)
+			if erClean == cleanP || isUnderDir(erClean, cleanP) {
+				enclosed = true
+				break
+			}
+		}
+		if !enclosed {
+			return true
+		}
+	}
+	return false
 }
 
 // IsPrivilegedReflectRequest reports whether a ReflectRequest mutates

@@ -291,8 +291,9 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Validate checks declarative root policies and config invariants so typos or
-// retired policy values fail loudly on load instead of silently falling through.
+// Validate checks declarative root policies, duplicate root IDs/paths,
+// overlapping writable roots, root enum values, and external source specs so
+// typos or invalid config fail loudly on load with exit code 2 (#175, #183, #187).
 func (c Config) Validate() error {
 	validPolicies := map[string]bool{
 		"guardian":     true,
@@ -301,17 +302,170 @@ func (c Config) Validate() error {
 		"read_only":    true,
 		"auto":         true,
 	}
+	validAccessModes := map[string]bool{
+		"scan_only":    true,
+		"write_target": true,
+		"read_write":   true,
+	}
+	validRoles := map[string]bool{
+		"skill":     true,
+		"rule":      true,
+		"knowledge": true,
+		"memory":    true,
+		"domain":    true,
+		"reference": true,
+		"custom":    true,
+	}
+	validSourceKinds := map[string]bool{
+		"sqlite":         true,
+		"n8n_table":      true,
+		"csv":            true,
+		"json":           true,
+		"markdown_table": true,
+		"http_api":       true,
+		"custom":         true,
+	}
 	srcPrefix := ""
 	if strings.TrimSpace(c.LoadedFrom) != "" {
 		srcPrefix = fmt.Sprintf("config %q: ", c.LoadedFrom)
 	}
-	for _, r := range append(append([]RootConfig{}, c.ScanRoots...), c.WriteRoots...) {
-		p := strings.ToLower(strings.TrimSpace(r.PromotionPolicy))
-		if p != "" && !validPolicies[p] {
-			return fmt.Errorf("%w: %sinvalid promotion_policy %q on root %q (expected guardian, human_review, pr_only, read_only, or auto)", memory.ErrInvalidInput, srcPrefix, r.PromotionPolicy, r.ID)
+
+	type rootEntryRef struct {
+		label      string
+		id         string
+		resolved   string
+		accessMode string
+	}
+	var allRoots []rootEntryRef
+	appendRoots := func(section string, list []RootConfig, defaultMode string) error {
+		for i, r := range list {
+			label := fmt.Sprintf("%s[%d]", section, i)
+			if strings.TrimSpace(r.Path) == "" {
+				return fmt.Errorf("%w: %s%s (id=%q) has empty path", memory.ErrInvalidInput, srcPrefix, label, r.ID)
+			}
+			am := strings.TrimSpace(r.AccessMode)
+			if am != "" && !validAccessModes[am] {
+				return fmt.Errorf("%w: %sinvalid access_mode %q on %s (id=%q; expected scan_only, write_target, or read_write)", memory.ErrInvalidInput, srcPrefix, r.AccessMode, label, r.ID)
+			}
+			effMode := am
+			if effMode == "" {
+				effMode = defaultMode
+			}
+			dr := strings.TrimSpace(r.DefaultRole)
+			if dr != "" && !validRoles[dr] {
+				return fmt.Errorf("%w: %sinvalid default_role %q on %s (id=%q; expected skill, rule, knowledge, memory, domain, reference, or custom)", memory.ErrInvalidInput, srcPrefix, r.DefaultRole, label, r.ID)
+			}
+			p := strings.ToLower(strings.TrimSpace(r.PromotionPolicy))
+			if p != "" && !validPolicies[p] {
+				return fmt.Errorf("%w: %sinvalid promotion_policy %q on root %q (expected guardian, human_review, pr_only, read_only, or auto)", memory.ErrInvalidInput, srcPrefix, r.PromotionPolicy, r.ID)
+			}
+			resolved, err := resolveValidationPath(r.Path)
+			if err != nil {
+				return fmt.Errorf("%w: %sresolve path %q on %s (id=%q): %v", memory.ErrInvalidInput, srcPrefix, r.Path, label, r.ID, err)
+			}
+			allRoots = append(allRoots, rootEntryRef{
+				label:      label,
+				id:         strings.TrimSpace(r.ID),
+				resolved:   resolved,
+				accessMode: effMode,
+			})
+		}
+		return nil
+	}
+	if err := appendRoots("scan_roots", c.ScanRoots, "scan_only"); err != nil {
+		return err
+	}
+	if err := appendRoots("write_roots", c.WriteRoots, "read_write"); err != nil {
+		return err
+	}
+
+	// #183: Reject duplicate root IDs and duplicate resolved paths across
+	// scan_roots and write_roots (naming both entries).
+	seenIDs := make(map[string]rootEntryRef, len(allRoots))
+	seenPaths := make(map[string]rootEntryRef, len(allRoots))
+	var writableRoots []rootEntryRef
+	for _, rr := range allRoots {
+		if rr.id != "" {
+			idKey := strings.ToLower(rr.id)
+			if prev, exists := seenIDs[idKey]; exists {
+				return fmt.Errorf("%w: %sduplicate root id %q declared in %s (%s) and %s (%s)",
+					memory.ErrInvalidInput, srcPrefix, rr.id, prev.label, prev.resolved, rr.label, rr.resolved)
+			}
+			seenIDs[idKey] = rr
+		}
+		if prev, exists := seenPaths[rr.resolved]; exists {
+			return fmt.Errorf("%w: %sduplicate root path %q declared in %s (id=%q) and %s (id=%q)",
+				memory.ErrInvalidInput, srcPrefix, rr.resolved, prev.label, prev.id, rr.label, rr.id)
+		}
+		seenPaths[rr.resolved] = rr
+		if rr.accessMode != "scan_only" {
+			writableRoots = append(writableRoots, rr)
+		}
+	}
+
+	// #187: Reject overlapping writable roots at config validation time (exit 2).
+	for i := 0; i < len(writableRoots); i++ {
+		for j := i + 1; j < len(writableRoots); j++ {
+			a, b := writableRoots[i], writableRoots[j]
+			if isSubpathOf(a.resolved, b.resolved) || isSubpathOf(b.resolved, a.resolved) {
+				return fmt.Errorf("%w: %soverlapping writable roots rejected: %s (id=%q, %s) overlaps %s (id=%q, %s)",
+					memory.ErrInvalidInput, srcPrefix, a.label, a.id, a.resolved, b.label, b.id, b.resolved)
+			}
+		}
+	}
+
+	// #187: Validate external_sources specs at config load time (exit 2).
+	seenSources := make(map[string]int, len(c.ExternalSources))
+	for i, s := range c.ExternalSources {
+		label := fmt.Sprintf("external_sources[%d]", i)
+		sid := strings.TrimSpace(s.SourceID)
+		if sid == "" {
+			return fmt.Errorf("%w: %s%s source_id is required", memory.ErrInvalidInput, srcPrefix, label)
+		}
+		if prevIdx, dup := seenSources[sid]; dup {
+			return fmt.Errorf("%w: %sduplicate external source_id %q in external_sources[%d] and %s", memory.ErrInvalidInput, srcPrefix, sid, prevIdx, label)
+		}
+		seenSources[sid] = i
+		if strings.TrimSpace(s.Scope) == "" {
+			return fmt.Errorf("%w: %s%s (source_id=%q) scope is required", memory.ErrInvalidInput, srcPrefix, label, sid)
+		}
+		if k := strings.TrimSpace(s.Kind); k != "" && !validSourceKinds[k] {
+			return fmt.Errorf("%w: %sinvalid source kind %q on %s (source_id=%q; expected sqlite, n8n_table, csv, json, markdown_table, http_api, or custom)", memory.ErrInvalidInput, srcPrefix, s.Kind, label, sid)
+		}
+		if strings.TrimSpace(s.Location) == "" {
+			return fmt.Errorf("%w: %s%s (source_id=%q) location is required", memory.ErrInvalidInput, srcPrefix, label, sid)
+		}
+		if strings.TrimSpace(s.Description) == "" {
+			return fmt.Errorf("%w: %s%s (source_id=%q) description is required", memory.ErrInvalidInput, srcPrefix, label, sid)
 		}
 	}
 	return nil
+}
+
+func resolveValidationPath(raw string) (string, error) {
+	abs, err := ExpandPath(raw)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(real), nil
+	}
+	parent := filepath.Dir(abs)
+	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Clean(filepath.Join(realParent, filepath.Base(abs))), nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+func isSubpathOf(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func resolveRelativePath(baseDir, raw string) string {

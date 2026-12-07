@@ -131,10 +131,25 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.DiscoverResponse{}, err
 		}
-		// Opus B1 + #132: restricted worker MCP sessions block privileged target
-		// metadata mutations (including role/title/summary/scope/tags/mark_missing/retire_root).
-		if !resolveEnabled && isRestrictedTargetMutation(in) {
-			return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and metadata mutations require guardian/admin privilege; submit a proposal or feedback instead", memory.ErrForbidden)
+		// Opus B1 + #132 + #186: restricted worker MCP sessions block privileged
+		// target metadata mutations and registering new ad-hoc roots, while still
+		// allowing presaturate on already-registered active roots or subfolders.
+		if !resolveEnabled {
+			if strings.EqualFold(strings.TrimSpace(in.Mode), "presaturate") && len(in.RootPaths) > 0 {
+				wouldReg := true
+				if ce, ok := eng.(*engine.CoreEngine); ok {
+					wouldReg = ce.PresaturateWouldRegisterNewRoot(ctx, in.RootPaths)
+				}
+				if wouldReg {
+					return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: registering a new root requires guardian/admin privilege", memory.ErrForbidden)
+				}
+			}
+			if isRestrictedTargetMutation(in) {
+				if strings.EqualFold(strings.TrimSpace(in.Mode), "register_root") {
+					return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: registering a new root requires guardian/admin privilege", memory.ErrForbidden)
+				}
+				return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and metadata mutations require guardian/admin privilege; submit a proposal or feedback instead", memory.ErrForbidden)
+			}
 		}
 		if strings.TrimSpace(in.Actor) == "" {
 			in.Actor = sessionActor

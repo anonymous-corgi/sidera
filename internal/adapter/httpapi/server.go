@@ -121,8 +121,22 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
 			return memory.DiscoverResponse{}, err
 		}
-		if !isAdmin && engine.IsPrivilegedDiscoverRequest(req) {
-			return memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and root/metadata mutations over HTTP require AdminToken", memory.ErrForbidden)
+		if !isAdmin {
+			if strings.EqualFold(strings.TrimSpace(req.Mode), "presaturate") && len(req.RootPaths) > 0 {
+				wouldReg := true
+				if ce, ok := eng.(*engine.CoreEngine); ok {
+					wouldReg = ce.PresaturateWouldRegisterNewRoot(ctx, req.RootPaths)
+				}
+				if wouldReg {
+					return memory.DiscoverResponse{}, fmt.Errorf("%w: registering a new root over HTTP requires AdminToken", memory.ErrForbidden)
+				}
+			}
+			if engine.IsPrivilegedDiscoverRequest(req) {
+				if strings.EqualFold(strings.TrimSpace(req.Mode), "register_root") {
+					return memory.DiscoverResponse{}, fmt.Errorf("%w: registering a new root over HTTP requires AdminToken", memory.ErrForbidden)
+				}
+				return memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and root/metadata mutations over HTTP require AdminToken", memory.ErrForbidden)
+			}
 		}
 		if strings.TrimSpace(req.Actor) == "" {
 			req.Actor = "http"

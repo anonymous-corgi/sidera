@@ -1293,11 +1293,17 @@ func TestRound8_170_RecallTargetKeyRootScoping(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(spaceDir, "notes.md"), []byte("# Space Notes\nRoot-level space notes.\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(otherDir, "notes.md"), []byte("# Other Notes\nRoot-level other notes.\n"), 0o644)
 
+	// #182: Also test a dotted root_id (my.kb) and a root whose dir basename differs from its root_id!
+	dotDir := filepath.Join(tmp, "dot-workspace")
+	_ = os.MkdirAll(filepath.Join(dotDir, "notes"), 0o755)
+	_ = os.WriteFile(filepath.Join(dotDir, "notes", "alpha.md"), []byte("# Alpha Note\nDotted root ID target.\n"), 0o644)
+
 	cfg := config.Default()
 	cfg.Database.Path = filepath.Join(tmp, "memory.db")
 	cfg.ScanRoots = []config.RootConfig{
 		{ID: "space", Path: spaceDir, AccessMode: "scan_only"},
 		{ID: "other", Path: otherDir, AccessMode: "scan_only"},
+		{ID: "my.kb", Path: dotDir, AccessMode: "scan_only"},
 	}
 	eng, err := engine.Open(ctx, cfg)
 	if err != nil {
@@ -1315,13 +1321,13 @@ func TestRound8_170_RecallTargetKeyRootScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Querying "other:docs/deploy.md" MUST return other:docs/deploy.md Top-1 and MUST NOT leak retired space:docs/deploy.md!
+	// 1. Registered root ID "other:docs/deploy.md" MUST return other:docs/deploy.md Top-1 and MUST NOT leak retired space:docs/deploy.md!
 	rOther, err := eng.Recall(ctx, memory.RecallRequest{Query: "other:docs/deploy.md", Limit: 8, Explain: true, SkipTelemetry: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rOther.Targets) == 0 || rOther.Targets[0].TargetKey != "other:docs/deploy.md" {
-		t.Fatalf("#170: expected other:docs/deploy.md Top-1, got %+v", rOther.Targets)
+	if len(rOther.Targets) == 0 || rOther.Targets[0].TargetKey != "other:docs/deploy.md" || rOther.Targets[0].ScoreBreakdown.Relevance < 2.0 {
+		t.Fatalf("#170: expected other:docs/deploy.md exact match Top-1, got %+v", rOther.Targets)
 	}
 	for _, tgt := range rOther.Targets {
 		if tgt.TargetKey == "space:docs/deploy.md" {
@@ -1343,18 +1349,51 @@ func TestRound8_170_RecallTargetKeyRootScoping(t *testing.T) {
 		}
 	}
 
-	// 3. Querying unknown root prefix "ghost:docs/deploy.md" MUST NOT leak retired space:docs/deploy.md or exact-boost other:docs/deploy.md!
-	rGhost, err := eng.Recall(ctx, memory.RecallRequest{Query: "ghost:docs/deploy.md", Limit: 8, Explain: true, SkipTelemetry: true})
+	// 3. #182: Dotted registered root ID "my.kb:notes/alpha.md" MUST get exact-path score (2.5)!
+	rDot, err := eng.Recall(ctx, memory.RecallRequest{Query: "my.kb:notes/alpha.md", Limit: 8, Explain: true, SkipTelemetry: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tgt := range rGhost.Targets {
-		if tgt.TargetKey == "space:docs/deploy.md" {
-			t.Fatalf("#170: retired space:docs/deploy.md leaked for unknown root prefix ghost:docs/deploy.md")
+	if len(rDot.Targets) == 0 || rDot.Targets[0].TargetKey != "my.kb:notes/alpha.md" || rDot.Targets[0].ScoreBreakdown.Relevance < 2.0 {
+		t.Fatalf("#182: expected my.kb:notes/alpha.md exact-path score >=2.0, got %+v", rDot.Targets)
+	}
+
+	// 4. #182: Non-root labels ("path:", "file:", "see:", "Note:", dir basename "dot-workspace:")
+	//    MUST drop the label prefix and preserve exact-path matching (including named retired docs!).
+	for _, q := range []string{"path:docs/deploy.md", "file:docs/deploy.md", "see:docs/deploy.md", "Note:docs/deploy.md"} {
+		rLbl, err := eng.Recall(ctx, memory.RecallRequest{Query: q, Limit: 8, Explain: true, SkipTelemetry: true})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
-			t.Fatalf("#170: %s falsely got exact-file boost for ghost:docs/deploy.md", tgt.TargetKey)
+		foundOther, foundRetired := false, false
+		for _, tgt := range rLbl.Targets {
+			if tgt.TargetKey == "other:docs/deploy.md" && tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
+				foundOther = true
+			}
+			if tgt.TargetKey == "space:docs/deploy.md" && tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
+				foundRetired = true
+			}
 		}
+		if !foundOther || !foundRetired {
+			t.Fatalf("#182: query %q must exact-match both active & named retired docs/deploy.md (got other=%v retired=%v, targets=%+v)", q, foundOther, foundRetired, rLbl.Targets)
+		}
+	}
+	// Label before absolute path ("file:/abs/...") MUST preserve exact abs-path matching!
+	absAlpha := filepath.Join(dotDir, "notes", "alpha.md")
+	rAbsLbl, err := eng.Recall(ctx, memory.RecallRequest{Query: "file:" + absAlpha, Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rAbsLbl.Targets) == 0 || rAbsLbl.Targets[0].TargetKey != "my.kb:notes/alpha.md" || rAbsLbl.Targets[0].ScoreBreakdown.Relevance < 2.0 {
+		t.Fatalf("#182: expected file:%s to exact-match my.kb:notes/alpha.md, got %+v", absAlpha, rAbsLbl.Targets)
+	}
+	// Root directory basename before ":" ("dot-workspace:notes/alpha.md") MUST also exact-match!
+	rDirBase, err := eng.Recall(ctx, memory.RecallRequest{Query: "dot-workspace:notes/alpha.md", Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rDirBase.Targets) == 0 || rDirBase.Targets[0].TargetKey != "my.kb:notes/alpha.md" || rDirBase.Targets[0].ScoreBreakdown.Relevance < 2.0 {
+		t.Fatalf("#182: expected dot-workspace:notes/alpha.md to exact-match my.kb:notes/alpha.md, got %+v", rDirBase.Targets)
 	}
 }
 
@@ -2379,5 +2418,64 @@ path_rules:
 	}
 	if strings.Contains(rebuilt, "ws:docs/plain.md") {
 		t.Fatalf("Arch P2b: uncurated plain.md must not appear in rebuilt curB.yaml:\n%s", rebuilt)
+	}
+}
+
+func TestRound10_185_DisabledRootProposalsMarkedAwaitingHuman(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	roDir := filepath.Join(tmp, "ro")
+	_ = os.MkdirAll(filepath.Join(roDir, "docs"), 0o755)
+	_ = os.WriteFile(filepath.Join(roDir, "docs", "note.md"), []byte("# Note\nv1\n"), 0o644)
+
+	dbPath := filepath.Join(tmp, "memory.db")
+	cfg1 := config.Default()
+	cfg1.Database.Path = dbPath
+	cfg1.Governance.HumanActors = []string{"alice-op"}
+	cfg1.WriteRoots = []config.RootConfig{{
+		ID: "ro", Path: roDir, AccessMode: "read_write", PromotionPolicy: "human_review",
+	}}
+	eng1, err := engine.Open(ctx, cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng1.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-185", Kind: "file_patch", ChangeKind: "modify",
+			Scope: "docs", TargetRef: "ro:docs/note.md", BaseSHA: shaHex("# Note\nv1\n"),
+			Summary: "edit before disable",
+			Patch:   "--- a/docs/note.md\n+++ b/docs/note.md\n@@ -1,2 +1,2 @@\n # Note\n-v1\n+v2\n",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng1.Close()
+
+	// Now disable the root as a leftover read_only root (e.g. removed from memory.yaml).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`UPDATE knowledge_roots SET promotion_policy = 'read_only', status = 'disabled' WHERE root_id = 'ro'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	cfg2 := config.Default()
+	cfg2.Database.Path = dbPath
+	cfg2.Governance.HumanActors = []string{"alice-op"}
+	eng2, err := engine.Open(ctx, cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	diag, err := eng2.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diag.PendingProposals) != 1 || !diag.PendingProposals[0].AwaitingHuman || !strings.Contains(diag.PendingProposals[0].AwaitingHumanReason, "disabled") {
+		t.Fatalf("#185: proposal on disabled root must have awaiting_human=true with disabled reason, got %+v", diag.PendingProposals)
 	}
 }

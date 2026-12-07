@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/anonymous-corgi/sidera/internal/adapter/httpapi"
@@ -259,9 +262,14 @@ func TestArchReview_HTTPPrivilegeBindingToAdminToken(t *testing.T) {
 		return r
 	}
 
+	wsSubDir := filepath.Join(wsDir, "sub")
+	_ = os.MkdirAll(wsSubDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsSubDir, "a.md"), []byte("# A\nhello\n"), 0o644)
+
 	// 1. Worker user-token CANNOT spoof guardian-agent on privileged /v1/discover mutations
-	//    (including target promotion_policy and ad-hoc presaturate root_paths), while
-	//    check_drift(scope=...) and presaturate(role=...) remain allowed (#177, Re-review P2b).
+	//    (including target promotion_policy and ad-hoc presaturate root_paths outside active roots),
+	//    while check_drift(scope=...), presaturate(role=...), and presaturate(root_paths) inside an
+	//    existing active root or subfolder remain allowed (#177, #186, Re-review P2b).
 	for _, req := range []memory.DiscoverRequest{
 		{Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", Role: "rule", Actor: "guardian-agent"},
 		{Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", PromotionPolicy: "auto", Actor: "guardian-agent"},
@@ -273,19 +281,25 @@ func TestArchReview_HTTPPrivilegeBindingToAdminToken(t *testing.T) {
 		{Mode: "presaturate", RootPaths: []string{tmp}, Actor: "guardian-agent"},
 	} {
 		r := post("/v1/discover", "user-token", req)
+		bodyBytes, _ := io.ReadAll(r.Body)
 		r.Body.Close()
 		if r.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 for worker token on privileged discover %q, got %d", req.Mode, r.StatusCode)
+		}
+		if req.Mode == "presaturate" && !strings.Contains(string(bodyBytes), "registering a new root") {
+			t.Fatalf("#186: expected dedicated new-root message on unregistered HTTP presaturate path, got %q", string(bodyBytes))
 		}
 	}
 	for _, req := range []memory.DiscoverRequest{
 		{Mode: "check_drift", Scope: "root:ws", Actor: "worker-1"},
 		{Mode: "presaturate", Role: "knowledge", Actor: "worker-1"},
+		{Mode: "presaturate", RootPaths: []string{wsDir}, Actor: "worker-1"},
+		{Mode: "presaturate", RootPaths: []string{wsSubDir}, Actor: "worker-1"},
 	} {
 		r := post("/v1/discover", "user-token", req)
 		r.Body.Close()
 		if r.StatusCode != http.StatusOK {
-			t.Fatalf("#177: expected 200 for worker token on non-privileged discover %+v, got %d", req, r.StatusCode)
+			t.Fatalf("#177/#186: expected 200 for worker token on non-privileged discover %+v, got %d", req, r.StatusCode)
 		}
 	}
 

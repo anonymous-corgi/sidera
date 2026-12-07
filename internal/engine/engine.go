@@ -33,6 +33,9 @@ var _ memory.Engine = (*CoreEngine)(nil)
 // AllowNetworkFS is set), applies idempotent migrations, and syncs any roots
 // or external sources declared in cfg.
 func Open(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	dbPath, err := config.ExpandPath(cfg.Database.Path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve database path: %w", err)
@@ -64,6 +67,9 @@ func Open(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
 // fails closed if memory.yaml has unsynchronized root/source changes. Intended
 // for strictly side-effect-free CLI dry-run invocations (re-review P2a).
 func OpenReadOnly(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	dbPath, err := config.ExpandPath(cfg.Database.Path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve database path: %w", err)

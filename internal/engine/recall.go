@@ -756,7 +756,21 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		//   - Relative query path with "/": matches ONLY exact rel_path (optional "./")
 		//     or "<rootDirBase|root_id>/<rel_path>", keeping ONLY the longest match.
 		//   - Bare basename (optional "./"): matches ONLY when globally unique (COUNT(*) == 1).
-		for _, fn := range extractFilenameQueries(req.Query) {
+		// #182: Load registered active root IDs so "<ident>:<path>" is scoped as a
+		// target key ONLY when <ident> is a real registered root_id (dots allowed);
+		// prose/tool labels like path:, file:, see:, Note: drop the prefix and match
+		// the path normally.
+		registeredRootIDs := make(map[string]bool)
+		if rRows, rerr := e.handles.RO.QueryContext(ctx, `SELECT LOWER(root_id) FROM knowledge_roots WHERE status = 'active'`); rerr == nil {
+			for rRows.Next() {
+				var rid string
+				if rRows.Scan(&rid) == nil && rid != "" {
+					registeredRootIDs[rid] = true
+				}
+			}
+			rRows.Close()
+		}
+		for _, fn := range extractFilenameQueriesForRoots(req.Query, registeredRootIDs) {
 			type pathCand struct {
 				id       string
 				matchLen int

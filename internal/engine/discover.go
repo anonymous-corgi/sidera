@@ -143,7 +143,7 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		accessMode = "scan_only"
 	}
 	if !validAccessMode[accessMode] {
-		return memory.RootEntry{}, fmt.Errorf("invalid access_mode %q", accessMode)
+		return memory.RootEntry{}, fmt.Errorf("%w: invalid access_mode %q", memory.ErrInvalidInput, accessMode)
 	}
 
 	role := spec.DefaultRole
@@ -151,7 +151,7 @@ func (e *CoreEngine) registerRoot(ctx context.Context, spec memory.RootSpec, ori
 		role = "reference"
 	}
 	if !validRoles[role] {
-		return memory.RootEntry{}, fmt.Errorf("invalid default_role %q", role)
+		return memory.RootEntry{}, fmt.Errorf("%w: invalid default_role %q", memory.ErrInvalidInput, role)
 	}
 
 	policy := spec.PromotionPolicy
@@ -2545,7 +2545,7 @@ func (e *CoreEngine) discoverMarkMissing(ctx context.Context, req memory.Discove
 // Path B: Register external / self-managed task tables with reuse-first check.
 func (e *CoreEngine) discoverRegisterSource(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
 	if req.Source == nil {
-		return memory.DiscoverResponse{}, fmt.Errorf("source spec is required for register_source")
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: source spec is required for register_source", memory.ErrInvalidInput)
 	}
 	s := *req.Source
 	if err := validateSourceSpec(&s); err != nil {
@@ -2756,25 +2756,25 @@ func (e *CoreEngine) getSourceByID(ctx context.Context, sourceID string) (memory
 
 func validateSourceSpec(s *memory.SourceSpec) error {
 	if strings.TrimSpace(s.SourceID) == "" {
-		return fmt.Errorf("source_id is required")
+		return fmt.Errorf("%w: source_id is required", memory.ErrInvalidInput)
 	}
 	if strings.TrimSpace(s.Scope) == "" {
-		return fmt.Errorf("scope is required")
+		return fmt.Errorf("%w: scope is required", memory.ErrInvalidInput)
 	}
 	if s.Kind == "" {
 		s.Kind = "custom"
 	}
 	if !validSourceKind[s.Kind] {
-		return fmt.Errorf("invalid source kind %q", s.Kind)
+		return fmt.Errorf("%w: invalid source kind %q", memory.ErrInvalidInput, s.Kind)
 	}
 	if s.Provider == "" {
 		s.Provider = "agent"
 	}
 	if strings.TrimSpace(s.Location) == "" {
-		return fmt.Errorf("location is required")
+		return fmt.Errorf("%w: location is required", memory.ErrInvalidInput)
 	}
 	if strings.TrimSpace(s.Description) == "" {
-		return fmt.Errorf("description is required")
+		return fmt.Errorf("%w: description is required", memory.ErrInvalidInput)
 	}
 	if strings.TrimSpace(s.WhenToUse) == "" {
 		s.WhenToUse = s.Description
