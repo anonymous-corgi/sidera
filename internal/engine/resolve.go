@@ -1037,7 +1037,7 @@ func (e *CoreEngine) evaluateSnapshotMirror(
 ) (reconcile *fileSnapshotDisk, blockedReason string, mirrorPath string) {
 	m, mpath, merr := e.loadSnapshotMirrorExactRevWithPath(prop.ProposalID, prop.PatchRev)
 	if merr != nil {
-		return nil, fmt.Sprintf("unreadable leftover snapshot mirror (%v)", merr), mpath
+		return nil, fmt.Sprintf("human inspection required: unreadable leftover snapshot mirror (%v)", merr), mpath
 	}
 	if m == nil {
 		return nil, "", ""
@@ -1048,12 +1048,12 @@ func (e *CoreEngine) evaluateSnapshotMirror(
 	isDelMirror := (pd != nil && pd.IsDelete) || strings.EqualFold(effectiveKind, "delete")
 	if (!isDelMirror && existed && curSHA == m.PostSHA) || (isDelMirror && !existed && m.PostSHA == "") {
 		if !mirrorMatchesProposalPatch(*m, actualPatchSHA, pd, prop.BaseSHA) {
-			return nil, fmt.Sprintf("pre-apply snapshot mirror %q for (proposal=%q, rev=%d): killed write is on disk matching mirror post_sha, but does not match current patch body (patch_sha mismatch); base64-decode mirror pre_content_b64 to restore target file and move mirror aside before re-applying or rejecting",
+			return nil, fmt.Sprintf("human inspection required: pre-apply snapshot mirror %q for (proposal=%q, rev=%d) shows the killed write is on disk matching mirror post_sha, but does not match current patch body (patch_sha mismatch); base64-decode mirror pre_content_b64 to restore target file and move mirror aside before re-applying or rejecting",
 				m.SnapshotID, prop.ProposalID, prop.PatchRev), mpath
 		}
 		return m, "", mpath
 	}
-	return nil, fmt.Sprintf("leftover snapshot mirror %q for (proposal=%q, rev=%d): killed write is not on disk (file matches neither pre_sha nor mirror post_sha); do not restore pre_content_b64 — move mirror aside, then re-apply, rebase, or apply with --allow-fuzzy --expect-post-sha",
+	return nil, fmt.Sprintf("human inspection required: leftover snapshot mirror %q for (proposal=%q, rev=%d) does not match current target file (file matches neither pre_sha nor mirror post_sha, so the killed write may or may not be on disk); do not overwrite the file from pre_content_b64 — inspect whether the patch lines are already present, move mirror aside, then re-apply, rebase, reject, or apply with --allow-fuzzy --expect-post-sha",
 		m.SnapshotID, prop.ProposalID, prop.PatchRev), mpath
 }
 

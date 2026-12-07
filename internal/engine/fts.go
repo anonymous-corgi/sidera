@@ -109,7 +109,25 @@ func extractFilenameQueries(q string) []string {
 		if end+1 < len(q) && q[end] == '.' && isFilenameBoundaryChar(q[end+1]) {
 			continue
 		}
-		lm := strings.ToLower(strings.TrimSpace(q[start:end]))
+		// #170: Preserve "<root_id>:<rel_path>" target_key prefixes instead of stripping
+		// "<root_id>:" and matching every root's copy of <rel_path>.
+		tokStart := start
+		if start > 0 && q[start-1] == ':' {
+			p := start - 1
+			for p > 0 && isFilenameBoundaryChar(q[p-1]) {
+				p--
+			}
+			if p < start-1 {
+				if p > 0 && (isFilenameBoundaryChar(q[p-1]) || q[p-1] == '.' || q[p-1] == '@' || q[p-1] == ':' || q[p-1] == '/') {
+					continue
+				}
+				if strings.HasPrefix(q[start:end], "/") {
+					continue
+				}
+				tokStart = p
+			}
+		}
+		lm := strings.ToLower(strings.TrimSpace(q[tokStart:end]))
 		if lm != "" && !seen[lm] {
 			seen[lm] = true
 			out = append(out, lm)
@@ -469,7 +487,8 @@ func computeGroupWeightedCoverage(
 
 // matchQueryPathToken tests whether a single lowercase path/filename token extracted
 // from a query explicitly names this target, returning the matched relative/absolute
-// length (>0 on match) so callers can keep only the longest match (#156, #164, #167):
+// length (>0 on match) so callers can keep only the longest match (#156, #164, #167, #170):
+//   - Target key ("<root_id>:<rel_path>"): matches ONLY when root_id and rel_path both match.
 //   - Absolute path (starts with "/"): matches ONLY when tok == target abs_path.
 //   - Relative path with "/": matches ONLY exact rel_path (with optional "./"),
 //     "<rootDirBase>/<rel_path>", or "<root_id>/<rel_path>".
@@ -477,6 +496,16 @@ func computeGroupWeightedCoverage(
 func matchQueryPathToken(tok, rootID, rootAbs, relPath, absPath string, uniqueBase bool) int {
 	tok = strings.ToLower(strings.TrimSpace(tok))
 	if tok == "" {
+		return 0
+	}
+	if idx := strings.IndexByte(tok, ':'); idx > 0 {
+		tokRoot := tok[:idx]
+		tokRel := strings.TrimPrefix(tok[idx+1:], "./")
+		normRel := strings.ToLower(cleanRelPath(relPath))
+		rid := strings.ToLower(strings.TrimSpace(rootID))
+		if rid != "" && normRel != "" && tokRoot == rid && tokRel == normRel {
+			return len(rid) + 1 + len(normRel)
+		}
 		return 0
 	}
 	if strings.HasPrefix(tok, "/") {

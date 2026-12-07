@@ -427,7 +427,7 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 	if aRows, aerr := e.handles.RO.QueryContext(ctx, `
 		SELECT event_type, entity_id, COALESCE(before_json, ''), COALESCE(after_json, '')
 		FROM audit_events
-		WHERE event_type IN ('target.upsert', 'target.curation_remove', 'target.curation_rename', 'target.feedback')
+		WHERE event_type IN ('target.upsert', 'target.curation_remove', 'target.curation_rename', 'target.curation_update', 'target.feedback')
 		ORDER BY rowid ASC`); aerr == nil {
 		for aRows.Next() {
 			var evType, eid, beforeRaw, afterRaw string
@@ -479,6 +479,18 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 				if before.OldKey != "" && before.OldKey != eid {
 					delete(auditEntries, before.OldKey)
 					delete(legacyAuditCurated, before.OldKey)
+				}
+			case "target.curation_update":
+				var after struct {
+					CurationEntry *CurationEntry `json:"curation_entry"`
+				}
+				if json.Unmarshal([]byte(afterRaw), &after) == nil && after.CurationEntry != nil {
+					if isEmptyCurationEntry(*after.CurationEntry) {
+						delete(auditEntries, eid)
+					} else {
+						auditEntries[eid] = *after.CurationEntry
+					}
+					delete(legacyAuditCurated, eid)
 				}
 			case "target.feedback":
 				var after struct {
@@ -536,17 +548,10 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			continue
 		}
 
-		// #166: Durable zero-inference path — if audit_events recorded the exact
-		// CurationEntry for this target, restore it verbatim regardless of whether
-		// the file on disk was edited after the last crawl.
-		if exactEntry, ok := auditEntries[tk]; ok && !isEmptyCurationEntry(exactEntry) {
-			exactEntry.UpdatedAt = nowStr
-			exactEntry.UpdatedBy = "sqlite-auto-export"
-			ov.Targets[tk] = exactEntry
-			exported++
-			continue
+		exactEntry, hasAuditEntry := auditEntries[tk]
+		if hasAuditEntry && isEmptyCurationEntry(exactEntry) {
+			hasAuditEntry = false
 		}
-
 		tags := unmarshalStringSlice(tagsJSON)
 		aliases := unmarshalStringSlice(aliasJSON)
 		hasEnriched := strings.TrimSpace(enrSum) != "" || len(aliases) > 0 || strings.TrimSpace(verAt) != "" || strings.TrimSpace(enrHash) != ""
@@ -555,13 +560,17 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		isLegacyAudit := legacyAuditCurated[tk]
 		// #162: Fast-skip targets with zero curation signals so ordinary file edits
 		// or config changes (default_role / role_rules) are NEVER pinned as curation.
-		if !isLegacyAudit && !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
+		if !hasAuditEntry && !isLegacyAudit && !hasEnriched && !hasCuratedStatus && !hasCuratedWeight {
 			continue
 		}
 
-		// Fallback for pre-Round-7 / non-audit DBs: compare against a fresh crawl of
-		// the file on disk, and check content_hash so an edited file never turns
-		// stale frontmatter or pre-edit title/summary into curation (#166).
+		// Compare against a fresh crawl of the file on disk and check content_hash:
+		//   - #169: When the file on disk is UNCHANGED (base != nil && !fileChanged),
+		//     live SQLite reflects the latest state (including multi-machine shared
+		//     curation.yaml, hand-edits, adopted root IDs, and rewritten superseded_by),
+		//     so diff live SQLite against base instead of rolling back to stale local audit.
+		//   - #166: When the file on disk CHANGED (or is unreadable), prefer audit_events'
+		//     exact CurationEntry so post-curation file edits are never pinned stale.
 		var base *targetUpsertInput
 		if root, ok := loadRoot(rootID); ok {
 			if confined, cerr := confinedPath(root.AbsPath, relPath, false); cerr == nil {
@@ -572,6 +581,14 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			}
 		}
 		fileChanged := base != nil && rowHash != "" && !strings.EqualFold(rowHash, base.ContentHash)
+
+		if hasAuditEntry && (fileChanged || base == nil) {
+			exactEntry.UpdatedAt = nowStr
+			exactEntry.UpdatedBy = "sqlite-auto-export"
+			ov.Targets[tk] = exactEntry
+			exported++
+			continue
+		}
 
 		var entry CurationEntry
 		changed := false
@@ -609,9 +626,9 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 				changed = true
 			}
 		}
-		if hasCuratedStatus && (base == nil || canon != base.CanonicalStatus) {
+		if hasCuratedStatus && (base == nil || canon != base.CanonicalStatus || (strings.TrimSpace(supBy) != "" && strings.TrimSpace(supBy) != strings.TrimSpace(base.SupersededBy))) {
 			entry.CanonicalStatus = canon
-			if canon == "superseded" && strings.TrimSpace(supBy) != "" {
+			if strings.TrimSpace(supBy) != "" {
 				entry.SupersededBy = strings.TrimSpace(supBy)
 			}
 			changed = true
@@ -622,10 +639,11 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 			changed = true
 		}
 
-		// #162 + #166b: For legacy pre-curation_entry audit rows, export crawl-derived
-		// diffs only while file is unchanged; when file changed, omit file-body fields
-		// (title, summary, tags, aliases, verified_at) so edits are never pinned stale.
-		if isLegacyAudit {
+		// #162 + #166b + #169: Export diffed crawl-derived metadata when the file is
+		// unchanged (live SQLite truth for local, multi-machine, hand-edited, and
+		// adopted-root rows) or for legacy pre-curation_entry audit rows (omitting
+		// file-body fields when fileChanged so edits are never pinned stale).
+		if (!fileChanged && base != nil) || isLegacyAudit {
 			if base != nil {
 				if role != "" && role != base.Role {
 					entry.Role = role

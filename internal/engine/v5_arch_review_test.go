@@ -1090,3 +1090,433 @@ path_rules:
 		}
 	}
 }
+
+func TestReReview_P3_And_176_RecomputeFailureRetriesAndMissingOverlayPreservesCuration(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "proposal-store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+
+	origGuide := "# Guide\nPlain guide without links.\n"
+	targetDoc := "# Target Doc\nReferenced destination.\n"
+	guidePath := filepath.Join(wsDir, "docs", "guide.md")
+	_ = os.WriteFile(guidePath, []byte(origGuide), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "target.md"), []byte(targetDoc), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, ".sidera-policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	makeCfg := func(dbName, curName string) config.Config {
+		cfg := config.Default()
+		cfg.Database.Path = filepath.Join(tmp, dbName)
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Curation.File = filepath.Join(tmp, curName)
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+		}}
+		return cfg
+	}
+
+	engA, err := engine.Open(ctx, makeCfg("hostA.db", "curA.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engA.Close()
+	engB, err := engine.Open(ctx, makeCfg("hostB.db", "curB.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engB.Close()
+
+	if _, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// #176: Curate ws:docs/guide.md on Host B, then delete curB.yaml on disk BEFORE applied_elsewhere reindex!
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "docs/guide.md", Actor: "guardian-agent",
+		Role: "domain", Aliases: []string{"router-guide-alias"}, EnrichedSummary: "Curated summary",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(tmp, "curB.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host A applies a patch that adds a markdown link to docs/target.md.
+	pResp, err := engA.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-LINK-P3",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/guide.md",
+			Summary:    "Link to target.md",
+			BaseSHA:    shaHex(origGuide),
+			Patch:      "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,2 +1,2 @@\n # Guide\n-Plain guide without links.\n+See [Target](target.md) for details.\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := engA.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-LINK-P3", Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pResp.Proposal.PatchRev, ExpectedPatchSHA: pResp.Proposal.PatchSHA, Actor: "guardian-agent",
+	}); err != nil || res.Status != "applied" {
+		t.Fatalf("hostA apply failed: err=%v res=%+v", err, res)
+	}
+
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// P3: Inject a failure ONLY in the SECOND transaction (knowledge_links insert inside recomputeSingleTargetAndFamily)!
+	hostBDB, err := sql.Open("sqlite", filepath.Join(tmp, "hostB.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostBDB.Close()
+	if _, err := hostBDB.Exec(`CREATE TRIGGER fail_links_insert BEFORE INSERT ON knowledge_links BEGIN SELECT RAISE(ABORT, 'simulated link recompute failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	dFail, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dFail.Drift) != 1 || dFail.Drift[0].Kind != "modified" || !strings.Contains(dFail.Drift[0].Error, "recompute links and family") {
+		t.Fatalf("P3: expected recompute failure to report modified with error, got %+v", dFail.Drift)
+	}
+	var hashAfterFail string
+	_ = hostBDB.QueryRow(`SELECT content_hash FROM knowledge_targets WHERE target_key = 'ws:docs/guide.md'`).Scan(&hashAfterFail)
+	if hashAfterFail != shaHex(origGuide) {
+		t.Fatalf("P3: content_hash must roll back to old hash so next check_drift retries (got %s, want %s)", hashAfterFail, shaHex(origGuide))
+	}
+
+	// Drop failure trigger -> next check_drift retries, repairs links + inlink_count, AND preserves curated columns despite missing curB.yaml (#176)!
+	if _, err := hostBDB.Exec(`DROP TRIGGER fail_links_insert;`); err != nil {
+		t.Fatal(err)
+	}
+	dRetry, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dRetry.Drift) != 1 || dRetry.Drift[0].Kind != "applied_elsewhere" {
+		t.Fatalf("P3: expected applied_elsewhere on retry after link failure cleared, got %+v", dRetry.Drift)
+	}
+	var inlinks int
+	_ = hostBDB.QueryRow(`SELECT inlink_count FROM knowledge_targets WHERE target_key = 'ws:docs/target.md'`).Scan(&inlinks)
+	if inlinks != 1 {
+		t.Fatalf("P3: expected target.md inlink_count=1 after retry, got %d", inlinks)
+	}
+	catB, err := engB.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var guideTgt *memory.TargetSummary
+	for i := range catB.Targets {
+		if catB.Targets[i].TargetKey == "ws:docs/guide.md" {
+			guideTgt = &catB.Targets[i]
+		}
+	}
+	if guideTgt == nil || guideTgt.Role != "domain" || guideTgt.EnrichedSummary != "Curated summary" || len(guideTgt.Aliases) != 1 || guideTgt.Aliases[0] != "router-guide-alias" {
+		t.Fatalf("#176: missing curation.yaml during applied_elsewhere reindex wiped curated SQLite columns! got %+v", guideTgt)
+	}
+}
+
+func TestRound8_169_MissingOverlayPrefersLiveSQLiteWhenUnchangedAndAuditsRenameRewrites(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(wsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "alpha.md"), []byte("# Alpha\nUnchanged body.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "beta.md"), []byte("# Beta\nHand-removed curation test.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "old.md"), []byte("# Old\nSuperseded doc.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "v1.md"), []byte("# V1\nHead v1.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "v2.md"), []byte("# V2\nHead v2.\n"), 0o644)
+
+	curPath := filepath.Join(tmp, "curation.yaml")
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.Curation.File = curPath
+	cfg.ScanRoots = []config.RootConfig{{ID: "ws", Path: wsDir, AccessMode: "scan_only", DefaultRole: "knowledge"}}
+
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	// Local curate on alpha (v1), beta (to be hand-removed), v1 (to be renamed), and old (superseded by v1).
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "alpha.md", Actor: "guardian-agent",
+		Aliases: []string{"old-local-alias"}, Role: "reference",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "beta.md", Actor: "guardian-agent",
+		Aliases: []string{"temp-alias"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "v1.md", Actor: "guardian-agent",
+		CanonicalStatus: "canonical",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "ws", RelPath: "old.md", Actor: "guardian-agent",
+		CanonicalStatus: "superseded", SupersededBy: "ws:v1.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rename curation v1.md -> v2.md; this rewrites old.md's superseded_by to ws:v2.md and MUST audit it!
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "rename_curation", RootID: "ws", RelPath: "v1.md", RenameTo: "v2.md", Actor: "guardian-agent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate multi-machine / hand edit to shared curation.yaml:
+	// - alpha.md updated to newer alias "peer-synced-alias" and role "domain"
+	// - beta.md hand-removed from curation.yaml
+	rawCur, err := os.ReadFile(curPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedCur := strings.ReplaceAll(string(rawCur), "old-local-alias", "peer-synced-alias")
+	editedCur = strings.ReplaceAll(editedCur, "role: reference", "role: domain")
+	// Remove ws:beta.md block cleanly by rewriting via Discover? Better: construct clean YAML keeping alpha, v2, old.
+	_ = editedCur
+	updatedYAML := `version: 1
+targets:
+  ws:alpha.md:
+    role: domain
+    aliases:
+      - peer-synced-alias
+  ws:v2.md:
+    canonical_status: canonical
+  ws:old.md:
+    canonical_status: superseded
+    superseded_by: ws:v2.md
+`
+	if err := os.WriteFile(curPath, []byte(updatedYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Crawl so SQLite absorbs the multi-machine / hand-edited curation.yaml!
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also edit old.md on disk (fileChanged=true) to verify the audited target.curation_update survives even after a file edit!
+	_ = os.WriteFile(filepath.Join(wsDir, "old.md"), []byte("# Old Edited\nEdited body.\n"), 0o644)
+
+	// Now delete curation.yaml and run presaturate to trigger missing-overlay rebuild!
+	if err := os.Remove(curPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	cat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "targets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]memory.TargetSummary{}
+	for _, tgt := range cat.Targets {
+		byKey[tgt.TargetKey] = tgt
+	}
+	// 1. alpha.md (unchanged on disk) MUST keep newer multi-machine alias & role, NOT stale local audit!
+	if byKey["ws:alpha.md"].Role != "domain" || len(byKey["ws:alpha.md"].Aliases) != 1 || byKey["ws:alpha.md"].Aliases[0] != "peer-synced-alias" {
+		t.Fatalf("#169: alpha.md rolled back to stale local audit! got %+v", byKey["ws:alpha.md"])
+	}
+	// 2. beta.md (hand-removed before crawl) MUST NOT be resurrected from stale local audit!
+	if len(byKey["ws:beta.md"].Aliases) != 0 {
+		t.Fatalf("#169: beta.md was resurrected from stale local audit! got %+v", byKey["ws:beta.md"])
+	}
+	// 3. old.md (file edited + superseded_by rewritten by rename_curation) MUST preserve ws:v2.md (not stale ws:v1.md) AND pick up new title!
+	if byKey["ws:old.md"].SupersededBy != "ws:v2.md" || byKey["ws:old.md"].Title != "Old Edited" {
+		t.Fatalf("#169: old.md failed to preserve rewritten superseded_by or new title: got %+v", byKey["ws:old.md"])
+	}
+}
+
+func TestRound8_170_RecallTargetKeyRootScoping(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	spaceDir := filepath.Join(tmp, "space")
+	otherDir := filepath.Join(tmp, "other")
+	_ = os.MkdirAll(filepath.Join(spaceDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(otherDir, "docs"), 0o755)
+	_ = os.WriteFile(filepath.Join(spaceDir, "docs", "deploy.md"), []byte("# Old Space Deploy\nLegacy deploy steps.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(spaceDir, "docs", "deploy-v2.md"), []byte("# Space Deploy V2\nCurrent space deploy steps.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(otherDir, "docs", "deploy.md"), []byte("# Other Deploy\nOther root deploy steps.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(spaceDir, "notes.md"), []byte("# Space Notes\nRoot-level space notes.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(otherDir, "notes.md"), []byte("# Other Notes\nRoot-level other notes.\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ScanRoots = []config.RootConfig{
+		{ID: "space", Path: spaceDir, AccessMode: "scan_only"},
+		{ID: "other", Path: otherDir, AccessMode: "scan_only"},
+	}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{
+		Mode: "upsert_target", RootID: "space", RelPath: "docs/deploy.md", Actor: "guardian-agent",
+		CanonicalStatus: "superseded", SupersededBy: "space:docs/deploy-v2.md",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Querying "other:docs/deploy.md" MUST return other:docs/deploy.md Top-1 and MUST NOT leak retired space:docs/deploy.md!
+	rOther, err := eng.Recall(ctx, memory.RecallRequest{Query: "other:docs/deploy.md", Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rOther.Targets) == 0 || rOther.Targets[0].TargetKey != "other:docs/deploy.md" {
+		t.Fatalf("#170: expected other:docs/deploy.md Top-1, got %+v", rOther.Targets)
+	}
+	for _, tgt := range rOther.Targets {
+		if tgt.TargetKey == "space:docs/deploy.md" {
+			t.Fatalf("#170: retired space:docs/deploy.md leaked into target_key query for other:docs/deploy.md: %+v", rOther.Targets)
+		}
+	}
+
+	// 2. Querying root-level "other:notes.md" MUST match ONLY other:notes.md at exact-file relevance!
+	rRootLevel, err := eng.Recall(ctx, memory.RecallRequest{Query: "other:notes.md", Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rRootLevel.Targets) == 0 || rRootLevel.Targets[0].TargetKey != "other:notes.md" || rRootLevel.Targets[0].ScoreBreakdown.Relevance < 2.0 {
+		t.Fatalf("#170: expected other:notes.md exact match Top-1, got %+v", rRootLevel.Targets)
+	}
+	for _, tgt := range rRootLevel.Targets {
+		if tgt.TargetKey == "space:notes.md" && tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
+			t.Fatalf("#170: space:notes.md falsely got exact-file boost for other:notes.md")
+		}
+	}
+
+	// 3. Querying unknown root prefix "ghost:docs/deploy.md" MUST NOT leak retired space:docs/deploy.md or exact-boost other:docs/deploy.md!
+	rGhost, err := eng.Recall(ctx, memory.RecallRequest{Query: "ghost:docs/deploy.md", Limit: 8, Explain: true, SkipTelemetry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tgt := range rGhost.Targets {
+		if tgt.TargetKey == "space:docs/deploy.md" {
+			t.Fatalf("#170: retired space:docs/deploy.md leaked for unknown root prefix ghost:docs/deploy.md")
+		}
+		if tgt.ScoreBreakdown != nil && tgt.ScoreBreakdown.Relevance >= 2.0 {
+			t.Fatalf("#170: %s falsely got exact-file boost for ghost:docs/deploy.md", tgt.TargetKey)
+		}
+	}
+}
+
+func TestRound8_171_SnapshotMirrorBlockedMessagesAndHumanInspection(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "proposal-store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
+
+	orig := "# Doc\nline 1\n"
+	docPath := filepath.Join(wsDir, "docs", "doc.md")
+	_ = os.WriteFile(docPath, []byte(orig), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, ".sidera-policy.yaml"), []byte(`
+risk_classes:
+  doc_update:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: doc_update
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "memory.db")
+	cfg.ProposalStore.Dir = storeDir
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: ".sidera-policy.yaml",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	pResp, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-1",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-MIRROR-171",
+			Kind:       "file_patch",
+			ChangeKind: "modify",
+			Scope:      "docs",
+			TargetRef:  "ws:docs/doc.md",
+			Summary:    "Append line 2",
+			BaseSHA:    shaHex(orig),
+			Patch:      "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,3 @@\n # Doc\n line 1\n+line 2\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a killed write followed by a human edit on top so disk matches NEITHER pre_sha NOR post_sha!
+	_ = os.WriteFile(docPath, []byte("# Doc\nline 1\nline 2\nhuman follow-up\n"), 0o644)
+	mirrorJSON := `{"snapshot_id":"snap_killed_171","proposal_id":"P-MIRROR-171","patch_rev":1,"patch_sha":"` + pResp.Proposal.PatchSHA + `","root_id":"ws","rel_path":"docs/doc.md","existed":true,"pre_sha":"` + shaHex(orig) + `","post_sha":"` + shaHex("# Doc\nline 1\nline 2\n") + `","pre_content_b64":"IyBEb2MKbGluZSAxCg==","created_at":"2026-11-01T00:00:00Z"}`
+	_ = os.WriteFile(filepath.Join(storeDir, "snapshots", "P-MIRROR-171--rev1.json"), []byte(mirrorJSON), 0o644)
+
+	dryResp, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-MIRROR-171", Decision: "approve", ApplyWrite: true, DryRun: true,
+		ExpectedPatchRev: 1, ExpectedPatchSHA: pResp.Proposal.PatchSHA, Actor: "guardian-agent",
+	})
+	if err != nil {
+		t.Fatalf("#171 dry-run error: %v", err)
+	}
+	reason, _ := dryResp.Meta["reason"].(string)
+	if dryResp.Meta["would_status"] != "blocked" || !strings.HasPrefix(reason, "human inspection required:") {
+		t.Fatalf("#171: expected blocked dry-run reason starting with 'human inspection required:', got %+v", dryResp.Meta)
+	}
+	if strings.Contains(reason, "killed write is not on disk") {
+		t.Fatalf("#171: reason must NOT falsely claim 'killed write is not on disk': %s", reason)
+	}
+	if !strings.Contains(reason, "may or may not be on disk") {
+		t.Fatalf("#171: reason should explain killed write may or may not be on disk: %s", reason)
+	}
+
+	diag, err := eng.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diag.PendingProposals) != 1 || !diag.PendingProposals[0].AwaitingHuman || !strings.HasPrefix(diag.PendingProposals[0].AwaitingHumanReason, "human inspection required:") {
+		t.Fatalf("#171: expected diagnose pending_proposals awaiting_human reason starting with 'human inspection required:', got %+v", diag.PendingProposals)
+	}
+}

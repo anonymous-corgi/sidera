@@ -750,7 +750,8 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 		for id := range likeMatchedTerms {
 			allCandIDs[id] = struct{}{}
 		}
-		// #147b + #156 + #164 + #167: Direct exact-path lookup with strict scoping:
+		// #147b + #156 + #164 + #167 + #170: Direct exact-path lookup with strict scoping:
+		//   - Target key ("<root_id>:<rel_path>"): matches ONLY that root_id + exact rel_path.
 		//   - Absolute query path ("/..."): matches ONLY target whose abs_path equals it.
 		//   - Relative query path with "/": matches ONLY exact rel_path (optional "./")
 		//     or "<rootDirBase|root_id>/<rel_path>", keeping ONLY the longest match.
@@ -763,7 +764,31 @@ func (e *CoreEngine) recallTargets(ctx context.Context, req memory.RecallRequest
 			var matched []pathCand
 			maxLen := 0
 
-			if strings.HasPrefix(fn, "/") {
+			if idx := strings.IndexByte(fn, ':'); idx > 0 {
+				tokRoot := fn[:idx]
+				tokRel := strings.TrimPrefix(fn[idx+1:], "./")
+				qArgs := append([]any{tokRoot, tokRel}, scArgs...)
+				rows, err := e.handles.RO.QueryContext(ctx, `
+					SELECT t.target_id, t.root_id, r.abs_path, t.rel_path
+					FROM knowledge_targets t
+					JOIN knowledge_roots r ON r.root_id = t.root_id
+					WHERE t.status = 'active' AND LOWER(t.root_id) = ? AND LOWER(t.rel_path) = ?`+extraFilter+`
+					LIMIT 10`, qArgs...)
+				if err == nil {
+					for rows.Next() {
+						var id, rid, rAbs, rRel string
+						if rows.Scan(&id, &rid, &rAbs, &rRel) == nil {
+							if ml := matchQueryPathToken(fn, rid, rAbs, rRel, filepath.Join(rAbs, rRel), false); ml > 0 {
+								matched = append(matched, pathCand{id: id, matchLen: ml})
+								if ml > maxLen {
+									maxLen = ml
+								}
+							}
+						}
+					}
+					rows.Close()
+				}
+			} else if strings.HasPrefix(fn, "/") {
 				qArgs := append([]any{fn}, scArgs...)
 				rows, err := e.handles.RO.QueryContext(ctx, `
 					SELECT t.target_id, t.root_id, r.abs_path, t.rel_path

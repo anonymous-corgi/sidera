@@ -1305,18 +1305,27 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 			overwritten = true
 		}
 	}
-	entry.UpdatedAt = e.nowRFC3339()
+	nowStr := e.nowRFC3339()
+	entry.UpdatedAt = nowStr
 	entry.UpdatedBy = defaultActor(req.Actor)
 	delete(ov.Targets, oldKey)
 	ov.Targets[newKey] = entry
-	rewrittenRefs := 0
+	type rewrittenRef struct {
+		key   string
+		entry CurationEntry
+	}
+	var rewrittenList []rewrittenRef
 	for k, v := range ov.Targets {
 		if v.SupersededBy == oldKey {
 			v.SupersededBy = newKey
+			v.UpdatedAt = nowStr
+			v.UpdatedBy = defaultActor(req.Actor)
 			ov.Targets[k] = v
-			rewrittenRefs++
+			rewrittenList = append(rewrittenList, rewrittenRef{key: k, entry: v})
 		}
 	}
+	sort.Slice(rewrittenList, func(i, j int) bool { return rewrittenList[i].key < rewrittenList[j].key })
+	rewrittenRefs := len(rewrittenList)
 	if serr := e.saveCurationOverlay(ov); serr != nil {
 		_ = unlock()
 		return memory.DiscoverResponse{}, serr
@@ -1324,7 +1333,6 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 	_ = unlock()
 
 	// Mark old DB row missing if old file is gone, rewrite DB superseded_by, and re-index new file if present.
-	nowStr := e.nowRFC3339()
 	_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE superseded_by = ?`, newKey, nowStr, oldKey)
 	if oldRoot, rerr := e.getRootByID(ctx, oldRootID); rerr == nil {
 		if _, cerr := confinedPath(oldRoot.AbsPath, oldRel, false); cerr != nil {
@@ -1351,6 +1359,12 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		map[string]any{"old_key": oldKey},
 		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "merged": merged, "overwritten": overwritten, "curation_file": curPath, "curation_entry": entry},
 	)
+	for _, rw := range rewrittenList {
+		_ = e.logAudit(ctx, e.handles.RW, "target.curation_update", "target", rw.key, defaultActor(req.Actor),
+			map[string]any{"superseded_by": oldKey},
+			map[string]any{"superseded_by": newKey, "reason": "rename_curation_rewrite", "curation_file": curPath, "curation_entry": rw.entry},
+		)
+	}
 	return memory.DiscoverResponse{
 		Status:       "ok",
 		IndexedCount: len(targets),
@@ -1434,23 +1448,42 @@ func unionFoldedStrings(a, b []string) []string {
 
 // reindexSingleTarget refreshes one target's full indexed metadata (title, summary,
 // headings, body excerpt, FTS5/trigram, and family/links) while preserving existing
-// curated SQLite columns if curation.yaml is temporarily unparseable (#112, #113).
+// curated SQLite columns if curation.yaml is disabled, missing on disk, or
+// temporarily unparseable (#112, #113, #176). If the link/family recompute fails,
+// content_hash is restored to its prior value so the next check_drift retries (P3).
 func (e *CoreEngine) reindexSingleTarget(ctx context.Context, root memory.RootEntry, relPath, confined string) error {
 	meta, hashHex, merr := extractFileMetadata(confined, relPath, root)
 	if merr != nil {
 		return merr
 	}
+	targetKey := makeTargetKey(root.RootID, relPath)
+	var prevHash string
+	hasPrev := e.handles.RO.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(&prevHash) == nil
+
+	curPath := e.CurationFilePath()
+	preserveCurated := curPath == ""
+	if !preserveCurated {
+		if _, statErr := os.Stat(curPath); statErr != nil {
+			preserveCurated = true
+		}
+	}
 	ov, oerr := e.loadCurationOverlay()
 	var ovEntry CurationEntry
-	preserveCurated := e.CurationFilePath() == "" || oerr != nil
-	if oerr == nil {
-		ovEntry = ov.Targets[makeTargetKey(root.RootID, relPath)]
+	if oerr != nil {
+		preserveCurated = true
+	} else if !preserveCurated {
+		ovEntry = ov.Targets[targetKey]
 	}
 	rowInput := mergeTargetPrecedence(root, relPath, meta, hashHex, ovEntry, nil)
 	if _, uerr := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated); uerr != nil {
 		return uerr
 	}
-	_ = e.recomputeSingleTargetAndFamily(ctx, root, makeTargetKey(root.RootID, relPath), relPath)
+	if rerr := e.recomputeSingleTargetAndFamily(ctx, root, targetKey, relPath); rerr != nil {
+		if hasPrev && prevHash != "" && prevHash != hashHex {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET content_hash = ? WHERE target_key = ?`, prevHash, targetKey)
+		}
+		return fmt.Errorf("recompute links and family for %q: %w", targetKey, rerr)
+	}
 	return nil
 }
 
@@ -1672,6 +1705,7 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		contentChangedAt = in.FileModTime
 	}
 	if preserveCurated && hasExisting {
+		fileChanged := prevHash != "" && prevHash != in.ContentHash
 		if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
 			in.EnrichedSummary = prevEnrichedSummary
 		}
@@ -1684,22 +1718,25 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		if in.EnrichedHash == "" && prevEnrichedHash != "" {
 			in.EnrichedHash = prevEnrichedHash
 		}
-		// #143a + #158b: Preserve ALL curated fields when curation.yaml is
-		// temporarily unparseable or unavailable (missing explicit parent dir).
+		// #143a + #158b + #176: Preserve curated columns when curation.yaml is
+		// temporarily unavailable, missing, or unparseable, while letting file-body
+		// fields (title, summary, tags) refresh whenever content_hash changed.
 		if prevRole != "" && validRoles[prevRole] {
 			in.Role = prevRole
 		}
 		if prevScope != "" {
 			in.Scope = prevScope
 		}
-		if prevTitle != "" {
-			in.Title = prevTitle
-		}
-		if prevSummary != "" {
-			in.Summary = prevSummary
-		}
-		if prevTags != "" && prevTags != "[]" {
-			in.Tags = unmarshalStringSlice(prevTags)
+		if !fileChanged {
+			if prevTitle != "" {
+				in.Title = prevTitle
+			}
+			if prevSummary != "" {
+				in.Summary = prevSummary
+			}
+			if prevTags != "" && prevTags != "[]" {
+				in.Tags = unmarshalStringSlice(prevTags)
+			}
 		}
 		if prevKnowledgeKind != "" && validKnowledgeKinds[prevKnowledgeKind] {
 			in.KnowledgeKind = prevKnowledgeKind
