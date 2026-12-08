@@ -1231,30 +1231,95 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		return s, true, nil
 	}
 
-	loadVerifiedBoundSnapshot := func(snapID string, rev int, wantRoot, wantRel string, mirrorHint *fileSnapshotDisk) (revertSnapshot, bool, error) {
-		if mirrorHint != nil && (snapID == "" || mirrorHint.SnapshotID == snapID) &&
-			(wantRoot == "" || mirrorHint.RootID == wantRoot) &&
-			(wantRel == "" || cleanRelPath(mirrorHint.RelPath) == cleanRelPath(wantRel)) {
-			if s, verr := mirrorToVerifiedSnap(mirrorHint); verr == nil {
-				return s, true, nil
-			} else {
+	rootExistsInDB := func(rid string) bool {
+		if strings.TrimSpace(rid) == "" {
+			return false
+		}
+		var cnt int
+		return e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE root_id = ?`, rid).Scan(&cnt) == nil && cnt > 0
+	}
+
+	loadVerifiedBoundSnapshot := func(snapID string, rev int, wantRoot, wantRel, wantPostSHA string, mirrorHint *fileSnapshotDisk) (revertSnapshot, bool, error) {
+		tryMirror := func(m *fileSnapshotDisk) (revertSnapshot, bool) {
+			if m == nil {
+				return revertSnapshot{}, false
+			}
+			if snapID != "" && m.SnapshotID != snapID {
+				return revertSnapshot{}, false
+			}
+			if wantRel != "" && cleanRelPath(m.RelPath) != cleanRelPath(wantRel) {
+				return revertSnapshot{}, false
+			}
+			adoptedRoot := false
+			if wantRoot != "" && m.RootID != wantRoot {
+				// Arch P2: If a shared mirror still carries a pre-adoption runtime
+				// root_id that no longer exists in knowledge_roots, remap it to the
+				// adopted root_id ONLY when snapshot_id, rel_path, and post_sha all match.
+				if snapID != "" && m.SnapshotID == snapID && m.PostSHA == wantPostSHA && !rootExistsInDB(m.RootID) {
+					adoptedRoot = true
+				} else {
+					return revertSnapshot{}, false
+				}
+			}
+			s, verr := mirrorToVerifiedSnap(m)
+			if verr != nil {
 				recordCorrupt(verr)
+				return revertSnapshot{}, false
+			}
+			if adoptedRoot {
+				s.RootID = wantRoot
+			}
+			return s, true
+		}
+
+		if mirrorHint != nil {
+			if s, ok := tryMirror(mirrorHint); ok {
+				return s, true, nil
 			}
 		} else {
 			if m, mpath, merr := e.loadSnapshotMirrorExactRevWithPath(prop.ProposalID, rev); merr != nil {
 				recordCorrupt(fmt.Errorf("load snapshot mirror: %w", merr))
-			} else if m != nil && !strings.Contains(filepath.Base(mpath), "--pre-revert-") &&
-				(snapID == "" || m.SnapshotID == snapID) &&
-				(wantRoot == "" || m.RootID == wantRoot) &&
-				(wantRel == "" || cleanRelPath(m.RelPath) == cleanRelPath(wantRel)) {
-				if s, verr := mirrorToVerifiedSnap(m); verr == nil {
+			} else if m != nil && !strings.Contains(filepath.Base(mpath), "--pre-revert-") {
+				if s, ok := tryMirror(m); ok {
 					return s, true, nil
-				} else {
-					recordCorrupt(verr)
 				}
 			}
 		}
 		return loadVerifiedDBSnapByID(snapID, wantRoot, wantRel)
+	}
+
+	// #202: When an older rev has a durable applied record but a higher rev was
+	// applied later without one (e.g. by an older binary or after a lost mirror stamp),
+	// prefer a verified mirror that matches prop's current (patch_rev, patch_sha,
+	// destination) exactly (non-force applied only; live revert still checks post_sha).
+	loadExactCurrentRevMirror := func() (revertSnapshot, bool) {
+		if prop.Status != "applied" || force || strings.TrimSpace(prop.PatchSHA) == "" {
+			return revertSnapshot{}, false
+		}
+		m, mpath, merr := e.loadSnapshotMirrorExactRevWithPath(prop.ProposalID, propRev)
+		if merr != nil {
+			recordCorrupt(fmt.Errorf("load snapshot mirror: %w", merr))
+			return revertSnapshot{}, false
+		}
+		if m == nil || strings.Contains(filepath.Base(mpath), "--pre-revert-") {
+			return revertSnapshot{}, false
+		}
+		mRev := snapshotMirrorEffectiveRev(*m, filepath.Base(mpath))
+		if mRev != propRev && !(mRev == 0 && propRev <= 1) {
+			return revertSnapshot{}, false
+		}
+		if !strings.EqualFold(strings.TrimSpace(m.PatchSHA), strings.TrimSpace(prop.PatchSHA)) {
+			return revertSnapshot{}, false
+		}
+		if !snapshotMatchesDestination(m.RootID, m.RelPath, prop) {
+			return revertSnapshot{}, false
+		}
+		s, verr := mirrorToVerifiedSnap(m)
+		if verr != nil {
+			recordCorrupt(verr)
+			return revertSnapshot{}, false
+		}
+		return s, true
 	}
 
 	// Inspect pre-apply mirrors on disk once for durable applied proof (AppliedAt != "").
@@ -1309,10 +1374,16 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		if ambiguousAppliedMirrors {
 			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: multiple conflicting applied snapshot mirrors exist", memory.ErrConflict, prop.ProposalID)
 		}
+		// #202: Higher-rev exact mirror (same rev, patch_sha, destination) beats an older binding.
+		if binding.PatchRev < propRev {
+			if s, ok := loadExactCurrentRevMirror(); ok {
+				return s, nil
+			}
+		}
 		if authAppliedMirror != nil && max(authAppliedMirror.PatchRev, 1) > binding.PatchRev &&
 			max(authAppliedMirror.PatchRev, 1) == propRev &&
 			snapshotMatchesDestination(authAppliedMirror.RootID, authAppliedMirror.RelPath, prop) {
-			if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, max(authAppliedMirror.PatchRev, 1), authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror); err != nil {
+			if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, max(authAppliedMirror.PatchRev, 1), authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror.PostSHA, authAppliedMirror); err != nil {
 				return revertSnapshot{}, err
 			} else if ok {
 				return s, nil
@@ -1328,7 +1399,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		if authAppliedMirror != nil && authAppliedMirror.SnapshotID == binding.SnapshotID {
 			hint = authAppliedMirror
 		}
-		if s, ok, err := loadVerifiedBoundSnapshot(binding.SnapshotID, binding.PatchRev, binding.RootID, binding.RelPath, hint); err != nil {
+		if s, ok, err := loadVerifiedBoundSnapshot(binding.SnapshotID, binding.PatchRev, binding.RootID, binding.RelPath, binding.PostSHA, hint); err != nil {
 			return revertSnapshot{}, err
 		} else if ok {
 			return s, nil
@@ -1345,12 +1416,18 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 	}
 	if authAppliedMirror != nil {
 		mRev := max(authAppliedMirror.PatchRev, 1)
+		// #202: Higher-rev exact mirror (same rev, patch_sha, destination) beats an older stamped mirror.
+		if mRev < propRev {
+			if s, ok := loadExactCurrentRevMirror(); ok {
+				return s, nil
+			}
+		}
 		matchesProp := mRev == propRev && snapshotMatchesDestination(authAppliedMirror.RootID, authAppliedMirror.RelPath, prop)
 		if !matchesProp && (force || prop.Status != "applied") {
 			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: proposal metadata (rev=%d, target=%q) conflicts with durable applied snapshot mirror %q (rev=%d, target=%s:%s)",
 				memory.ErrConflict, prop.ProposalID, propRev, prop.TargetRef, authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath)
 		}
-		if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror); err != nil {
+		if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror.PostSHA, authAppliedMirror); err != nil {
 			return revertSnapshot{}, err
 		} else if ok {
 			return s, nil

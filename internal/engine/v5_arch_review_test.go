@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -3638,6 +3639,432 @@ path_rules:
 		misReason, _ := dryMis.Meta["reason"].(string)
 		if dryMis.Meta["would_status"] != "blocked" || !strings.Contains(misReason, "patch_sha mismatch") {
 			t.Fatalf("#199 mismatch control: expected patch_sha mismatch, got %+v", dryMis.Meta)
+		}
+	})
+}
+
+func TestRound13_ArchP2_201_202_RootAdoptionAndLegacyRevertRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	policyYAML := `
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`
+
+	// --- Arch P2: Preserve preview & live rollback after adopting a runtime root (with & without mirror) ---
+	for _, withMirror := range []bool{false, true} {
+		name := "arch_p2_adopt_root_rollback_sqlite_only"
+		if withMirror {
+			name = "arch_p2_adopt_root_rollback_with_mirror"
+		}
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			wsDir := filepath.Join(tmp, "ws")
+			storeDir := filepath.Join(tmp, "store")
+			_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+			if withMirror {
+				_ = os.MkdirAll(storeDir, 0o755)
+			}
+			orig := "# Adopted Doc\noriginal-line\n"
+			docPath := filepath.Join(wsDir, "docs", "doc.md")
+			_ = os.WriteFile(docPath, []byte(orig), 0o644)
+			_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+			dbPath := filepath.Join(tmp, "memory.db")
+			cfg1 := config.Default()
+			cfg1.Database.Path = dbPath
+			cfg1.Governance.HumanActors = []string{"alice-op"}
+			cfg1.Lifecycle.GuardianLiveApply = true
+			if withMirror {
+				cfg1.ProposalStore.Dir = storeDir
+			}
+
+			eng1, err := engine.Open(ctx, cfg1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eng1.Discover(ctx, memory.DiscoverRequest{
+				Mode: "register_root", Actor: "guardian-agent",
+				Root: &memory.RootSpec{
+					RootID: "rt-ws", Path: wsDir, AccessMode: "read_write",
+					DefaultRole: "knowledge", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+				},
+			}); err != nil {
+				t.Fatalf("register runtime root: %v", err)
+			}
+			p, err := eng1.Reflect(ctx, memory.ReflectRequest{
+				Mode: "propose", Actor: "worker-1",
+				Proposal: &memory.ProposalDraft{
+					ProposalID: "P-ADOPT", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+					Scope: "docs", TargetRef: "rt-ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "edit on runtime root",
+					Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Adopted Doc\n-original-line\n+updated-line\n",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-ADOPT", Decision: "approve", ApplyWrite: true,
+				ExpectedPatchRev: 1, ExpectedPatchSHA: p.Proposal.PatchSHA, Actor: "guardian-agent",
+			}); err != nil || res.Status != "applied" {
+				t.Fatalf("apply P-ADOPT: err=%v res=%+v", err, res)
+			}
+			_ = eng1.Close()
+
+			// Reopen with explicit config root ID "ws" for the same workspace -> adopts rt-ws -> ws!
+			cfg2 := cfg1
+			cfg2.WriteRoots = []config.RootConfig{{
+				ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+				PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			}}
+			eng2, err := engine.Open(ctx, cfg2)
+			if err != nil {
+				t.Fatalf("reopen adopting root: %v", err)
+			}
+			defer eng2.Close()
+
+			// Dry-run preview MUST succeed and restore orig at adopted root!
+			dry, err := eng2.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-ADOPT", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+			})
+			if err != nil || dry.Status != "dry_run" || dry.Meta["restore_sha"] != shaHex(orig) {
+				t.Fatalf("Arch P2 (%s): dry-run revert after adoption failed: err=%v res=%+v", name, err, dry)
+			}
+
+			if withMirror {
+				// Also verify defense-in-depth when a stale shared mirror still carries old "rt-ws":
+				mirrorPath := filepath.Join(storeDir, "snapshots", "P-ADOPT--rev1.json")
+				rawMir, err := os.ReadFile(mirrorPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var mMap map[string]any
+				_ = json.Unmarshal(rawMir, &mMap)
+				if mMap["root_id"] != "ws" {
+					t.Fatalf("Arch P2: expected mirror root_id rewritten to 'ws', got %v", mMap["root_id"])
+				}
+				mMap["root_id"] = "rt-ws"
+				staleMir, _ := json.Marshal(mMap)
+				_ = os.WriteFile(mirrorPath, staleMir, 0o644)
+				if dryStale, err := eng2.Resolve(ctx, memory.ResolveRequest{
+					ProposalID: "P-ADOPT", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+				}); err != nil || dryStale.Meta["restore_sha"] != shaHex(orig) {
+					t.Fatalf("Arch P2: dry-run revert with stale pre-adoption mirror failed: err=%v res=%+v", err, dryStale)
+				}
+				_ = os.WriteFile(mirrorPath, rawMir, 0o644)
+
+				// Also verify rebuilt fresh DB against the adopted proposal_store succeeds on preview!
+				cfgFresh := cfg2
+				cfgFresh.Database.Path = filepath.Join(tmp, "fresh-after-adopt.db")
+				engFresh, err := engine.Open(ctx, cfgFresh)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dryFresh, err := engFresh.Resolve(ctx, memory.ResolveRequest{
+					ProposalID: "P-ADOPT", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+				}); err != nil || dryFresh.Meta["restore_sha"] != shaHex(orig) {
+					t.Fatalf("Arch P2: fresh DB dry-run revert after adoption failed: err=%v res=%+v", err, dryFresh)
+				}
+				_ = engFresh.Close()
+			}
+
+			// Live revert MUST succeed and restore exact orig bytes!
+			live, err := eng2.Resolve(ctx, memory.ResolveRequest{
+				ProposalID: "P-ADOPT", Decision: "revert", Actor: "guardian-agent",
+			})
+			if err != nil || live.Status != "reverted" {
+				t.Fatalf("Arch P2 (%s): live revert after adoption failed: err=%v res=%+v", name, err, live)
+			}
+			if got, _ := os.ReadFile(docPath); string(got) != orig {
+				t.Fatalf("Arch P2 (%s): expected exact orig bytes restored, got %q", name, string(got))
+			}
+		})
+	}
+
+	// --- #201 (a) Adopt legacy/unstamped binding once on sync; (b) Guard mergeDiskProposal binding preservation ---
+	t.Run("201_adopt_legacy_binding_and_merge_preservation_guard", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		origA := "# Doc 201A\nalpha-orig\n"
+		origB := "# Doc 201B\nbeta-orig\n"
+		docA := filepath.Join(wsDir, "docs", "a.md")
+		docB := filepath.Join(wsDir, "docs", "b.md")
+		_ = os.WriteFile(docA, []byte(origA), 0o644)
+		_ = os.WriteFile(docB, []byte(origB), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+		dbPath := filepath.Join(tmp, "memory.db")
+		cfg := config.Default()
+		cfg.Database.Path = dbPath
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+			PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		eng, err := engine.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+
+		stripMirrorStamp := func(pid string) {
+			t.Helper()
+			mp := filepath.Join(storeDir, "snapshots", pid+"--rev1.json")
+			raw, err := os.ReadFile(mp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			delete(m, "applied_at")
+			delete(m, "applied_by")
+			out, _ := json.MarshalIndent(m, "", "  ")
+			if err := os.WriteFile(mp, out, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// (a) Apply P-201-ADOPT, remove BOTH SQLite _applied_binding AND mirror stamp,
+		//     sync once (adopts binding without stamping mirror!), then bump patch_rev in .md.
+		pA, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-201-ADOPT", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/a.md", BaseSHA: shaHex(origA), Summary: "edit a",
+				Patch: "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,2 @@\n # Doc 201A\n-alpha-orig\n+alpha-new\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-201-ADOPT", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pA.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#201a apply: err=%v res=%+v", err, res)
+		}
+		stripMirrorStamp("P-201-ADOPT")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pj string
+		_ = rawDB.QueryRow(`SELECT payload_json FROM proposals WHERE proposal_id = 'P-201-ADOPT'`).Scan(&pj)
+		var pm map[string]any
+		_ = json.Unmarshal([]byte(pj), &pm)
+		delete(pm, "_applied_binding")
+		cleanPJ, _ := json.Marshal(pm)
+		if _, err := rawDB.Exec(`UPDATE proposals SET payload_json = ? WHERE proposal_id = 'P-201-ADOPT'`, string(cleanPJ)); err != nil {
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		// One sync adopts _applied_binding without stamping mirror on disk!
+		if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if rawMirAfter, _ := os.ReadFile(filepath.Join(storeDir, "snapshots", "P-201-ADOPT--rev1.json")); strings.Contains(string(rawMirAfter), "applied_at") {
+			t.Fatalf("#201a: sync_proposals must NOT stamp mirror file on disk during legacy adoption")
+		}
+		// Now bump patch_rev: 1 -> 2 in P-201-ADOPT.md; dry-run & live revert MUST restore origA!
+		pAMDPath := filepath.Join(storeDir, "proposals", "P-201-ADOPT.md")
+		rawPA, _ := os.ReadFile(pAMDPath)
+		_ = os.WriteFile(pAMDPath, []byte(strings.Replace(string(rawPA), "patch_rev: 1", "patch_rev: 2", 1)), 0o644)
+		if dryA, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-201-ADOPT", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); err != nil || dryA.Meta["restore_sha"] != shaHex(origA) {
+			t.Fatalf("#201a: dry-run revert after adopt + patch_rev bump failed: err=%v res=%+v", err, dryA)
+		}
+		if liveA, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-201-ADOPT", Decision: "revert", Actor: "guardian-agent",
+		}); err != nil || liveA.Status != "reverted" {
+			t.Fatalf("#201a: live revert after adopt + patch_rev bump failed: err=%v res=%+v", err, liveA)
+		}
+		if got, _ := os.ReadFile(docA); string(got) != origA {
+			t.Fatalf("#201a: expected origA restored, got %q", string(got))
+		}
+
+		// (b) Guard mergeDiskProposal binding preservation: apply P-201-MERGE, remove mirror stamp
+		//     (leaving SQLite _applied_binding intact!), bump patch_rev in .md, sync, then revert on same machine!
+		pB, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-201-MERGE", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/b.md", BaseSHA: shaHex(origB), Summary: "edit b",
+				Patch: "--- a/docs/b.md\n+++ b/docs/b.md\n@@ -1,2 +1,2 @@\n # Doc 201B\n-beta-orig\n+beta-new\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-201-MERGE", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pB.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#201b apply: err=%v res=%+v", err, res)
+		}
+		stripMirrorStamp("P-201-MERGE")
+		pBMDPath := filepath.Join(storeDir, "proposals", "P-201-MERGE.md")
+		rawPB, _ := os.ReadFile(pBMDPath)
+		_ = os.WriteFile(pBMDPath, []byte(strings.Replace(string(rawPB), "patch_rev: 1", "patch_rev: 2", 1)), 0o644)
+		if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if dryB, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-201-MERGE", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); err != nil || dryB.Meta["restore_sha"] != shaHex(origB) {
+			t.Fatalf("#201b: mergeDiskProposal binding guard dry-run failed: err=%v res=%+v", err, dryB)
+		}
+		if liveB, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-201-MERGE", Decision: "revert", Actor: "guardian-agent",
+		}); err != nil || liveB.Status != "reverted" {
+			t.Fatalf("#201b: mergeDiskProposal binding guard live revert failed: err=%v res=%+v", err, liveB)
+		}
+		if got, _ := os.ReadFile(docB); string(got) != origB {
+			t.Fatalf("#201b: expected origB restored, got %q", string(got))
+		}
+	})
+
+	// --- #202: Exact mirror of a higher applied rev beats stale older applied record ---
+	t.Run("202_higher_rev_exact_mirror_beats_older_applied_record", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		orig := "# Doc 202\nstate: v0\n"
+		afterRev1 := "# Doc 202\nstate: v1\n"
+		afterRev2 := "# Doc 202\nstate: v2\n"
+		docPath := filepath.Join(wsDir, "docs", "doc.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+		makeCfg := func(dbName string) config.Config {
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(tmp, dbName)
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			cfg.WriteRoots = []config.RootConfig{{
+				ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+				PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			}}
+			return cfg
+		}
+
+		// Rev 1 applied by current binary -> writes BOTH SQLite _applied_binding (rev 1) AND stamped rev1 mirror!
+		eng1, err := engine.Open(ctx, makeCfg("m1.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng1.Close()
+
+		p1, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-202", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "rev 1",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Doc 202\n-state: v0\n+state: v1\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-202", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p1.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#202 apply rev 1: err=%v res=%+v", err, res)
+		}
+
+		// Simulate downgrade to older binary (or lost mirror stamp): proposal reopened at rev 2 and applied
+		// leaving an UNSTAMPED exact rev2 mirror, disk at afterRev2, and P-202.md at rev 2 status: applied!
+		rev2Patch := "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Doc 202\n-state: v1\n+state: v2\n"
+		rev2PatchSHA := shaHex(rev2Patch)
+		_ = os.WriteFile(docPath, []byte(afterRev2), 0o644)
+		rev2Mirror, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_rev2_unstamped",
+			"proposal_id":     "P-202",
+			"patch_rev":       2,
+			"patch_sha":       rev2PatchSHA,
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(afterRev1),
+			"post_sha":        shaHex(afterRev2),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(afterRev1)),
+			"created_at":      "2026-12-02T00:00:00Z",
+		})
+		_ = os.WriteFile(filepath.Join(storeDir, "snapshots", "P-202--rev2.json"), rev2Mirror, 0o644)
+
+		mdPath := filepath.Join(storeDir, "proposals", "P-202.md")
+		rev2MD := fmt.Sprintf(`---
+id: P-202
+kind: modify
+risk_class: tier1_doc
+target_path: docs/doc.md
+target_ref: ws:docs/doc.md
+root_id: ws
+scope: docs
+base_sha: %s
+patch_rev: 2
+patch_sha: %s
+signature: rev 2
+status: applied
+created_by: worker-1
+authors:
+  - worker-1
+applied_by: guardian-agent
+created: 2026-12-01T00:00:00Z
+---
+
+## Problem
+
+rev 2
+
+## Patch (rev 2)
+
+`+"```diff\n"+rev2Patch+"```\n\n## Discussion\n", shaHex(afterRev1), rev2PatchSHA)
+		_ = os.WriteFile(mdPath, []byte(rev2MD), 0o644)
+
+		// 1. Fresh DB (has stamped rev 1 mirror + unstamped exact rev 2 mirror):
+		//    dry-run revert MUST select rev 2 and restore afterRev1!
+		engFresh, err := engine.Open(ctx, makeCfg("m2-fresh.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engFresh.Close()
+		if dryFresh, err := engFresh.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-202", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); err != nil || dryFresh.Meta["restore_sha"] != shaHex(afterRev1) {
+			t.Fatalf("#202 (fresh DB): expected dry-run revert to restore rev2 pre-image (afterRev1), got err=%v res=%+v", err, dryFresh)
+		}
+
+		// 2. Existing DB (holds SQLite _applied_binding for rev 1 + stamped rev 1 mirror):
+		//    dry-run AND live revert MUST select rev 2 and restore afterRev1!
+		if dryM1, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-202", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); err != nil || dryM1.Meta["restore_sha"] != shaHex(afterRev1) {
+			t.Fatalf("#202 (existing DB): expected dry-run revert to restore rev2 pre-image (afterRev1), got err=%v res=%+v", err, dryM1)
+		}
+		if liveM1, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-202", Decision: "revert", Actor: "guardian-agent",
+		}); err != nil || liveM1.Status != "reverted" {
+			t.Fatalf("#202 (existing DB): expected live revert to restore rev2 pre-image, got err=%v res=%+v", err, liveM1)
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != afterRev1 {
+			t.Fatalf("#202: expected afterRev1 restored, got %q", string(got))
 		}
 	})
 }

@@ -489,11 +489,80 @@ func (e *CoreEngine) adoptRootID(
 		}
 	}
 
+	// Arch P2: Also rewrite durable "_applied_binding.root_id" inside proposals.payload_json
+	// atomically in the same transaction, and collect affected proposal/snapshot IDs so
+	// shared proposal_store mirrors & Markdown files stay consistent after commit.
+	var adoptedPropIDs []string
+	adoptedPropSeen := make(map[string]bool)
+	if pRows, perr := tx.QueryContext(ctx, `SELECT proposal_id, target_ref, payload_json FROM proposals`); perr == nil {
+		type bindingUpdate struct {
+			pid         string
+			payloadJSON string
+		}
+		var updates []bindingUpdate
+		for pRows.Next() {
+			var pid, tref, pjson string
+			if pRows.Scan(&pid, &tref, &pjson) != nil {
+				continue
+			}
+			if strings.HasPrefix(tref, newPrefix) && !adoptedPropSeen[pid] {
+				adoptedPropSeen[pid] = true
+				adoptedPropIDs = append(adoptedPropIDs, pid)
+			}
+			pm := unmarshalMap(pjson)
+			if b, ok := extractAppliedBinding(pm); ok && b.RootID == oldID {
+				b.RootID = newID
+				pm = withAppliedBinding(pm, b)
+				updates = append(updates, bindingUpdate{pid: pid, payloadJSON: marshalJSONString(pm, "{}")})
+				if !adoptedPropSeen[pid] {
+					adoptedPropSeen[pid] = true
+					adoptedPropIDs = append(adoptedPropIDs, pid)
+				}
+			}
+		}
+		pRows.Close()
+		for _, u := range updates {
+			if _, uerr := tx.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, u.payloadJSON, u.pid); uerr != nil {
+				return fmt.Errorf("adopt root_id rewrite applied_binding for %q: %w", u.pid, uerr)
+			}
+		}
+	}
+
 	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_roots WHERE root_id = ?`, oldID); err != nil {
 		return fmt.Errorf("remove old root %q after adopt: %w", oldID, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit adopt root_id: %w", err)
+	}
+
+	// Arch P2: Best-effort rewrite of proposal_store snapshot mirrors & proposal Markdown
+	// files referencing the adopted root_id so shared-store preview, live revert, and DB
+	// rebuilds all resolve the adopted root cleanly.
+	if _, _, snapDir, enabled, serr := e.resolveProposalStoreDirs(""); serr == nil && enabled {
+		if entries, rerr := os.ReadDir(snapDir); rerr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+					continue
+				}
+				mpath := filepath.Join(snapDir, ent.Name())
+				snap, lerr := e.loadSnapshotMirrorAtPath(mpath)
+				if lerr != nil || snap == nil || snap.RootID != oldID {
+					continue
+				}
+				if _, verr := decodeAndVerifySnapshotMirror(*snap); verr != nil {
+					continue
+				}
+				snap.RootID = newID
+				if data, merr := json.MarshalIndent(snap, "", "  "); merr == nil {
+					_ = atomicWriteFile(mpath, data, 0o644)
+				}
+			}
+		}
+		for _, pid := range adoptedPropIDs {
+			if p, gerr := e.getProposalByID(ctx, pid); gerr == nil {
+				_, _ = e.writeProposalMarkdown(p)
+			}
+		}
 	}
 
 	// Best-effort rekey matching entries in curation.yaml as well.

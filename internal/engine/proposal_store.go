@@ -1236,10 +1236,14 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	chosenSnaps := make(map[string]boundSnapChoice)
 	// Arch P1: Track verified mirrors carrying durable applied proof (AppliedAt != "")
 	// so DB rebuilds persist "_applied_binding" when unambiguous.
+	// #201: Also track exact-matching verified mirrors (same rev, patch_sha, destination)
+	// for applied proposals lacking a durable record so one sync adopts "_applied_binding"
+	// without mutating/stamping the mirror on disk.
 	type appliedMirrorEntry struct {
 		binding appliedProposalBinding
 	}
 	appliedMirrorsByProp := make(map[string][]appliedMirrorEntry)
+	exactAdoptByProp := make(map[string]map[string]appliedProposalBinding)
 	for _, item := range parsedSnaps {
 		snap := item.snap
 		var propRev int
@@ -1294,6 +1298,20 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		if matches, exact := snapshotMirrorMatchesProposal(snap, item.name, propRev, propPatchSHA); matches {
 			if exact {
 				rank = 3
+				if propStatus == "applied" && strings.TrimSpace(propPatchSHA) != "" &&
+					strings.EqualFold(strings.TrimSpace(snap.PatchSHA), strings.TrimSpace(propPatchSHA)) {
+					if exactAdoptByProp[snap.ProposalID] == nil {
+						exactAdoptByProp[snap.ProposalID] = make(map[string]appliedProposalBinding)
+					}
+					exactAdoptByProp[snap.ProposalID][snap.SnapshotID] = appliedProposalBinding{
+						SnapshotID: snap.SnapshotID,
+						PatchRev:   max(propRev, 1),
+						PatchSHA:   strings.TrimSpace(snap.PatchSHA),
+						RootID:     snap.RootID,
+						RelPath:    cleanRelPath(snap.RelPath),
+						PostSHA:    snap.PostSHA,
+					}
+				}
 			} else {
 				rank = 2
 			}
@@ -1347,6 +1365,29 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			continue
 		}
 		pm = withAppliedBinding(pm, best)
+		_, _ = tx.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(pm, "{}"), pid)
+	}
+	// #201: Adopt "_applied_binding" once for applied proposals that still have no
+	// binding (e.g. applied by an older binary or whose mirror stamp was lost), when
+	// verified mirrors matching exact (patch_rev, patch_sha, destination) uniquely
+	// identify one snapshot. Does NOT mutate/stamp the mirror file on disk.
+	for pid, bySnap := range exactAdoptByProp {
+		if len(bySnap) != 1 {
+			continue
+		}
+		var only appliedProposalBinding
+		for _, b := range bySnap {
+			only = b
+		}
+		var pStatus, payloadJSON string
+		if qerr := tx.QueryRowContext(ctx, `SELECT status, payload_json FROM proposals WHERE proposal_id = ?`, pid).Scan(&pStatus, &payloadJSON); qerr != nil || pStatus != "applied" {
+			continue
+		}
+		pm := unmarshalMap(payloadJSON)
+		if _, hasB := extractAppliedBinding(pm); hasB {
+			continue
+		}
+		pm = withAppliedBinding(pm, only)
 		_, _ = tx.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(pm, "{}"), pid)
 	}
 
