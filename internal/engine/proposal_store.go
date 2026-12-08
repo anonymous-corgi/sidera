@@ -473,7 +473,13 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 
 	fallbackNow := e.nowRFC3339()
 	var remaining []pendingRootAdoption
+	deferredRoots := make(map[string]bool)
 	for _, entry := range pending {
+		if deferredRoots[entry.OldID] {
+			deferredRoots[entry.NewID] = true
+			remaining = append(remaining, entry)
+			continue
+		}
 		entryOK := true
 		oldPrefix := entry.OldID + ":"
 		newPrefix := entry.NewID + ":"
@@ -528,6 +534,7 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 		//    (#204, Arch P2b): NEVER overwrite from local SQLite row when the file exists,
 		//    so same-revision discussion notes and approvals from other machines survive!
 		seenExistingFiles := make(map[string]bool)
+		seenExistingPropIDs := make(map[string]bool)
 		if propEntries, rerr := os.ReadDir(propDir); rerr == nil {
 			for _, ent := range propEntries {
 				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
@@ -541,10 +548,13 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 					warnings = append(warnings, fmt.Sprintf("pending root adoption (%s -> %s): read proposal %q: %v", entry.OldID, entry.NewID, mdPath, rerr))
 					continue
 				}
-				parsed, perr := parseProposalMarkdown(mdPath, fallbackNow)
+				parsed, perr := parseProposalMarkdownBytes(mdPath, rawBefore, fallbackNow)
 				if perr != nil {
 					// #204: Unparseable files are left alone.
 					continue
+				}
+				if parsed.ProposalID != "" {
+					seenExistingPropIDs[parsed.ProposalID] = true
 				}
 				if !strings.HasPrefix(parsed.TargetRef, oldPrefix) {
 					// #204: Files targeting another root prefix are left alone.
@@ -583,7 +593,7 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 		//    does not exist on disk yet (#204).
 		for _, pid := range entry.ProposalIDs {
 			canonPath := filepath.Clean(filepath.Join(propDir, sanitizeFilePart(pid)+".md"))
-			if seenExistingFiles[canonPath] {
+			if seenExistingFiles[canonPath] || seenExistingPropIDs[pid] {
 				continue
 			}
 			if _, serr := os.Stat(canonPath); serr == nil {
@@ -605,6 +615,7 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 		if entryOK {
 			flushed++
 		} else {
+			deferredRoots[entry.NewID] = true
 			remaining = append(remaining, entry)
 		}
 	}
@@ -1286,10 +1297,12 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		return rep, nil
 	}
 
-	// Arch P2a: Retry any pending shared-store root adoption publications before
-	// reading the store so recovered outages converge mirrors & .md files first,
-	// and surface warnings while the store remains unreachable.
-	if _, flushWarns := e.flushPendingRootAdoptions(ctx, overrideDir); len(flushWarns) > 0 {
+	// Arch P2a: Retry any pending shared-store root adoption publications against
+	// the configured proposal_store before reading the store so recovered outages
+	// converge mirrors & .md files first, and surface warnings while unreachable.
+	// Always flush against the configured store ("") so an ad-hoc overrideDir can
+	// never falsely clear pending publications for the real configured store.
+	if _, flushWarns := e.flushPendingRootAdoptions(ctx, ""); len(flushWarns) > 0 {
 		rep.Warnings = append(rep.Warnings, flushWarns...)
 	}
 
@@ -1727,7 +1740,7 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 		return dbProp, nil
 	}
 
-	baseDir, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil {
 		return memory.Proposal{}, err
 	}
@@ -1741,11 +1754,11 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 	propPath := filepath.Clean(filepath.Join(propDir, sanitizeFilePart(proposalID)+".md"))
 	if _, statErr := os.Stat(propPath); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			// #173a: Match live sync pruning strictly — if proposal_store baseDir is
-			// online and the DB row's source_file belonged to propDir and was deleted,
-			// treat as pruned (ErrNotFound). If baseDir itself is offline, preserve dbProp!
+			// #173a: Match live sync pruning strictly — only prune when propDir itself
+			// is present and readable (matching syncProposalsFromMarkdown's propDirScanned),
+			// so an offline store or empty unmounted mountpoint preserves dbProp.
 			if hasDB {
-				if _, baseErr := os.Stat(baseDir); baseErr == nil {
+				if st, pErr := os.Stat(propDir); pErr == nil && st.IsDir() {
 					if sf, ok := stringField(dbProp.Payload, "source_file"); ok {
 						cleanSF := filepath.Clean(sf)
 						if isUnderDir(propDir, cleanSF) {
@@ -1811,7 +1824,7 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	if strings.TrimSpace(proposalID) == "" {
 		return nil
 	}
-	baseDir, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return err
 	}
@@ -1819,8 +1832,8 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	propPath := filepath.Clean(filepath.Join(propDir, sanitizeFilePart(proposalID)+".md"))
 	if _, statErr := os.Stat(propPath); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			// #173a: Match full sync pruning — only prune when baseDir is online.
-			if _, baseErr := os.Stat(baseDir); baseErr == nil {
+			// #173a: Match full sync pruning — only prune when propDir itself is online.
+			if st, pErr := os.Stat(propDir); pErr == nil && st.IsDir() {
 				var pJSON string
 				if e.handles.RO.QueryRowContext(ctx, `SELECT payload_json FROM proposals WHERE proposal_id = ?`, proposalID).Scan(&pJSON) == nil {
 					if sf, ok := stringField(unmarshalMap(pJSON), "source_file"); ok {
@@ -1963,6 +1976,10 @@ func parseProposalMarkdown(path, fallbackNow string) (memory.Proposal, error) {
 	if err != nil {
 		return memory.Proposal{}, err
 	}
+	return parseProposalMarkdownBytes(path, raw, fallbackNow)
+}
+
+func parseProposalMarkdownBytes(path string, raw []byte, fallbackNow string) (memory.Proposal, error) {
 	fmRaw, body := splitMarkdownFrontmatter(string(raw))
 	var fm proposalFrontmatter
 	if fmRaw != "" {
