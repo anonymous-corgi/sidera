@@ -531,39 +531,34 @@ func (e *CoreEngine) adoptRootID(
 	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_roots WHERE root_id = ?`, oldID); err != nil {
 		return fmt.Errorf("remove old root %q after adopt: %w", oldID, err)
 	}
+	if err := e.logAudit(ctx, tx, "root.adopt_id", "root", newID, defaultActor(actor),
+		map[string]any{"root_id": oldID, "abs_path": absPath},
+		map[string]any{"root_id": newID, "abs_path": absPath, "targets_migrated": len(toUpdate)},
+	); err != nil {
+		return fmt.Errorf("log adopt root_id audit: %w", err)
+	}
+	// Arch P2a: Persist a durable pending publication entry inside the adoption tx
+	// whenever proposal_store is configured so store outages are retried cleanly on
+	// later Open / sync_proposals runs without leaving shared mirrors stranded.
+	if strings.TrimSpace(e.cfg.ProposalStore.Dir) != "" {
+		if err := enqueuePendingRootAdoptionTx(ctx, tx, pendingRootAdoption{
+			OldID:       oldID,
+			NewID:       newID,
+			ProposalIDs: adoptedPropIDs,
+			CreatedAt:   nowStr,
+		}); err != nil {
+			return fmt.Errorf("enqueue pending root adoption: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit adopt root_id: %w", err)
 	}
 
-	// Arch P2: Best-effort rewrite of proposal_store snapshot mirrors & proposal Markdown
-	// files referencing the adopted root_id so shared-store preview, live revert, and DB
-	// rebuilds all resolve the adopted root cleanly.
-	if _, _, snapDir, enabled, serr := e.resolveProposalStoreDirs(""); serr == nil && enabled {
-		if entries, rerr := os.ReadDir(snapDir); rerr == nil {
-			for _, ent := range entries {
-				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
-					continue
-				}
-				mpath := filepath.Join(snapDir, ent.Name())
-				snap, lerr := e.loadSnapshotMirrorAtPath(mpath)
-				if lerr != nil || snap == nil || snap.RootID != oldID {
-					continue
-				}
-				if _, verr := decodeAndVerifySnapshotMirror(*snap); verr != nil {
-					continue
-				}
-				snap.RootID = newID
-				if data, merr := json.MarshalIndent(snap, "", "  "); merr == nil {
-					_ = atomicWriteFile(mpath, data, 0o644)
-				}
-			}
-		}
-		for _, pid := range adoptedPropIDs {
-			if p, gerr := e.getProposalByID(ctx, pid); gerr == nil {
-				_, _ = e.writeProposalMarkdown(p)
-			}
-		}
-	}
+	// #204, Arch P2a, Arch P2b: Publish adopted root_id to proposal_store mirrors &
+	// Markdown files safely (updating existing .md in place from disk so shared
+	// discussion notes and approvals survive). Any failure leaves the entry queued
+	// in sidera_meta for automatic retry on later Open / sync_proposals.
+	_, _ = e.flushPendingRootAdoptions(ctx, "")
 
 	// Best-effort rekey matching entries in curation.yaml as well.
 	if curPath := e.CurationFilePath(); curPath != "" {
@@ -591,11 +586,6 @@ func (e *CoreEngine) adoptRootID(
 			_ = unlock()
 		}
 	}
-
-	_ = e.logAudit(ctx, e.handles.RW, "root.adopt_id", "root", newID, defaultActor(actor),
-		map[string]any{"root_id": oldID, "abs_path": absPath},
-		map[string]any{"root_id": newID, "abs_path": absPath, "targets_migrated": len(toUpdate)},
-	)
 	return nil
 }
 

@@ -4068,3 +4068,462 @@ rev 2
 		}
 	})
 }
+
+func TestRound14_204_205_ArchP2_SafeRetryableRootAdoptionAndCrossMachine(t *testing.T) {
+	ctx := context.Background()
+
+	policyYAML := `
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`
+
+	// --- #204 & Arch P2b: Safe disk-preserving root adoption preserves notes, approvals & unblocks pending approve ---
+	t.Run("204_arch_p2b_preserves_shared_notes_approvals_and_unblocks_pending_approve", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		origPR := "# PR Doc\npr-v1\n"
+		origPA := "# PA Doc\npa-v1\n"
+		origPAPP := "# PAPP Doc\npapp-v1\n"
+		_ = os.WriteFile(filepath.Join(wsDir, "docs", "pr.md"), []byte(origPR), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "docs", "pa.md"), []byte(origPA), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "docs", "papp.md"), []byte(origPAPP), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+		makeCfg := func(dbName string, declared bool) config.Config {
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(tmp, dbName)
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			if declared {
+				cfg.WriteRoots = []config.RootConfig{{
+					ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+					PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+				}}
+			}
+			return cfg
+		}
+
+		// Machine A & Machine B both start with runtime root "rt-ws".
+		engA, err := engine.Open(ctx, makeCfg("a.db", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		engB, err := engine.Open(ctx, makeCfg("b.db", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range []*engine.CoreEngine{engA, engB} {
+			if _, err := e.Discover(ctx, memory.DiscoverRequest{
+				Mode: "register_root", Actor: "guardian-agent",
+				Root: &memory.RootSpec{
+					RootID: "rt-ws", Path: wsDir, AccessMode: "read_write",
+					DefaultRole: "knowledge", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Machine A proposes PR, PA, and PAPP (applies PAPP).
+		pPR, err := engA.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-a",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-204-PR", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "rt-ws:docs/pr.md", BaseSHA: shaHex(origPR), Summary: "edit pr",
+				Patch: "--- a/docs/pr.md\n+++ b/docs/pr.md\n@@ -1,2 +1,2 @@\n # PR Doc\n-pr-v1\n+pr-v2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pPA, err := engA.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-a",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-204-PA", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "rt-ws:docs/pa.md", BaseSHA: shaHex(origPA), Summary: "edit pa",
+				Patch: "--- a/docs/pa.md\n+++ b/docs/pa.md\n@@ -1,2 +1,2 @@\n # PA Doc\n-pa-v1\n+pa-v2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pAPP, err := engA.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-a",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-204-APP", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "rt-ws:docs/papp.md", BaseSHA: shaHex(origPAPP), Summary: "edit papp",
+				Patch: "--- a/docs/papp.md\n+++ b/docs/papp.md\n@@ -1,2 +1,2 @@\n # PAPP Doc\n-papp-v1\n+papp-v2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := engA.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-204-APP", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pAPP.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("apply P-204-APP: err=%v res=%+v", err, res)
+		}
+
+		// Machine B syncs, adds REINFORCE note to PR, and human approves PA without applying!
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engB.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-b",
+			Proposal: &memory.ProposalDraft{
+				Decision: "REINFORCE", TargetProposalID: "P-204-PR",
+				Rationale: "Confirmed needed on machine B",
+			},
+		}); err != nil {
+			t.Fatalf("reinforce PR on B: %v", err)
+		}
+		if res, err := engB.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-204-PA", Decision: "approve", ApplyWrite: false,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pPA.Proposal.PatchSHA, Actor: "alice-op",
+		}); err != nil || res.Status != "approved" {
+			t.Fatalf("approve PA on B: err=%v res=%+v", err, res)
+		}
+
+		// Arch P2b: Append a same-revision discussion note directly to shared P-204-APP.md after apply!
+		appMDPath := filepath.Join(storeDir, "proposals", "P-204-APP.md")
+		rawAppMD, err := os.ReadFile(appMDPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(appMDPath, append(rawAppMD, []byte("- [2026-12-07T15:00:00Z] (reviewer-b): Post-apply shared audit note\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = engA.Close()
+		_ = engB.Close()
+
+		// Both machines adopt rt-ws -> ws (B first, then stale A which never saw B's note/approval!).
+		engB2, err := engine.Open(ctx, makeCfg("b.db", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engB2.Close()
+		engA2, err := engine.Open(ctx, makeCfg("a.db", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engA2.Close()
+
+		// Verify disk .md files kept ALL shared discussion notes, approvals, AND updated target_ref -> ws!
+		prDisk, _ := os.ReadFile(filepath.Join(storeDir, "proposals", "P-204-PR.md"))
+		if !strings.Contains(string(prDisk), "Confirmed needed on machine B") || !strings.Contains(string(prDisk), "target_ref: ws:docs/pr.md") {
+			t.Fatalf("#204: PR.md lost REINFORCE note or failed to update target_ref:\n%s", string(prDisk))
+		}
+		paDisk, _ := os.ReadFile(filepath.Join(storeDir, "proposals", "P-204-PA.md"))
+		if !strings.Contains(string(paDisk), "status: approved") || !strings.Contains(string(paDisk), "approved_by: alice-op") || !strings.Contains(string(paDisk), "target_ref: ws:docs/pa.md") {
+			t.Fatalf("#204: PA.md lost approval pin or failed to update target_ref:\n%s", string(paDisk))
+		}
+		appDisk, _ := os.ReadFile(appMDPath)
+		if !strings.Contains(string(appDisk), "Post-apply shared audit note") || !strings.Contains(string(appDisk), "target_ref: ws:docs/papp.md") {
+			t.Fatalf("Arch P2b: P-204-APP.md lost post-apply discussion note or failed to update target_ref:\n%s", string(appDisk))
+		}
+
+		// #204 guard: Adopting machine A can now approve its own pending proposal PR cleanly!
+		if res, err := engA2.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-204-PR", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pPR.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#204: approving pending proposal after adoption failed: err=%v res=%+v", err, res)
+		}
+
+		// Fresh DB rebuilt from shared store sees all preserved metadata and can revert P-204-APP cleanly!
+		engFresh, err := engine.Open(ctx, makeCfg("fresh.db", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engFresh.Close()
+		if _, err := engFresh.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if live, err := engFresh.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-204-APP", Decision: "revert", Actor: "guardian-agent",
+		}); err != nil || live.Status != "reverted" {
+			t.Fatalf("Arch P2b: fresh DB revert after adoption failed: err=%v res=%+v", err, live)
+		}
+		if got, _ := os.ReadFile(filepath.Join(wsDir, "docs", "papp.md")); string(got) != origPAPP {
+			t.Fatalf("Arch P2b: expected origPAPP restored, got %q", string(got))
+		}
+	})
+
+	// --- Arch P2a: Root adoption during proposal_store outage retries cleanly once store returns ---
+	t.Run("arch_p2a_store_outage_retry_publication_and_fresh_db_rollback", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		offlineDir := filepath.Join(tmp, "store-offline")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		orig := "# Outage Doc\norig-content\n"
+		docPath := filepath.Join(wsDir, "docs", "doc.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+		makeCfg := func(dbName string, declared bool) config.Config {
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(tmp, dbName)
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			if declared {
+				cfg.WriteRoots = []config.RootConfig{{
+					ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+					PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+				}}
+			}
+			return cfg
+		}
+
+		// Apply P-OUTAGE on runtime root "rt-ws".
+		eng1, err := engine.Open(ctx, makeCfg("m1.db", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng1.Discover(ctx, memory.DiscoverRequest{
+			Mode: "register_root", Actor: "guardian-agent",
+			Root: &memory.RootSpec{
+				RootID: "rt-ws", Path: wsDir, AccessMode: "read_write",
+				DefaultRole: "knowledge", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-OUTAGE", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "rt-ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "edit outage doc",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Outage Doc\n-orig-content\n+updated-content\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-OUTAGE", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("apply P-OUTAGE: err=%v res=%+v", err, res)
+		}
+		_ = eng1.Close()
+
+		// Take proposal_store OFFLINE before opening with config root ID "ws"!
+		if err := os.Rename(storeDir, offlineDir); err != nil {
+			t.Fatal(err)
+		}
+		engAdopted, err := engine.Open(ctx, makeCfg("m1.db", true))
+		if err != nil {
+			t.Fatalf("open adopting during store outage: %v", err)
+		}
+		defer engAdopted.Close()
+
+		// While offline: diagnose MUST surface pending_root_adoptions AND sync_proposals MUST warn without pruning P-OUTAGE!
+		diagOffline, err := engAdopted.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
+		if err != nil || diagOffline.Meta == nil || diagOffline.Meta["pending_root_adoptions"] == nil {
+			t.Fatalf("Arch P2a: expected diagnose to surface pending_root_adoptions while store offline, got err=%v meta=%+v", err, diagOffline.Meta)
+		}
+		syncOffline, err := engAdopted.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"})
+		if err != nil {
+			t.Fatalf("sync_proposals during outage: %v", err)
+		}
+		offWarns, _ := syncOffline.Meta["warnings"].([]string)
+		sawPendingWarn := false
+		for _, w := range offWarns {
+			if strings.Contains(w, "pending root adoption") {
+				sawPendingWarn = true
+			}
+		}
+		if !sawPendingWarn {
+			t.Fatalf("Arch P2a: expected sync_proposals warning while store offline, got %+v", syncOffline.Meta)
+		}
+		if dryLocal, err := engAdopted.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-OUTAGE", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); err != nil || dryLocal.Meta["restore_sha"] != shaHex(orig) {
+			t.Fatalf("Arch P2a: local preview during outage should still work, got err=%v res=%+v", err, dryLocal)
+		}
+
+		// Bring proposal_store back ONLINE and run normal sync_proposals!
+		if err := os.Rename(offlineDir, storeDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engAdopted.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatalf("sync_proposals after store restored: %v", err)
+		}
+		diagAfter, err := engAdopted.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"pending_proposals"}})
+		if err != nil || (diagAfter.Meta != nil && diagAfter.Meta["pending_root_adoptions"] != nil) {
+			t.Fatalf("Arch P2a: expected pending_root_adoptions cleared after recovery sync, got err=%v meta=%+v", err, diagAfter.Meta)
+		}
+
+		// Rebuild a BRAND-NEW fresh DB from config + restored store -> preview AND live revert MUST succeed!
+		engFresh, err := engine.Open(ctx, makeCfg("fresh-rebuilt.db", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engFresh.Close()
+		if dryFresh, err := engFresh.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-OUTAGE", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); err != nil || dryFresh.Meta["restore_sha"] != shaHex(orig) {
+			t.Fatalf("Arch P2a: fresh rebuilt DB preview after outage recovery failed: err=%v res=%+v", err, dryFresh)
+		}
+		if liveFresh, err := engFresh.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-OUTAGE", Decision: "revert", Actor: "guardian-agent",
+		}); err != nil || liveFresh.Status != "reverted" {
+			t.Fatalf("Arch P2a: fresh rebuilt DB live revert after outage recovery failed: err=%v res=%+v", err, liveFresh)
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != orig {
+			t.Fatalf("Arch P2a: expected exact orig bytes restored on fresh DB, got %q", string(got))
+		}
+	})
+
+	// --- #205: Cross-machine root adoption does not quarantine same-rev destination transition ---
+	t.Run("205_cross_machine_adoption_exempts_recorded_pair_only", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		otherDir := filepath.Join(tmp, "other")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(filepath.Join(otherDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		orig := "# Doc 205\nline-1\n"
+		_ = os.WriteFile(filepath.Join(wsDir, "docs", "doc.md"), []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+		_ = os.WriteFile(filepath.Join(otherDir, "docs", "doc.md"), []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(otherDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+		makeCfg := func(dbName string, declared bool) config.Config {
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(tmp, dbName)
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			if declared {
+				cfg.WriteRoots = []config.RootConfig{{
+					ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+					PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+				}}
+			}
+			return cfg
+		}
+
+		// Machine B registers rt-ws, then adopts rt-ws -> ws BEFORE Machine A creates P-205!
+		engB0, err := engine.Open(ctx, makeCfg("b.db", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engB0.Discover(ctx, memory.DiscoverRequest{
+			Mode: "register_root", Actor: "guardian-agent",
+			Root: &memory.RootSpec{
+				RootID: "rt-ws", Path: wsDir, AccessMode: "read_write",
+				DefaultRole: "knowledge", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = engB0.Close()
+		engB, err := engine.Open(ctx, makeCfg("b.db", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engB.Close()
+
+		// Machine A (still on rt-ws) proposes P-205 targeting rt-ws:docs/doc.md; Machine B syncs it under rt-ws!
+		engA0, err := engine.Open(ctx, makeCfg("a.db", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engA0.Discover(ctx, memory.DiscoverRequest{
+			Mode: "register_root", Actor: "guardian-agent",
+			Root: &memory.RootSpec{
+				RootID: "rt-ws", Path: wsDir, AccessMode: "read_write",
+				DefaultRole: "knowledge", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p205, err := engA0.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-a",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-205", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "rt-ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "cross-machine adopt",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Doc 205\n-line-1\n+line-2\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = engA0.Close()
+
+		// Machine B imports P-205 while disk still has rt-ws:docs/doc.md!
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Now Machine A adopts rt-ws -> ws (rewriting P-205.md on disk to ws:docs/doc.md)!
+		engA, err := engine.Open(ctx, makeCfg("a.db", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engA.Close()
+
+		// Machine B syncs & approves P-205 (both dry-run and live) -> MUST succeed without destination-changed quarantine!
+		if dryB, err := engB.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-205", Decision: "approve", ApplyWrite: true, DryRun: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p205.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || dryB.Meta["would_status"] != "applied" {
+			t.Fatalf("#205: dry-run approve on B after cross-machine adoption failed: err=%v res=%+v", err, dryB)
+		}
+		if liveB, err := engB.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-205", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p205.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || liveB.Status != "applied" {
+			t.Fatalf("#205: live approve on B after cross-machine adoption failed: err=%v res=%+v", err, liveB)
+		}
+
+		// Control: Machine C NEVER adopted rt-ws -> same-rev destination edit from other:docs/doc.md to ws:docs/doc.md MUST STILL quarantine!
+		cfgC := makeCfg("c.db", true)
+		cfgC.WriteRoots = append(cfgC.WriteRoots, config.RootConfig{
+			ID: "other", Path: otherDir, AccessMode: "read_write", DefaultRole: "knowledge",
+			PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		})
+		engC, err := engine.Open(ctx, cfgC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engC.Close()
+		pCtrl, err := engC.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-c",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-205-CTRL", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "other:docs/doc.md", BaseSHA: shaHex(orig), Summary: "ctrl",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Doc 205\n-line-1\n+line-c\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctrlPath := filepath.Join(storeDir, "proposals", "P-205-CTRL.md")
+		rawCtrl, _ := os.ReadFile(ctrlPath)
+		_ = os.WriteFile(ctrlPath, []byte(strings.Replace(string(rawCtrl), "target_ref: other:docs/doc.md", "target_ref: ws:docs/doc.md", 1)), 0o644)
+		if _, err := engC.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-205-CTRL", Decision: "approve", ApplyWrite: true, DryRun: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pCtrl.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); !errors.Is(err, memory.ErrConflict) {
+			t.Fatalf("#205 control: un-adopted same-rev destination change must stay quarantined with ErrConflict, got %v", err)
+		}
+	})
+}

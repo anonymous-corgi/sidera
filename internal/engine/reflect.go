@@ -162,6 +162,9 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 			if unsynced := e.findUnsyncedProposalWriteBacks(ctx); len(unsynced) > 0 {
 				resp.Meta["unsynced_writebacks"] = unsynced
 			}
+			if pendingAdopt := e.listPendingRootAdoptions(ctx); len(pendingAdopt) > 0 {
+				resp.Meta["pending_root_adoptions"] = pendingAdopt
+			}
 		}
 	}
 

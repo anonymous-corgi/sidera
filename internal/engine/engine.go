@@ -340,6 +340,11 @@ func (e *CoreEngine) syncConfigSeeds(ctx context.Context) error {
 			return fmt.Errorf("register external_source %q: %w", s.SourceID, err)
 		}
 	}
+	// Arch P2a: Retry any pending shared-store root adoption publications once
+	// the proposal_store returns (zero-lock no-op when no adoptions are pending).
+	if len(e.listPendingRootAdoptions(ctx)) > 0 {
+		_, _ = e.flushPendingRootAdoptions(ctx, "")
+	}
 	return nil
 }
 
