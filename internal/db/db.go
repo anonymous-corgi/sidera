@@ -158,6 +158,11 @@ func OpenReadOnly(ctx context.Context, dbPath string, opts OpenOptions) (*Handle
 		return nil, fmt.Errorf("ping ro sqlite: %w", err)
 	}
 
+	var objCount int
+	if err := ro.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`).Scan(&objCount); err != nil {
+		_ = ro.Close()
+		return nil, fmt.Errorf("inspect sqlite_master: %w", err)
+	}
 	var uv int
 	if err := ro.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
 		_ = ro.Close()
@@ -169,7 +174,10 @@ func OpenReadOnly(ctx context.Context, dbPath string, opts OpenOptions) (*Handle
 	}
 	if uv < currentSchemaVersion {
 		_ = ro.Close()
-		return nil, fmt.Errorf("%w: database %q is at schema user_version %d (expected %d); run 'sidera doctor' to migrate before --dry-run", memory.ErrConflict, absPath, uv, currentSchemaVersion)
+		if uv == 0 && objCount == 0 {
+			return nil, fmt.Errorf("%w: database %q is uninitialized (schema user_version 0); run 'sidera init' or 'sidera doctor' before --dry-run", memory.ErrConflict, absPath)
+		}
+		return nil, incompatibleLegacySchemaError(absPath, uv)
 	}
 	if opts.EnableTrigram {
 		var triCount int

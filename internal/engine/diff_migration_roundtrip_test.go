@@ -3,7 +3,6 @@ package engine_test
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -16,7 +15,6 @@ import (
 	"github.com/anonymous-corgi/sidera/internal/db"
 	"github.com/anonymous-corgi/sidera/internal/engine"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
-	_ "modernc.org/sqlite"
 )
 
 func shaHex(s string) string {
@@ -100,57 +98,18 @@ func TestUnifiedDiffAndLinter(t *testing.T) {
 	}
 }
 
-func TestUntrackedDriftManifestAndV1Migration(t *testing.T) {
+func TestUntrackedDriftManifestAndLocalDiskGuard(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 
-	// 1. Verify lossless v0.1 -> latest schema migration on an existing SQLite DB.
-	legacyDB := filepath.Join(tmp, "legacy-v01.db")
-	rawSQL, err := sql.Open("sqlite", legacyDB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = rawSQL.Exec(`
-		CREATE TABLE knowledge_roots (
-			root_id TEXT PRIMARY KEY, abs_path TEXT NOT NULL UNIQUE,
-			access_mode TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
-			default_role TEXT NOT NULL DEFAULT 'reference',
-			promotion_policy TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only')),
-			origin TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-		);
-		CREATE TABLE knowledge_targets (
-			target_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, rel_path TEXT NOT NULL, role TEXT NOT NULL,
-			scope TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]',
-			content_hash TEXT NOT NULL, promotion_policy TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only')),
-			status TEXT NOT NULL DEFAULT 'active', last_indexed_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (root_id, rel_path)
-		);
-		CREATE TABLE proposals (
-			proposal_id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, target_ref TEXT NOT NULL,
-			summary TEXT NOT NULL, rationale TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
-			evidence_ids_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending',
-			created_at TEXT NOT NULL, resolved_at TEXT, resolved_by TEXT, resolution_note TEXT
-		);
-		INSERT INTO proposals (proposal_id, kind, scope, target_ref, summary, rationale, created_at)
-		VALUES ('prop_legacy', 'custom', 'global', 'ref', 'Legacy proposal', 'keep me', '2026-11-01T00:00:00Z');
-	`)
-	_ = rawSQL.Close()
-	if err != nil {
-		t.Fatalf("seed legacy v0.1 db: %v", err)
-	}
-
+	dbPath := filepath.Join(tmp, "memory.db")
 	cfg := config.Default()
-	cfg.Database.Path = legacyDB
+	cfg.Database.Path = dbPath
 	eng, err := engine.Open(ctx, cfg)
 	if err != nil {
-		t.Fatalf("migrate legacy v0.1 db failed: %v", err)
+		t.Fatalf("open fresh v7 db failed: %v", err)
 	}
 	defer eng.Close()
-
-	// Verify legacy proposal survived AND guardian root can now be registered!
-	catProps, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
-	if err != nil || len(catProps.Proposals) != 1 || catProps.Proposals[0].ProposalID != "prop_legacy" {
-		t.Fatalf("legacy proposal lost during migration: err=%v props=%+v", err, catProps.Proposals)
-	}
 
 	rootDir := filepath.Join(tmp, "docs")
 	_ = os.MkdirAll(rootDir, 0o755)
@@ -160,7 +119,7 @@ func TestUntrackedDriftManifestAndV1Migration(t *testing.T) {
 		Mode: "register_root",
 		Root: &memory.RootSpec{RootID: "docs", Path: rootDir, AccessMode: "read_write", PromotionPolicy: "guardian"},
 	}); err != nil {
-		t.Fatalf("register guardian root on migrated db failed: %v", err)
+		t.Fatalf("register guardian root failed: %v", err)
 	}
 	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
 		t.Fatal(err)
@@ -191,7 +150,7 @@ func TestUntrackedDriftManifestAndV1Migration(t *testing.T) {
 	}
 
 	// Sanity check local-disk guard passes on temp dir.
-	if err := db.CheckLocalDisk(legacyDB); err != nil {
+	if err := db.CheckLocalDisk(dbPath); err != nil {
 		t.Fatalf("expected local temp dir to pass CheckLocalDisk: %v", err)
 	}
 }

@@ -3,13 +3,8 @@ package db
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
@@ -439,27 +434,45 @@ func Migrate(ctx context.Context, rw *sql.DB, enableTrigram bool) error {
 	return MigratePath(ctx, "", rw, enableTrigram)
 }
 
-// MigratePath applies the idempotent v5 schema with full concurrency and upgrade
-// safety (#119, #127, #128, #129):
-//   - Fast read-only path: refuses user_version > currentSchemaVersion and returns
-//     without taking any write lock when already up to date.
-//   - Pre-upgrade backup: takes a VACUUM INTO backup before destructive < v4 drop.
-//   - Atomic migration: serializes concurrent first opens via file lock + a single
-//     BEGIN IMMEDIATE transaction on a pinned connection, re-reading user_version
-//     inside the transaction and treating duplicate-column ALTERs idempotently.
-//   - Presaturate marker: records sidera_meta('needs_presaturate', '1') whenever a
-//     pre-v4 upgrade drops an existing knowledge_targets cache.
+func incompatibleLegacySchemaError(dbPath string, uv int) error {
+	return fmt.Errorf(
+		"database %q has unsupported legacy schema user_version %d (this sidera binary requires schema %d and does not migrate older databases): delete %q (and any -wal/-shm sidecars) and rebuild the workspace index with 'sidera discover' (note: deleting the database also removes SQLite-only state such as L1 memories, runtime roots, audit_events, and telemetry)",
+		dbPath, uv, currentSchemaVersion, dbPath,
+	)
+}
+
+// MigratePath initializes a fresh SQLite database to the current schema (v7) or
+// verifies an existing v7 database (setting WAL mode and optional trigram FTS5
+// tables if missing). Older databases (user_version 1..6, or 0 with existing
+// tables) and newer databases (user_version > 7) are refused cleanly before any
+// file lock, backup, or write occurs.
 func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram bool) error {
 	isFileDB := strings.TrimSpace(dbPath) != "" && !strings.Contains(dbPath, ":memory:")
 
 	checkReady := func(q interface {
 		QueryRowContext(context.Context, string, ...any) *sql.Row
 	}) (ready bool, uv int, jm string, err error) {
+		// Read sqlite_master BEFORE PRAGMA user_version so a concurrent fresh
+		// initialization committing (objCount=0, uv=0) -> (objCount>0, uv=7)
+		// can never be misread as (objCount>0, uv=0).
+		var objCount int
+		if err := q.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'`).Scan(&objCount); err != nil {
+			return false, 0, "", fmt.Errorf("inspect sqlite_master: %w", err)
+		}
 		if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err != nil {
 			return false, 0, "", fmt.Errorf("read user_version: %w", err)
 		}
 		if uv > currentSchemaVersion {
 			return false, uv, "", fmt.Errorf("database schema user_version %d is newer than this sidera binary supports (%d); upgrade sidera before opening %q", uv, currentSchemaVersion, dbPath)
+		}
+		if uv > 0 && uv < currentSchemaVersion {
+			return false, uv, "", incompatibleLegacySchemaError(dbPath, uv)
+		}
+		if uv == 0 {
+			if objCount > 0 {
+				return false, 0, "", incompatibleLegacySchemaError(dbPath, 0)
+			}
+			return false, 0, "", nil
 		}
 		if isFileDB {
 			if err := q.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&jm); err != nil {
@@ -468,7 +481,7 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 		} else {
 			jm = "wal"
 		}
-		if uv < currentSchemaVersion || !strings.EqualFold(strings.TrimSpace(jm), "wal") {
+		if !strings.EqualFold(strings.TrimSpace(jm), "wal") {
 			return false, uv, jm, nil
 		}
 		if enableTrigram {
@@ -485,7 +498,8 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 		return true, uv, jm, nil
 	}
 
-	// #119: Zero-write-lock fast path for already-migrated WAL databases.
+	// #119: Zero-write-lock fast path for already-initialized WAL databases,
+	// and immediate read-only refusal of incompatible legacy or future schemas.
 	ready, _, _, err := checkReady(rw)
 	if err != nil {
 		return err
@@ -494,7 +508,7 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 		return nil
 	}
 
-	// #128: Serialize concurrent first opens / upgrades across processes.
+	// #128: Serialize concurrent first opens across processes.
 	if isFileDB {
 		unlock, lerr := fsutil.AcquireFileLock(ctx, dbPath+".migrate.lock")
 		if lerr != nil {
@@ -502,7 +516,7 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 		}
 		defer func() { _ = unlock() }()
 
-		// Re-check after acquiring the file lock; a peer may have finished migrating.
+		// Re-check after acquiring the file lock; a peer may have finished initializing.
 		ready, _, _, err = checkReady(rw)
 		if err != nil {
 			return err
@@ -512,15 +526,7 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 		}
 	}
 
-	// #129: Take a consistent VACUUM INTO backup before any destructive < v4
-	// upgrade that drops knowledge_targets (memories & snapshots live in SQLite).
-	if isFileDB {
-		if berr := backupBeforeDestructiveUpgrade(ctx, dbPath, rw); berr != nil {
-			return fmt.Errorf("pre-upgrade backup: %w", berr)
-		}
-	}
-
-	// Ensure WAL mode outside the migration transaction (SQLite forbids changing
+	// Ensure WAL mode outside the schema transaction (SQLite forbids changing
 	// journal_mode inside an explicit transaction).
 	if isFileDB {
 		var curJM string
@@ -532,8 +538,8 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 		}
 	}
 
-	// Run the entire migration atomically inside ONE BEGIN IMMEDIATE transaction
-	// on a pinned connection (PRAGMA foreign_keys must be toggled outside the tx).
+	// Initialize schema (or missing trigram tables) atomically inside ONE
+	// BEGIN IMMEDIATE transaction on a pinned connection.
 	conn, err := rw.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire migration conn: %w", err)
@@ -541,14 +547,14 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 	defer conn.Close()
 
 	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
-		return fmt.Errorf("disable foreign_keys for migration: %w", err)
+		return fmt.Errorf("disable foreign_keys for schema init: %w", err)
 	}
 	defer func() {
 		_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
 	}()
 
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return fmt.Errorf("begin immediate migration tx: %w", err)
+		return fmt.Errorf("begin immediate schema tx: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -566,21 +572,10 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 		return nil
 	}
 
-	if err := upgradeV1InTx(ctx, conn); err != nil {
-		return fmt.Errorf("upgrade v1 schema: %w", err)
-	}
-	droppedTargets, err := upgradeToV4InTx(ctx, conn, uv)
-	if err != nil {
-		return fmt.Errorf("upgrade v4 schema: %w", err)
-	}
-	if _, err := conn.ExecContext(ctx, coreSchemaSQL); err != nil {
-		return fmt.Errorf("apply core schema: %w", err)
-	}
-	if err := ensureIncrementalColumnsInTx(ctx, conn); err != nil {
-		return fmt.Errorf("ensure schema columns: %w", err)
-	}
-	if err := upgradeToV7InTx(ctx, conn); err != nil {
-		return fmt.Errorf("upgrade v7 schema: %w", err)
+	if uv == 0 {
+		if _, err := conn.ExecContext(ctx, coreSchemaSQL); err != nil {
+			return fmt.Errorf("apply core schema: %w", err)
+		}
 	}
 	if enableTrigram {
 		var existed int
@@ -602,422 +597,14 @@ func MigratePath(ctx context.Context, dbPath string, rw *sql.DB, enableTrigram b
 			}
 		}
 	}
-	if droppedTargets {
-		if _, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES ('needs_presaturate', '1')`); err != nil {
-			return fmt.Errorf("set needs_presaturate marker: %w", err)
+	if uv == 0 {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
+			return fmt.Errorf("set user_version: %w", err)
 		}
-	}
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
-		return fmt.Errorf("set user_version: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return fmt.Errorf("commit migration tx: %w", err)
+		return fmt.Errorf("commit schema tx: %w", err)
 	}
 	committed = true
-	return nil
-}
-
-type backupTableStats struct {
-	Exists   bool
-	Count    int64
-	MaxRowID int64
-}
-
-type backupFingerprint struct {
-	UserVersion      int
-	HasPreV4Targets  bool
-	HasPreV7Evidence bool
-	Tables           map[string]backupTableStats
-}
-
-var backupTrackedTables = []string{"memories", "proposals", "audit_events"}
-
-func readBackupFingerprint(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}) (backupFingerprint, error) {
-	fp := backupFingerprint{
-		Tables: make(map[string]backupTableStats, len(backupTrackedTables)),
-	}
-	if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&fp.UserVersion); err != nil {
-		return fp, fmt.Errorf("read user_version: %w", err)
-	}
-	var targetsSQL string
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='knowledge_targets'), '')`).Scan(&targetsSQL); err != nil {
-		return fp, fmt.Errorf("read knowledge_targets schema: %w", err)
-	}
-	fp.HasPreV4Targets = targetsSQL != "" && !strings.Contains(targetsSQL, "body_excerpt")
-
-	var evTable int
-	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evTable); err != nil {
-		return fp, fmt.Errorf("check proposal_evidence schema: %w", err)
-	}
-	var propsSQL string
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='proposals'), '')`).Scan(&propsSQL); err != nil {
-		return fp, fmt.Errorf("read proposals schema: %w", err)
-	}
-	fp.HasPreV7Evidence = evTable > 0 || strings.Contains(propsSQL, "last_evidence_at")
-
-	for _, tbl := range backupTrackedTables {
-		var exists int
-		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&exists); err != nil {
-			return fp, fmt.Errorf("check table %s: %w", tbl, err)
-		}
-		if exists == 0 {
-			fp.Tables[tbl] = backupTableStats{Exists: false}
-			continue
-		}
-		var cnt, maxID int64
-		if err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM %s`, tbl)).Scan(&cnt, &maxID); err != nil {
-			return fp, fmt.Errorf("stat table %s: %w", tbl, err)
-		}
-		fp.Tables[tbl] = backupTableStats{Exists: true, Count: cnt, MaxRowID: maxID}
-	}
-	return fp, nil
-}
-
-func fingerprintsEqual(a, b backupFingerprint) bool {
-	if a.UserVersion != b.UserVersion ||
-		a.HasPreV4Targets != b.HasPreV4Targets ||
-		a.HasPreV7Evidence != b.HasPreV7Evidence {
-		return false
-	}
-	for _, tbl := range backupTrackedTables {
-		if a.Tables[tbl] != b.Tables[tbl] {
-			return false
-		}
-	}
-	return true
-}
-
-func buildBackupReadOnlyDSN(absPath string) string {
-	u := url.URL{
-		Scheme: "file",
-		Path:   filepath.ToSlash(absPath),
-	}
-	q := url.Values{}
-	q.Add("mode", "ro")
-	q.Add("immutable", "1")
-	q.Add("_pragma", "query_only(ON)")
-	u.RawQuery = q.Encode()
-	return u.String()
-}
-
-// inspectBackupDB verifies that bakPath is a non-empty, readable SQLite DB
-// passing PRAGMA quick_check whose user_version, pre-upgrade schema markers,
-// and memories/proposals/audit_events counts & max rowids match srcFP (#197, Arch P2).
-func inspectBackupDB(ctx context.Context, bakPath string, srcFP backupFingerprint) (matches bool, readableValidSQLite bool) {
-	fi, err := os.Stat(bakPath)
-	if err != nil || fi.IsDir() || fi.Size() == 0 {
-		return false, false
-	}
-	bakDB, err := sql.Open("sqlite", buildBackupReadOnlyDSN(bakPath))
-	if err != nil {
-		return false, false
-	}
-	defer bakDB.Close()
-	bakDB.SetMaxOpenConns(1)
-
-	var integrity string
-	if err := bakDB.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&integrity); err != nil || integrity != "ok" {
-		return false, false
-	}
-	bakFP, err := readBackupFingerprint(ctx, bakDB)
-	if err != nil {
-		return false, false
-	}
-	return fingerprintsEqual(bakFP, srcFP), true
-}
-
-func archiveExistingBackup(bakPrefix, bakPath string) error {
-	ts := time.Now().UTC().Format("20060102T150405Z")
-	dest := fmt.Sprintf("%s.%s.bak", bakPrefix, ts)
-	if _, err := os.Stat(dest); err == nil {
-		for i := 1; i <= 1000; i++ {
-			cand := fmt.Sprintf("%s.%s.%d.bak", bakPrefix, ts, i)
-			if _, serr := os.Stat(cand); errors.Is(serr, os.ErrNotExist) {
-				dest = cand
-				break
-			}
-		}
-	}
-	return os.Rename(bakPath, dest)
-}
-
-func backupBeforeDestructiveUpgrade(ctx context.Context, dbPath string, rw *sql.DB) error {
-	fi, err := os.Stat(dbPath)
-	if err != nil || fi.Size() == 0 {
-		return nil
-	}
-	srcFP, err := readBackupFingerprint(ctx, rw)
-	if err != nil {
-		return err
-	}
-
-	writeVerified := func(bakPrefix string) error {
-		bakPath := bakPrefix + ".bak"
-		existingReadable := false
-		if bfi, serr := os.Stat(bakPath); serr == nil {
-			if bfi.IsDir() {
-				return fmt.Errorf("backup path %q is a directory; remove or move it before upgrading", bakPath)
-			}
-			matches, readable := inspectBackupDB(ctx, bakPath, srcFP)
-			if matches {
-				// #189, #197, Arch P2: Existing backup is verified, readable, and matches
-				// the current source DB state (e.g. a rolled-back prior attempt); reuse it.
-				return nil
-			}
-			existingReadable = readable
-		} else if !errors.Is(serr, os.ErrNotExist) {
-			return fmt.Errorf("stat backup %q: %w", bakPath, serr)
-		}
-
-		// Write fresh backup to a temp file, verify it before publishing, and
-		// archive any valid older backup so step-back + re-upgrade never loses S0 (#197).
-		tmpPath := fmt.Sprintf("%s.tmp.%d.%d.bak", bakPrefix, os.Getpid(), time.Now().UTC().UnixNano())
-		escaped := strings.ReplaceAll(tmpPath, "'", "''")
-		if _, err := rw.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
-			_ = os.Remove(tmpPath)
-			return fmt.Errorf("VACUUM INTO %q: %w", tmpPath, err)
-		}
-		if matches, readable := inspectBackupDB(ctx, tmpPath, srcFP); !matches || !readable {
-			_ = os.Remove(tmpPath)
-			return fmt.Errorf("newly written backup %q failed integrity/schema verification; aborting upgrade", tmpPath)
-		}
-		if existingReadable {
-			if err := archiveExistingBackup(bakPrefix, bakPath); err != nil {
-				_ = os.Remove(tmpPath)
-				return fmt.Errorf("archive previous backup %q: %w", bakPath, err)
-			}
-		}
-		if err := os.Rename(tmpPath, bakPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return fmt.Errorf("publish verified backup %q: %w", bakPath, err)
-		}
-		return nil
-	}
-
-	if srcFP.UserVersion < 4 {
-		if srcFP.HasPreV4Targets {
-			return writeVerified(dbPath + ".pre-v4")
-		}
-		return nil
-	}
-
-	// #191 + #197 + Arch P2: Take a verified pre-v7 backup before dropping
-	// proposal_evidence or proposals.last_evidence_at on v4..v6 databases.
-	if srcFP.UserVersion < 7 {
-		if srcFP.HasPreV7Evidence {
-			return writeVerified(dbPath + ".pre-v7")
-		}
-	}
-	return nil
-}
-
-// upgradeToV4InTx upgrades any pre-v4 database cleanly inside the caller's
-// BEGIN IMMEDIATE transaction, returning true if an existing knowledge_targets
-// table (with targets or roots) was dropped and requires presaturate (#127).
-func upgradeToV4InTx(ctx context.Context, conn *sql.Conn, uv int) (bool, error) {
-	if uv >= 4 {
-		return false, nil
-	}
-
-	var rootsSQL, targetsSQL string
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_roots'`).Scan(&rootsSQL)
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_targets'`).Scan(&targetsSQL)
-	if rootsSQL == "" && targetsSQL == "" {
-		return false, nil
-	}
-
-	if rootsSQL != "" && (!strings.Contains(rootsSQL, "'guardian'") || !strings.Contains(rootsSQL, "role_rules_json")) {
-		hasExclude := strings.Contains(rootsSQL, "exclude_paths_json")
-		hasPolicyFile := strings.Contains(rootsSQL, "policy_file")
-		selectExcl := "'[]'"
-		if hasExclude {
-			selectExcl = "exclude_paths_json"
-		}
-		selectPolicyFile := "''"
-		if hasPolicyFile {
-			selectPolicyFile = "policy_file"
-		}
-		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`
-			CREATE TABLE knowledge_roots_v4 (
-				root_id            TEXT PRIMARY KEY,
-				abs_path           TEXT NOT NULL UNIQUE,
-				access_mode        TEXT NOT NULL CHECK (access_mode IN ('scan_only', 'write_target', 'read_write')),
-				default_role       TEXT NOT NULL DEFAULT 'reference' CHECK (default_role IN ('skill', 'rule', 'knowledge', 'memory', 'domain', 'reference', 'custom')),
-				promotion_policy   TEXT NOT NULL DEFAULT 'human_review' CHECK (promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')),
-				policy_file        TEXT NOT NULL DEFAULT '',
-				exclude_paths_json TEXT NOT NULL DEFAULT '[]',
-				role_rules_json    TEXT NOT NULL DEFAULT '[]',
-				origin             TEXT NOT NULL CHECK (origin IN ('config', 'presaturate', 'runtime')),
-				status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
-				created_at         TEXT NOT NULL,
-				updated_at         TEXT NOT NULL
-			);
-			INSERT INTO knowledge_roots_v4 (
-				root_id, abs_path, access_mode, default_role, promotion_policy,
-				policy_file, exclude_paths_json, role_rules_json, origin, status, created_at, updated_at
-			)
-			SELECT
-				root_id, abs_path, access_mode, default_role,
-				CASE WHEN promotion_policy IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian') THEN promotion_policy ELSE 'read_only' END,
-				%s, %s, '[]', origin, status, created_at, updated_at
-			FROM knowledge_roots;
-			DROP TABLE knowledge_roots;
-			ALTER TABLE knowledge_roots_v4 RENAME TO knowledge_roots;
-		`, selectPolicyFile, selectExcl)); err != nil {
-			return false, fmt.Errorf("rebuild knowledge_roots to v4: %w", err)
-		}
-	}
-
-	droppedTargets := false
-	if targetsSQL != "" && !strings.Contains(targetsSQL, "body_excerpt") {
-		var prevTargets, prevRoots int
-		_ = conn.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets`).Scan(&prevTargets)
-		if rootsSQL != "" {
-			_ = conn.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_roots`).Scan(&prevRoots)
-		}
-		dropStmts := []string{
-			`DROP TRIGGER IF EXISTS targets_ai`,
-			`DROP TRIGGER IF EXISTS targets_ad`,
-			`DROP TRIGGER IF EXISTS targets_au`,
-			`DROP TRIGGER IF EXISTS targets_trigram_ai`,
-			`DROP TRIGGER IF EXISTS targets_trigram_ad`,
-			`DROP TRIGGER IF EXISTS targets_trigram_au`,
-			`DROP TABLE IF EXISTS targets_fts`,
-			`DROP TABLE IF EXISTS targets_fts_trigram`,
-			`DROP TABLE IF EXISTS knowledge_links`,
-			`DROP TABLE IF EXISTS knowledge_targets`,
-		}
-		for _, stmt := range dropStmts {
-			if _, err := conn.ExecContext(ctx, stmt); err != nil {
-				return false, fmt.Errorf("drop derived table (%s): %w", stmt, err)
-			}
-		}
-		if prevTargets > 0 || prevRoots > 0 {
-			droppedTargets = true
-		}
-	}
-
-	return droppedTargets, nil
-}
-
-// upgradeV1InTx upgrades a v0.1 proposals table lacking patch_rev columns.
-func upgradeV1InTx(ctx context.Context, conn *sql.Conn) error {
-	var propsSQL string
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
-
-	needProps := propsSQL != "" && !strings.Contains(propsSQL, "patch_rev")
-	if !needProps {
-		return nil
-	}
-
-	if _, err := conn.ExecContext(ctx, `
-		CREATE TABLE proposals_v2 (
-			proposal_id       TEXT PRIMARY KEY,
-			kind              TEXT NOT NULL CHECK (kind IN ('promote_to_target', 'merge_memories', 'retire_source', 'flag_suspect', 'file_patch', 'custom')),
-			change_kind       TEXT NOT NULL DEFAULT '' CHECK (change_kind IN ('', 'add', 'modify', 'delete')),
-			risk_class        TEXT NOT NULL DEFAULT '',
-			scope             TEXT NOT NULL,
-			target_ref        TEXT NOT NULL,
-			target_path       TEXT NOT NULL DEFAULT '',
-			base_sha          TEXT NOT NULL DEFAULT '',
-			patch_rev         INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
-			signature         TEXT NOT NULL DEFAULT '',
-			summary           TEXT NOT NULL,
-			rationale         TEXT NOT NULL,
-			payload_json      TEXT NOT NULL DEFAULT '{}',
-			evidence_ids_json TEXT NOT NULL DEFAULT '[]',
-			discussion_json   TEXT NOT NULL DEFAULT '[]',
-			snapshot_id       TEXT NOT NULL DEFAULT '',
-			status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'applied', 'contested', 'reverted')),
-			created_at        TEXT NOT NULL,
-			resolved_at       TEXT,
-			resolved_by       TEXT,
-			resolution_note   TEXT
-		);
-		INSERT INTO proposals_v2 (
-			proposal_id, kind, scope, target_ref, summary, rationale, payload_json, evidence_ids_json,
-			status, created_at, resolved_at, resolved_by, resolution_note
-		)
-		SELECT
-			proposal_id, kind, scope, target_ref, summary, rationale, payload_json, evidence_ids_json,
-			status, created_at, resolved_at, resolved_by, resolution_note
-		FROM proposals;
-		DROP TABLE proposals;
-		ALTER TABLE proposals_v2 RENAME TO proposals;
-	`); err != nil {
-		return fmt.Errorf("rebuild proposals: %w", err)
-	}
-	return nil
-}
-
-// upgradeToV7InTx removes the retired proposal_evidence voting table and
-// proposals.last_evidence_at column from pre-v7 databases, and sanitizes any
-// lingering retired promotion_policy values (e.g. 'quorum') to 'read_only' so
-// config sync can apply the declared policy while undeclared roots stay safe.
-func upgradeToV7InTx(ctx context.Context, conn *sql.Conn) error {
-	if _, err := conn.ExecContext(ctx, `DROP INDEX IF EXISTS idx_evidence_proposal`); err != nil {
-		return fmt.Errorf("drop idx_evidence_proposal: %w", err)
-	}
-	if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS proposal_evidence`); err != nil {
-		return fmt.Errorf("drop proposal_evidence: %w", err)
-	}
-	var propsSQL string
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='proposals'`).Scan(&propsSQL)
-	if strings.Contains(propsSQL, "last_evidence_at") {
-		if _, err := conn.ExecContext(ctx, `ALTER TABLE proposals DROP COLUMN last_evidence_at`); err != nil {
-			return fmt.Errorf("drop proposals.last_evidence_at: %w", err)
-		}
-	}
-	if _, err := conn.ExecContext(ctx, `
-		UPDATE knowledge_roots
-		SET promotion_policy = 'read_only'
-		WHERE promotion_policy NOT IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')`); err != nil {
-		return fmt.Errorf("sanitize retired root policies: %w", err)
-	}
-	if _, err := conn.ExecContext(ctx, `
-		UPDATE knowledge_targets
-		SET promotion_policy = 'read_only'
-		WHERE promotion_policy NOT IN ('human_review', 'pr_only', 'auto', 'read_only', 'guardian')`); err != nil {
-		return fmt.Errorf("sanitize retired target policies: %w", err)
-	}
-	return nil
-}
-
-func addColumnIdempotent(ctx context.Context, conn *sql.Conn, table, col, def string) error {
-	var tblSQL string
-	_ = conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&tblSQL)
-	if tblSQL == "" || strings.Contains(tblSQL, col) {
-		return nil
-	}
-	_, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, def))
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
-		return nil
-	}
-	return err
-}
-
-func ensureIncrementalColumnsInTx(ctx context.Context, conn *sql.Conn) error {
-	cols := []struct {
-		table string
-		col   string
-		def   string
-	}{
-		{"proposals", "patch_sha", "TEXT NOT NULL DEFAULT ''"},
-		{"proposals", "created_by", "TEXT NOT NULL DEFAULT ''"},
-		{"proposals", "revised_by", "TEXT NOT NULL DEFAULT ''"},
-		{"proposals", "authors_json", "TEXT NOT NULL DEFAULT '[]'"},
-		{"proposals", "approved_patch_rev", "INTEGER NOT NULL DEFAULT 0"},
-		{"proposals", "approved_patch_sha", "TEXT NOT NULL DEFAULT ''"},
-		{"proposals", "approved_by", "TEXT NOT NULL DEFAULT ''"},
-		{"proposals", "applied_by", "TEXT NOT NULL DEFAULT ''"},
-		{"diagnose_dismissals", "seen_value", "TEXT NOT NULL DEFAULT ''"},
-	}
-	for _, c := range cols {
-		if err := addColumnIdempotent(ctx, conn, c.table, c.col, c.def); err != nil {
-			return fmt.Errorf("add %s.%s: %w", c.table, c.col, err)
-		}
-	}
 	return nil
 }

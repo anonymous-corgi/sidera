@@ -2,7 +2,6 @@ package engine_test
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -521,17 +520,8 @@ func TestRound5_159_ExcludedRowsMarkedMissingAndStaleRuntimeRootClearsMarker(t *
 	}
 	_ = eng1.Close()
 
-	// Remove runtime root dir and simulate needs_presaturate = 1 (like post-v4 upgrade).
+	// Remove runtime root dir before next presaturate (#159b).
 	_ = os.RemoveAll(goneDir)
-	rawDB, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES ('needs_presaturate', '1')`); err != nil {
-		_ = rawDB.Close()
-		t.Fatal(err)
-	}
-	_ = rawDB.Close()
 
 	cfg2 := config.Default()
 	cfg2.Database.Path = dbPath

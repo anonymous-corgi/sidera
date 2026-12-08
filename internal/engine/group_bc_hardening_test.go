@@ -2,7 +2,6 @@ package engine_test
 
 import (
 	"context"
-	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/engine"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
-	_ "modernc.org/sqlite"
 )
 
 func TestGroupBStrictPolicyAndConfigValidation(t *testing.T) {
@@ -182,52 +180,16 @@ path_rules:
 	}
 }
 
-func TestGroupBEvidencePatchRevMigrationAndReverify(t *testing.T) {
+func TestGroupBSupersedePatchRevAdvance(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "v2.db")
+	dbPath := filepath.Join(tmp, "v7.db")
 	rootDir := filepath.Join(tmp, "root")
 	evoDir := filepath.Join(tmp, "evo")
 	_ = os.MkdirAll(rootDir, 0o755)
 	_ = os.WriteFile(filepath.Join(rootDir, "policy.md"), []byte("---\nrisk_classes:\n  fact_fix:\n    max_diff_lines: 50\n---\n"), 0o644)
 	orig := "# Doc\n- a\n"
 	_ = os.WriteFile(filepath.Join(rootDir, "doc.md"), []byte(orig), 0o644)
-
-	// 1. Seed a legacy v2 DB with old UNIQUE(proposal_id, root_conv_id, task_id, kind).
-	rawSQL, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = rawSQL.Exec(`
-		CREATE TABLE proposals (
-			proposal_id TEXT PRIMARY KEY, kind TEXT NOT NULL, change_kind TEXT NOT NULL DEFAULT '',
-			risk_class TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, target_ref TEXT NOT NULL,
-			target_path TEXT NOT NULL DEFAULT '', base_sha TEXT NOT NULL DEFAULT '',
-			patch_rev INTEGER NOT NULL DEFAULT 1, signature TEXT NOT NULL DEFAULT '',
-			summary TEXT NOT NULL, rationale TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
-			evidence_ids_json TEXT NOT NULL DEFAULT '[]', discussion_json TEXT NOT NULL DEFAULT '[]',
-			snapshot_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
-			created_at TEXT NOT NULL, last_evidence_at TEXT, resolved_at TEXT, resolved_by TEXT, resolution_note TEXT
-		);
-		CREATE TABLE proposal_evidence (
-			evidence_id TEXT PRIMARY KEY,
-			proposal_id TEXT NOT NULL REFERENCES proposals(proposal_id) ON DELETE CASCADE,
-			kind TEXT NOT NULL CHECK (kind IN ('hit', 'verified', 'failed', 'objection')),
-			patch_rev INTEGER NOT NULL DEFAULT 1 CHECK (patch_rev >= 1),
-			root_conv_id TEXT NOT NULL, task_id TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT '',
-			identity TEXT NOT NULL DEFAULT '', objection_type TEXT NOT NULL DEFAULT '',
-			note TEXT NOT NULL DEFAULT '', source_file TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-			UNIQUE (proposal_id, root_conv_id, task_id, kind)
-		);
-		INSERT INTO proposals (proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path, base_sha, patch_rev, summary, rationale, payload_json, status, created_at)
-		VALUES ('P-mig', 'file_patch', 'modify', 'fact_fix', 'docs', 'r1:doc.md', 'doc.md', '` + shaHex(orig) + `', 1, 'v1', 'v1', '{"patch":"--- a/doc.md\\n+++ b/doc.md\\n@@ -1,2 +1,2 @@\\n # Doc\\n-- a\\n+- b\\n"}', 'pending', '2026-11-29T10:00:00Z');
-		INSERT INTO proposal_evidence (evidence_id, proposal_id, kind, patch_rev, root_conv_id, task_id, created_at)
-		VALUES ('evi_old', 'P-mig', 'verified', 1, 'c1', 't1', '2026-11-29T10:05:00Z');
-	`)
-	_ = rawSQL.Close()
-	if err != nil {
-		t.Fatalf("seed v2 db: %v", err)
-	}
 
 	cfg := config.Default()
 	cfg.Database.Path = dbPath
@@ -242,37 +204,36 @@ func TestGroupBEvidencePatchRevMigrationAndReverify(t *testing.T) {
 	}}
 	eng, err := engine.Open(ctx, cfg)
 	if err != nil {
-		t.Fatalf("open upgraded v7 db: %v", err)
+		t.Fatalf("open v7 db: %v", err)
 	}
 	defer eng.Close()
-
-	// Verify v7 migration dropped legacy proposal_evidence table and proposals.last_evidence_at while preserving P-mig!
-	checkDB, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var evTblCnt int
-	_ = checkDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='proposal_evidence'`).Scan(&evTblCnt)
-	_ = checkDB.Close()
-	if evTblCnt != 0 {
-		t.Fatalf("expected v7 migration to drop proposal_evidence table, got count=%d", evTblCnt)
-	}
 
 	cur := time.Date(2026, 11, 29, 10, 10, 0, 0, time.UTC)
 	eng.SetClock(func() time.Time { return cur })
 
-	// SUPERSEDE to rev 2 succeeds cleanly on migrated proposal!
+	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose",
+		Proposal: &memory.ProposalDraft{
+			ProposalID: "P-rev", Kind: "file_patch", ChangeKind: "modify", RiskClass: "fact_fix",
+			Scope: "docs", TargetRef: "r1:doc.md", BaseSHA: shaHex(orig), Summary: "v1",
+			Patch: "--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,2 @@\n # Doc\n-- a\n+- b\n",
+		},
+	}); err != nil {
+		t.Fatalf("seed proposal: %v", err)
+	}
+
+	// SUPERSEDE to rev 2 succeeds cleanly!
 	cur = cur.Add(time.Minute)
 	sup, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose",
 		Proposal: &memory.ProposalDraft{
 			Decision:         "SUPERSEDE",
-			TargetProposalID: "P-mig",
+			TargetProposalID: "P-rev",
 			Patch:            "--- a/doc.md\n+++ b/doc.md\n@@ -1,2 +1,2 @@\n # Doc\n-- a\n+- c\n",
 		},
 	})
 	if err != nil || sup.Proposal == nil || sup.Proposal.PatchRev != 2 {
-		t.Fatalf("expected supersede on migrated proposal to advance to rev 2, got err=%v resp=%+v", err, sup)
+		t.Fatalf("expected supersede to advance to rev 2, got err=%v resp=%+v", err, sup)
 	}
 }
 

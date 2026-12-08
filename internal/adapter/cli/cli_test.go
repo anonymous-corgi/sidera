@@ -868,8 +868,10 @@ write_roots:
 		t.Fatalf("P2a: revert --dry-run wrote audit_events (%d -> %d)", auditsAfterLive, auditsAfterDryRevert)
 	}
 
-	// 6. Pending schema migration (user_version < current): --dry-run MUST fail
-	// with ExitConflict prompting sidera doctor and MUST NOT migrate or create .migrate.lock!
+	// 6. Legacy schema (user_version < 7): EVERY entry point (resolve --dry-run, doctor,
+	//    catalog, discover --retire-root) MUST return the same refusal naming oldDB and
+	//    directing rebuild via 'sidera discover' (never looping on 'sidera doctor'),
+	//    without modifying the DB or creating .migrate.lock / backup files!
 	oldDB := filepath.Join(tmp, "old-schema.db")
 	sdb, err := sql.Open("sqlite", oldDB)
 	if err != nil {
@@ -879,21 +881,29 @@ write_roots:
 		t.Fatalf("set user_version=5: %v", err)
 	}
 	_ = sdb.Close()
+	oldBytesBefore, _ := os.ReadFile(oldDB)
 	oldCfgPath := filepath.Join(tmp, "old-schema.yaml")
 	_ = os.WriteFile(oldCfgPath, []byte(fmt.Sprintf("version: 1\ndatabase:\n  path: %s\n", oldDB)), 0o644)
-	_, err = runCLI("--config", oldCfgPath, "resolve", pid, "--approve", "--dry-run", "--actor", "guardian-agent", "--rev", "1")
-	if err == nil || cli.ExitCodeForError(err) != cli.ExitConflict || !strings.Contains(err.Error(), "sidera doctor") {
-		t.Fatalf("P2a: expected ExitConflict prompting sidera doctor on old schema user_version=5, got err=%v code=%d", err, cli.ExitCodeForError(err))
+	for _, cmdArgs := range [][]string{
+		{"--config", oldCfgPath, "resolve", pid, "--approve", "--dry-run", "--actor", "guardian-agent", "--rev", "1"},
+		{"--config", oldCfgPath, "doctor"},
+		{"--config", oldCfgPath, "catalog"},
+		{"--config", oldCfgPath, "discover", "--retire-root", "rt", "--actor", "guardian-agent"},
+	} {
+		_, err = runCLI(cmdArgs...)
+		if err == nil || !strings.Contains(err.Error(), oldDB) ||
+			!strings.Contains(err.Error(), "sidera discover") ||
+			!strings.Contains(err.Error(), "SQLite-only") ||
+			strings.Contains(err.Error(), "sidera doctor") {
+			t.Fatalf("legacy schema (%v): expected unified legacy refusal naming %s, got err=%v", cmdArgs, oldDB, err)
+		}
 	}
 	if _, statErr := os.Stat(oldDB + ".migrate.lock"); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("P2a: resolve --dry-run created .migrate.lock on old schema DB")
+		t.Fatalf("legacy schema: created .migrate.lock on refused old schema DB")
 	}
-	sdb2, _ := sql.Open("sqlite", oldDB)
-	var uv int
-	_ = sdb2.QueryRow(`PRAGMA user_version`).Scan(&uv)
-	_ = sdb2.Close()
-	if uv != 5 {
-		t.Fatalf("P2a: resolve --dry-run mutated user_version from 5 to %d", uv)
+	oldBytesAfter, _ := os.ReadFile(oldDB)
+	if !bytes.Equal(oldBytesBefore, oldBytesAfter) {
+		t.Fatalf("legacy schema: DB file bytes changed after refused commands")
 	}
 }
 

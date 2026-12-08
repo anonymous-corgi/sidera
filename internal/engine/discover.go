@@ -711,8 +711,6 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	resp.Status = "ok"
 	var warnings []string
 	var skippedRoots []string
-	var skippedConfigRoots []string
-	walkedRoots := 0
 	skippedFiles := 0
 	missingMarked := 0
 	curationExported := 0
@@ -755,14 +753,12 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		if err != nil || !info.IsDir() {
 			skippedRoots = append(skippedRoots, root.RootID)
 			if root.Origin == "config" {
-				skippedConfigRoots = append(skippedConfigRoots, root.RootID)
 				warnings = append(warnings, fmt.Sprintf("root %q (%s) unavailable or not a directory; skipped", root.RootID, walkRoot))
 			} else {
 				warnings = append(warnings, fmt.Sprintf("non-config root %q (%s) unavailable or not a directory; skipped (run 'sidera discover --retire-root %s --actor guardian-agent' to retire it)", root.RootID, walkRoot, root.RootID))
 			}
 			continue
 		}
-		walkedRoots++
 		// #141: Keep memory.yaml and policy_file visible to crawl/recall/drift (forWrite=false).
 		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "", false, false)
 		seenRelPaths := make(map[string]bool)
@@ -858,9 +854,6 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		}
 		if walkHadErr {
 			skippedRoots = append(skippedRoots, root.RootID)
-			if root.Origin == "config" {
-				skippedConfigRoots = append(skippedConfigRoots, root.RootID)
-			}
 			warnings = append(warnings, fmt.Sprintf("root %q encountered walk errors; skipped mark-missing for safety", root.RootID))
 		}
 
@@ -941,12 +934,6 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	}
 	if len(warnings) > 0 {
 		resp.Meta["warnings"] = warnings
-	}
-	// #140b + #159b: Clear needs_presaturate after an unfiltered crawl that walked
-	// at least one root and all config-declared roots without error; stale non-config
-	// roots emit a warning with --retire-root instead of pinning telemetry off forever.
-	if walkedRoots > 0 && len(req.RootPaths) == 0 && len(req.IgnoreGlobs) == 0 && len(skippedConfigRoots) == 0 {
-		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = 'needs_presaturate'`)
 	}
 	// #126: Run telemetry retention pruning during presaturate (instead of inside read-only diagnose).
 	e.pruneRecallTelemetry(ctx)
