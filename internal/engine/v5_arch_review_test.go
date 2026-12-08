@@ -4527,3 +4527,346 @@ path_rules:
 		}
 	})
 }
+
+func TestRound14_203And206_HigherRevAdoptionAndGuardTests(t *testing.T) {
+	ctx := context.Background()
+
+	policyYAML := `
+risk_classes:
+  tier1_doc:
+    max_diff_lines: 50
+path_rules:
+  - glob: "docs/**"
+    risk_class: tier1_doc
+`
+
+	writeRev2MD := func(mdPath, pid, baseSHA, patchSHA, patchBody string, rev int) {
+		t.Helper()
+		content := fmt.Sprintf(`---
+id: %s
+kind: modify
+risk_class: tier1_doc
+target_path: docs/doc.md
+target_ref: ws:docs/doc.md
+root_id: ws
+scope: docs
+base_sha: %s
+patch_rev: %d
+patch_sha: %s
+signature: rev %d
+status: applied
+created_by: worker-1
+authors:
+  - worker-1
+applied_by: guardian-agent
+created: 2026-12-01T00:00:00Z
+---
+
+## Problem
+
+rev %d
+
+## Patch (rev %d)
+
+`+"```diff\n"+patchBody+"```\n\n## Discussion\n", pid, baseSHA, rev, patchSHA, rev, rev, rev)
+		if err := os.WriteFile(mdPath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// --- #203: Older rev-1 binding is upgraded to rev-2 on sync when a single exact rev-2 mirror exists ---
+	t.Run("203_sync_upgrades_older_binding_to_higher_rev_exact_mirror", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(storeDir, 0o755)
+
+		orig := "# Doc 203\nstate: v0\n"
+		afterRev1 := "# Doc 203\nstate: v1\n"
+		afterRev2 := "# Doc 203\nstate: v2\n"
+		docPath := filepath.Join(wsDir, "docs", "doc.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+		makeCfg := func(dbName string) config.Config {
+			cfg := config.Default()
+			cfg.Database.Path = filepath.Join(tmp, dbName)
+			cfg.ProposalStore.Dir = storeDir
+			cfg.Governance.HumanActors = []string{"alice-op"}
+			cfg.Lifecycle.GuardianLiveApply = true
+			cfg.WriteRoots = []config.RootConfig{{
+				ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+				PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+			}}
+			return cfg
+		}
+
+		// Machine 1 applies rev 1 -> leaves rev 1 binding + stamped rev 1 mirror.
+		eng1, err := engine.Open(ctx, makeCfg("m1.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng1.Close()
+		eng2, err := engine.Open(ctx, makeCfg("m2.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng2.Close()
+
+		p1, err := eng1.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-203", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "rev 1",
+				Patch: "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Doc 203\n-state: v0\n+state: v1\n",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng1.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-203", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p1.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#203 apply rev 1: err=%v res=%+v", err, res)
+		}
+		// Machine 2 syncs rev 1 so its DB ALREADY holds rev 1's _applied_binding!
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Rev 2 is then applied WITHOUT a stamp (e.g. older binary or lost mirror stamp).
+		rev2Patch := "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Doc 203\n-state: v1\n+state: v2\n"
+		rev2SHA := shaHex(rev2Patch)
+		_ = os.WriteFile(docPath, []byte(afterRev2), 0o644)
+		rev2MirrorPath := filepath.Join(storeDir, "snapshots", "P-203--rev2.json")
+		rev2Mirror, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_203_rev2_unstamped",
+			"proposal_id":     "P-203",
+			"patch_rev":       2,
+			"patch_sha":       rev2SHA,
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(afterRev1),
+			"post_sha":        shaHex(afterRev2),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(afterRev1)),
+			"created_at":      "2026-12-02T00:00:00Z",
+		})
+		_ = os.WriteFile(rev2MirrorPath, rev2Mirror, 0o644)
+		mdPath := filepath.Join(storeDir, "proposals", "P-203.md")
+		writeRev2MD(mdPath, "P-203", shaHex(afterRev1), rev2SHA, rev2Patch, 2)
+
+		// Machine 2 runs ONE sync_proposals -> MUST adopt rev 2 binding without stamping rev2 mirror!
+		if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		if rawMir, _ := os.ReadFile(rev2MirrorPath); strings.Contains(string(rawMir), "applied_at") {
+			t.Fatalf("#203: sync_proposals must not stamp rev2 mirror on disk")
+		}
+
+		// Now bump patch_rev 2 -> 3 in P-203.md (no rev 3 mirror exists).
+		// Both dry-run AND live revert on Machine 2 MUST restore afterRev1 (NOT report diverged via rev 1)!
+		writeRev2MD(mdPath, "P-203", shaHex(afterRev1), rev2SHA, rev2Patch, 3)
+		if dry, err := eng2.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-203", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); err != nil || dry.Meta["restore_sha"] != shaHex(afterRev1) {
+			t.Fatalf("#203: dry-run revert on M2 after rev2 adopt + rev bump failed: err=%v res=%+v", err, dry)
+		}
+		if live, err := eng2.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-203", Decision: "revert", Actor: "guardian-agent",
+		}); err != nil || live.Status != "reverted" {
+			t.Fatalf("#203: live revert on M2 after rev2 adopt + rev bump failed: err=%v res=%+v", err, live)
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != afterRev1 {
+			t.Fatalf("#203: expected afterRev1 restored, got %q", string(got))
+		}
+	})
+
+	// --- #206 Guards: cover all four previously unguarded #201/#202/#203 conditions ---
+	t.Run("206_guards_for_201_ambiguity_203_equal_rev_keep_and_202_force_and_patch_sha", func(t *testing.T) {
+		tmp := t.TempDir()
+		wsDir := filepath.Join(tmp, "ws")
+		storeDir := filepath.Join(tmp, "store")
+		_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+		_ = os.MkdirAll(filepath.Join(storeDir, "proposals"), 0o755)
+		_ = os.MkdirAll(filepath.Join(storeDir, "snapshots"), 0o755)
+
+		orig := "# Guard Doc\nstate: v0\n"
+		afterRev1 := "# Guard Doc\nstate: v1\n"
+		afterRev2 := "# Guard Doc\nstate: v2\n"
+		docPath := filepath.Join(wsDir, "docs", "doc.md")
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(policyYAML), 0o644)
+
+		dbPath := filepath.Join(tmp, "memory.db")
+		cfg := config.Default()
+		cfg.Database.Path = dbPath
+		cfg.ProposalStore.Dir = storeDir
+		cfg.Governance.HumanActors = []string{"alice-op"}
+		cfg.Lifecycle.GuardianLiveApply = true
+		cfg.WriteRoots = []config.RootConfig{{
+			ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+			PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+		}}
+		eng, err := engine.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+
+		// Guard 1 (#201): Two exact rev-1 mirrors naming DIFFERENT snapshot_ids -> MUST NOT adopt binding!
+		rev1Patch := "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Guard Doc\n-state: v0\n+state: v1\n"
+		rev1SHA := shaHex(rev1Patch)
+		_ = os.WriteFile(docPath, []byte(afterRev1), 0o644)
+		writeRev2MD(filepath.Join(storeDir, "proposals", "P-206-AMB.md"), "P-206-AMB", shaHex(orig), rev1SHA, rev1Patch, 1)
+		for name, snapID := range map[string]string{
+			"P-206-AMB--rev1.json": "snap_amb_a",
+			"P-206-AMB.json":       "snap_amb_b",
+		} {
+			m, _ := json.Marshal(map[string]any{
+				"snapshot_id":     snapID,
+				"proposal_id":     "P-206-AMB",
+				"patch_rev":       1,
+				"patch_sha":       rev1SHA,
+				"root_id":         "ws",
+				"rel_path":        "docs/doc.md",
+				"existed":         true,
+				"pre_sha":         shaHex(orig),
+				"post_sha":        shaHex(afterRev1),
+				"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(orig)),
+				"created_at":      "2026-12-01T00:00:00Z",
+			})
+			_ = os.WriteFile(filepath.Join(storeDir, "snapshots", name), m, 0o644)
+		}
+		if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		// Bump patch_rev 1 -> 2 in P-206-AMB.md: since no binding was adopted, revert MUST fail with ErrConflict!
+		writeRev2MD(filepath.Join(storeDir, "proposals", "P-206-AMB.md"), "P-206-AMB", shaHex(orig), rev1SHA, rev1Patch, 2)
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-206-AMB", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); !errors.Is(err, memory.ErrConflict) {
+			t.Fatalf("#206 guard 1 (#201 ambiguity): expected ErrConflict when two distinct snapshots match, got %v", err)
+		}
+
+		// Guard 2 (#203): Existing binding at rev >= candidate rev is preserved (NOT overwritten by an unstamped equal-rev mirror)!
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		pKeep, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-206-KEEP", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "keep existing binding",
+				Patch: rev1Patch,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyKeep, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-206-KEEP", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: pKeep.Proposal.PatchSHA, Actor: "guardian-agent",
+		})
+		if err != nil || applyKeep.Status != "applied" {
+			t.Fatalf("#206 guard 2 apply: err=%v res=%+v", err, applyKeep)
+		}
+		// Replace rev1 mirror on disk with a DIFFERENT unstamped snapshot_id at the same rev 1.
+		altMir, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_other_same_rev1",
+			"proposal_id":     "P-206-KEEP",
+			"patch_rev":       1,
+			"patch_sha":       pKeep.Proposal.PatchSHA,
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(orig),
+			"post_sha":        shaHex(afterRev1),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(orig)),
+			"created_at":      "2026-12-01T00:00:00Z",
+		})
+		_ = os.WriteFile(filepath.Join(storeDir, "snapshots", "P-206-KEEP--rev1.json"), altMir, 0o644)
+		if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
+			t.Fatal(err)
+		}
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keepPJ string
+		_ = rawDB.QueryRow(`SELECT payload_json FROM proposals WHERE proposal_id = 'P-206-KEEP'`).Scan(&keepPJ)
+		_ = rawDB.Close()
+		if !strings.Contains(keepPJ, applyKeep.SnapshotID) || strings.Contains(keepPJ, "snap_other_same_rev1") {
+			t.Fatalf("#206 guard 2 (#203 keep existing equal rev): binding was overwritten! payload=%s want=%s", keepPJ, applyKeep.SnapshotID)
+		}
+
+		// Guards 3 & 4 (#202): Mixed rev-1 stamped + rev-2 unstamped exact mirror:
+		//   - Guard 3: --force MUST NOT take the #202 unstamped rev-2 shortcut (returns ErrConflict)!
+		//   - Guard 4: rev-2 mirror with mismatched patch_sha MUST NOT be selected by #202 (returns ErrConflict)!
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		p202G, err := eng.Reflect(ctx, memory.ReflectRequest{
+			Mode: "propose", Actor: "worker-1",
+			Proposal: &memory.ProposalDraft{
+				ProposalID: "P-206-202G", Kind: "file_patch", ChangeKind: "modify", RiskClass: "tier1_doc",
+				Scope: "docs", TargetRef: "ws:docs/doc.md", BaseSHA: shaHex(orig), Summary: "rev 1",
+				Patch: rev1Patch,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-206-202G", Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: 1, ExpectedPatchSHA: p202G.Proposal.PatchSHA, Actor: "guardian-agent",
+		}); err != nil || res.Status != "applied" {
+			t.Fatalf("#206 guard 3/4 apply rev 1: err=%v res=%+v", err, res)
+		}
+		rev2Patch := "--- a/docs/doc.md\n+++ b/docs/doc.md\n@@ -1,2 +1,2 @@\n # Guard Doc\n-state: v1\n+state: v2\n"
+		rev2SHA := shaHex(rev2Patch)
+		_ = os.WriteFile(docPath, []byte(afterRev2), 0o644)
+		writeRev2MD(filepath.Join(storeDir, "proposals", "P-206-202G.md"), "P-206-202G", shaHex(afterRev1), rev2SHA, rev2Patch, 2)
+		rev2MirPath := filepath.Join(storeDir, "snapshots", "P-206-202G--rev2.json")
+		exactRev2Mir, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_206_rev2_exact",
+			"proposal_id":     "P-206-202G",
+			"patch_rev":       2,
+			"patch_sha":       rev2SHA,
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(afterRev1),
+			"post_sha":        shaHex(afterRev2),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(afterRev1)),
+			"created_at":      "2026-12-02T00:00:00Z",
+		})
+		_ = os.WriteFile(rev2MirPath, exactRev2Mir, 0o644)
+
+		// Guard 3: human --force dry-run (before syncing rev2 binding) MUST refuse with ErrConflict!
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-206-202G", Decision: "revert", DryRun: true, Force: true, Actor: "alice-op",
+		}); !errors.Is(err, memory.ErrConflict) {
+			t.Fatalf("#206 guard 3 (#202 --force): expected ErrConflict on --force when durable rev 1 conflicts with rev 2, got %v", err)
+		}
+
+		// Guard 4: rev-2 mirror with DIFFERENT patch_sha MUST NOT be selected by non-force #202 (returns ErrConflict)!
+		wrongSHAMir, _ := json.Marshal(map[string]any{
+			"snapshot_id":     "snap_206_rev2_wrongsha",
+			"proposal_id":     "P-206-202G",
+			"patch_rev":       2,
+			"patch_sha":       "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			"root_id":         "ws",
+			"rel_path":        "docs/doc.md",
+			"existed":         true,
+			"pre_sha":         shaHex(afterRev1),
+			"post_sha":        shaHex(afterRev2),
+			"pre_content_b64": base64.StdEncoding.EncodeToString([]byte(afterRev1)),
+			"created_at":      "2026-12-02T00:00:00Z",
+		})
+		_ = os.WriteFile(rev2MirPath, wrongSHAMir, 0o644)
+		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: "P-206-202G", Decision: "revert", DryRun: true, Actor: "guardian-agent",
+		}); !errors.Is(err, memory.ErrConflict) {
+			t.Fatalf("#206 guard 4 (#202 patch_sha): expected ErrConflict when rev 2 mirror patch_sha mismatches, got %v", err)
+		}
+	})
+}

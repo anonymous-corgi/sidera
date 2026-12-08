@@ -1680,10 +1680,10 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		pm = withAppliedBinding(pm, best)
 		_, _ = tx.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(pm, "{}"), pid)
 	}
-	// #201: Adopt "_applied_binding" once for applied proposals that still have no
-	// binding (e.g. applied by an older binary or whose mirror stamp was lost), when
-	// verified mirrors matching exact (patch_rev, patch_sha, destination) uniquely
-	// identify one snapshot. Does NOT mutate/stamp the mirror file on disk.
+	// #201 + #203: Adopt "_applied_binding" once for applied proposals that lack a
+	// binding (or only hold a binding for an older patch_rev), when verified mirrors
+	// matching exact (patch_rev, patch_sha, destination) uniquely identify one
+	// snapshot. Does NOT mutate/stamp the mirror file on disk.
 	for pid, bySnap := range exactAdoptByProp {
 		if len(bySnap) != 1 {
 			continue
@@ -1697,7 +1697,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			continue
 		}
 		pm := unmarshalMap(payloadJSON)
-		if _, hasB := extractAppliedBinding(pm); hasB {
+		if existingB, hasB := extractAppliedBinding(pm); hasB && existingB.PatchRev >= only.PatchRev {
 			continue
 		}
 		pm = withAppliedBinding(pm, only)

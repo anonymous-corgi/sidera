@@ -1231,15 +1231,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		return s, true, nil
 	}
 
-	rootExistsInDB := func(rid string) bool {
-		if strings.TrimSpace(rid) == "" {
-			return false
-		}
-		var cnt int
-		return e.handles.RO.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_roots WHERE root_id = ?`, rid).Scan(&cnt) == nil && cnt > 0
-	}
-
-	loadVerifiedBoundSnapshot := func(snapID string, rev int, wantRoot, wantRel, wantPostSHA string, mirrorHint *fileSnapshotDisk) (revertSnapshot, bool, error) {
+	loadVerifiedBoundSnapshot := func(snapID string, rev int, wantRoot, wantRel string, mirrorHint *fileSnapshotDisk) (revertSnapshot, bool, error) {
 		tryMirror := func(m *fileSnapshotDisk) (revertSnapshot, bool) {
 			if m == nil {
 				return revertSnapshot{}, false
@@ -1247,27 +1239,16 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 			if snapID != "" && m.SnapshotID != snapID {
 				return revertSnapshot{}, false
 			}
-			if wantRel != "" && cleanRelPath(m.RelPath) != cleanRelPath(wantRel) {
+			if wantRoot != "" && m.RootID != wantRoot {
 				return revertSnapshot{}, false
 			}
-			adoptedRoot := false
-			if wantRoot != "" && m.RootID != wantRoot {
-				// Arch P2: If a shared mirror still carries a pre-adoption runtime
-				// root_id that no longer exists in knowledge_roots, remap it to the
-				// adopted root_id ONLY when snapshot_id, rel_path, and post_sha all match.
-				if snapID != "" && m.SnapshotID == snapID && m.PostSHA == wantPostSHA && !rootExistsInDB(m.RootID) {
-					adoptedRoot = true
-				} else {
-					return revertSnapshot{}, false
-				}
+			if wantRel != "" && cleanRelPath(m.RelPath) != cleanRelPath(wantRel) {
+				return revertSnapshot{}, false
 			}
 			s, verr := mirrorToVerifiedSnap(m)
 			if verr != nil {
 				recordCorrupt(verr)
 				return revertSnapshot{}, false
-			}
-			if adoptedRoot {
-				s.RootID = wantRoot
 			}
 			return s, true
 		}
@@ -1383,7 +1364,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		if authAppliedMirror != nil && max(authAppliedMirror.PatchRev, 1) > binding.PatchRev &&
 			max(authAppliedMirror.PatchRev, 1) == propRev &&
 			snapshotMatchesDestination(authAppliedMirror.RootID, authAppliedMirror.RelPath, prop) {
-			if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, max(authAppliedMirror.PatchRev, 1), authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror.PostSHA, authAppliedMirror); err != nil {
+			if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, max(authAppliedMirror.PatchRev, 1), authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror); err != nil {
 				return revertSnapshot{}, err
 			} else if ok {
 				return s, nil
@@ -1399,7 +1380,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 		if authAppliedMirror != nil && authAppliedMirror.SnapshotID == binding.SnapshotID {
 			hint = authAppliedMirror
 		}
-		if s, ok, err := loadVerifiedBoundSnapshot(binding.SnapshotID, binding.PatchRev, binding.RootID, binding.RelPath, binding.PostSHA, hint); err != nil {
+		if s, ok, err := loadVerifiedBoundSnapshot(binding.SnapshotID, binding.PatchRev, binding.RootID, binding.RelPath, hint); err != nil {
 			return revertSnapshot{}, err
 		} else if ok {
 			return s, nil
@@ -1427,7 +1408,7 @@ func (e *CoreEngine) selectRevertSnapshot(ctx context.Context, prop memory.Propo
 			return revertSnapshot{}, fmt.Errorf("%w: refusing to revert proposal %q: proposal metadata (rev=%d, target=%q) conflicts with durable applied snapshot mirror %q (rev=%d, target=%s:%s)",
 				memory.ErrConflict, prop.ProposalID, propRev, prop.TargetRef, authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath)
 		}
-		if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror.PostSHA, authAppliedMirror); err != nil {
+		if s, ok, err := loadVerifiedBoundSnapshot(authAppliedMirror.SnapshotID, mRev, authAppliedMirror.RootID, authAppliedMirror.RelPath, authAppliedMirror); err != nil {
 			return revertSnapshot{}, err
 		} else if ok {
 			return s, nil
