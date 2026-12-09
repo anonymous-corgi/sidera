@@ -764,3 +764,93 @@ func luhnValid(digits string) bool {
 	}
 	return sum%10 == 0
 }
+
+// GenerateUnifiedDiff constructs a canonical single-file unified diff that
+// transforms oldBytes (when oldExisted is true) into newBytes and round-trips
+// losslessly through ParseUnifiedDiff + ApplyUnifiedDiff.
+func GenerateUnifiedDiff(relPath string, oldBytes, newBytes []byte, oldExisted bool) string {
+	clean := cleanRelPath(relPath)
+	oldText := strings.ReplaceAll(string(oldBytes), "\r\n", "\n")
+	newText := strings.ReplaceAll(string(newBytes), "\r\n", "\n")
+
+	splitExact := func(s string) ([]string, bool) {
+		if s == "" {
+			return nil, false
+		}
+		hasNL := strings.HasSuffix(s, "\n")
+		trimmed := strings.TrimSuffix(s, "\n")
+		return strings.Split(trimmed, "\n"), !hasNL
+	}
+
+	newLines, newNoNL := splitExact(newText)
+	var b strings.Builder
+
+	if !oldExisted {
+		fmt.Fprintf(&b, "--- /dev/null\n+++ b/%s\n", clean)
+		fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(newLines))
+		for _, l := range newLines {
+			b.WriteString("+" + l + "\n")
+		}
+		if newNoNL && len(newLines) > 0 {
+			b.WriteString("\\ No newline at end of file\n")
+		}
+		return b.String()
+	}
+
+	oldLines, oldNoNL := splitExact(oldText)
+	// Trim common prefix and suffix to emit a minimal single hunk with up to 3 lines of context.
+	pref := 0
+	for pref < len(oldLines) && pref < len(newLines) && oldLines[pref] == newLines[pref] {
+		pref++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > pref && newEnd > pref && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		// If trailing newline status changed on the very last line, keep that last line inside the change region!
+		if oldEnd == len(oldLines) && newEnd == len(newLines) && oldNoNL != newNoNL {
+			break
+		}
+		oldEnd--
+		newEnd--
+	}
+
+	ctxStart := max(0, pref-3)
+	ctxOldEnd := min(len(oldLines), oldEnd+3)
+	ctxNewEnd := min(len(newLines), newEnd+3)
+
+	oldCount := ctxOldEnd - ctxStart
+	newCount := ctxNewEnd - ctxStart
+	oldStart := ctxStart + 1
+	if oldCount == 0 {
+		oldStart = ctxStart
+	}
+	newStart := ctxStart + 1
+	if newCount == 0 {
+		newStart = ctxStart
+	}
+
+	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", clean, clean)
+	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldStart, oldCount, newStart, newCount)
+	for i := ctxStart; i < pref; i++ {
+		b.WriteString(" " + oldLines[i] + "\n")
+	}
+	for i := pref; i < oldEnd; i++ {
+		b.WriteString("-" + oldLines[i] + "\n")
+	}
+	if oldNoNL && oldEnd == len(oldLines) && oldEnd > pref {
+		b.WriteString("\\ No newline at end of file\n")
+	}
+	for i := pref; i < newEnd; i++ {
+		b.WriteString("+" + newLines[i] + "\n")
+	}
+	if newNoNL && newEnd == len(newLines) && newEnd > pref {
+		b.WriteString("\\ No newline at end of file\n")
+	}
+	for i := oldEnd; i < ctxOldEnd; i++ {
+		b.WriteString(" " + oldLines[i] + "\n")
+	}
+	if oldNoNL && newNoNL && ctxOldEnd == len(oldLines) && oldEnd < ctxOldEnd {
+		b.WriteString("\\ No newline at end of file\n")
+	}
+	return b.String()
+}

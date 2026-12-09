@@ -554,10 +554,30 @@ type DismissInput struct {
 	List   bool   `json:"list,omitempty" jsonschema:"List active dismissals (optionally filtered by kind)"`
 }
 
+// DirectApplyEntry summarizes a direct-applied update recorded in the shared
+// proposal_store for post-hoc maintenance audit and LIFO revert (#210).
+type DirectApplyEntry struct {
+	ProposalID     string `json:"proposal_id"`
+	Actor          string `json:"actor"`
+	Case           string `json:"case"` // direct | actor_allowed | human_approved | high_confidence
+	TargetRef      string `json:"target_ref"`
+	RelPath        string `json:"rel_path"`
+	ChangeKind     string `json:"change_kind"` // add | modify
+	Summary        string `json:"summary"`
+	AddedLines     int    `json:"added_lines"`
+	RemovedLines   int    `json:"removed_lines"`
+	DiffLines      int    `json:"diff_lines"`
+	AppliedAt      string `json:"applied_at"`
+	Status         string `json:"status"` // applied | reverted
+	SnapshotID     string `json:"snapshot_id,omitempty"`
+	HasLaterUpdate bool   `json:"has_later_update"`
+}
+
 type ReflectRequest struct {
 	Mode     string               `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), feedback (record target adoption/verification/misleading/clear_misleading signal), or dismiss (suppress a reviewed diagnose finding)"`
 	Scope    string               `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
-	Tasks    []string             `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies (defaults to all)"`
+	Tasks    []string             `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, direct_applies, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies (defaults to all)"`
+	Since    string               `json:"since,omitempty" jsonschema:"Optional RFC3339 lower bound filter for direct_applies / shared_signals tasks"`
 	Proposal *ProposalDraft       `json:"proposal,omitempty" jsonschema:"Proposal draft when mode=propose"`
 	Feedback *TargetFeedbackInput `json:"feedback,omitempty" jsonschema:"Target usage/accuracy feedback when mode=feedback"`
 	Dismiss  *DismissInput        `json:"dismiss,omitempty" jsonschema:"Finding to dismiss when mode=dismiss"`
@@ -576,6 +596,7 @@ type ReflectResponse struct {
 	DormantSources       []SourceEntry           `json:"dormant_sources,omitempty"`
 	FileDrift            []DriftItem             `json:"file_drift,omitempty"`
 	PendingProposals     []Proposal              `json:"pending_proposals,omitempty"`
+	DirectApplies        []DirectApplyEntry      `json:"direct_applies,omitempty"`
 	UnenrichedTargets    []TargetSummary         `json:"unenriched_targets,omitempty"`
 	VersionConflicts     []VersionConflictGroup  `json:"version_conflicts,omitempty"`
 	StaleStatefulTargets []TargetSummary         `json:"stale_stateful_targets,omitempty"`
@@ -586,6 +607,43 @@ type ReflectResponse struct {
 	Proposal             *Proposal               `json:"proposal,omitempty"`
 	ProposalCandidates   []Proposal              `json:"proposal_candidates,omitempty"`
 	Meta                 map[string]any          `json:"meta,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// 7. Write — Unified Single-Call Document Add / Update (#210)
+// ---------------------------------------------------------------------------
+
+type WriteRequest struct {
+	Actor      string         `json:"actor,omitempty" jsonschema:"Caller identity (in MCP must match session --actor)"`
+	RootID     string         `json:"root_id,omitempty" jsonschema:"Optional target root_id (omitted when target_path uses 'root_id:rel_path' or only one writable root exists)"`
+	TargetPath string         `json:"target_path" jsonschema:"Target path relative to root (or 'root_id:rel_path')"`
+	Content    string         `json:"content" jsonschema:"Full new document content (non-empty; deletes are not allowed via write)"`
+	Summary    string         `json:"summary" jsonschema:"One-line summary of the change"`
+	Rationale  string         `json:"rationale,omitempty" jsonschema:"Optional longer rationale"`
+	BaseSHA    string         `json:"base_sha,omitempty" jsonschema:"SHA-256 of existing file bytes read before editing (required if file exists; must be omitted if file is new)"`
+	Reason     string         `json:"reason,omitempty" jsonschema:"Optional declared bypass reason for review-gated paths: human_approved or high_confidence"`
+	DryRun     bool           `json:"dry_run,omitempty" jsonschema:"Evaluate policy, lint, and base check without writing disk, store, or SQLite"`
+	Options    map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
+}
+
+type WriteResponse struct {
+	Outcome          string         `json:"outcome"` // refused | applied | waits_for_approval | waits_for_human
+	Case             string         `json:"case,omitempty"` // direct | actor_allowed | human_approved | high_confidence
+	ProposalID       string         `json:"proposal_id,omitempty"`
+	SnapshotID       string         `json:"snapshot_id,omitempty"`
+	RootID           string         `json:"root_id,omitempty"`
+	RelPath          string         `json:"rel_path,omitempty"`
+	ChangeKind       string         `json:"change_kind,omitempty"` // add | modify
+	BaseSHA          string         `json:"base_sha,omitempty"`
+	PostSHA          string         `json:"post_sha,omitempty"`
+	DiffLines        int            `json:"diff_lines,omitempty"`
+	AddedLines       int            `json:"added_lines,omitempty"`
+	RemovedLines     int            `json:"removed_lines,omitempty"`
+	Reason           string         `json:"reason,omitempty"`
+	IgnoredReason    string         `json:"ignored_reason,omitempty"`
+	WriteBackPending bool           `json:"writeback_pending,omitempty"`
+	DryRun           bool           `json:"dry_run,omitempty"`
+	Meta             map[string]any `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

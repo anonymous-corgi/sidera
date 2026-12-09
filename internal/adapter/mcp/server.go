@@ -179,6 +179,22 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		return nil, out, err
 	})
 
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "sidera_write",
+		Description: "Add or update one document under a writable root in a single call (#210): pass target_path, full new content, summary, base_sha (for existing files), and optional declared reason. Derives diff and policy automatically; returns refused, applied, waits_for_approval, or waits_for_human. Cannot delete files.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.WriteRequest) (*mcp.CallToolResult, memory.WriteResponse, error) {
+		if err := rejectHumanActor(in.Actor); err != nil {
+			return nil, memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
+		}
+		if reqActor := strings.TrimSpace(in.Actor); reqActor != "" && !strings.EqualFold(reqActor, sessionActor) {
+			err := fmt.Errorf("%w: sidera_write per-call actor %q differs from MCP session actor %q", memory.ErrForbidden, reqActor, sessionActor)
+			return nil, memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
+		}
+		in.Actor = sessionActor
+		out, err := eng.Write(ctx, in)
+		return nil, out, err
+	})
+
 	if resolveEnabled {
 		mcp.AddTool(s, &mcp.Tool{
 			Name:        "sidera_resolve",

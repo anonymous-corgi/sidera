@@ -276,6 +276,17 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, oerr
 	}
 
+	// #210: Acquire cross-machine per-target atomic lock before reading/writing
+	// the target file so concurrent writes/applies/reverts on different machines
+	// cannot both pass the base_sha check.
+	if !req.DryRun && req.ApplyWrite {
+		unlockTarget, lerr := e.acquireCrossMachineTargetLock(ctx, root.RootID, relPath, actor)
+		if lerr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire target write lock: %v", memory.ErrConflict, lerr)
+		}
+		defer func() { _ = unlockTarget() }()
+	}
+
 	// P0-a + symlink defense + #97a: Hard-refuse writes to any path excluded by
 	// root.ExcludePaths (lexical OR symlink-resolved), Sidera's own control plane,
 	// or any symlink component on guardian roots. Policy file is blocked unless
@@ -1599,6 +1610,17 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	}
 	if oerr := e.checkMostSpecificRoot(ctx, root, confined); oerr != nil {
 		return memory.ResolveResponse{}, oerr
+	}
+
+	// #210: Acquire cross-machine per-target atomic lock before reading/writing
+	// the target file so concurrent writes/applies/reverts on different machines
+	// cannot race past the post_sha check.
+	if !req.DryRun {
+		unlockTarget, lerr := e.acquireCrossMachineTargetLock(ctx, root.RootID, relPath, actor)
+		if lerr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire target revert lock: %v", memory.ErrConflict, lerr)
+		}
+		defer func() { _ = unlockTarget() }()
 	}
 
 	// #100 & #97: Enforce actor & full policy gate on revert (path rules,

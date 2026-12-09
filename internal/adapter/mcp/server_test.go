@@ -26,8 +26,8 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	}
 	defer eng.Close()
 
-	// #97b: Default MCP server (EnableResolve=false) exposes only 5 tools (no sidera_resolve)
-	// and blocks target metadata mutations.
+	// #97b + #210: Default MCP server (EnableResolve=false) exposes 6 worker tools
+	// (including sidera_write, excluding sidera_resolve) and blocks target metadata mutations.
 	defaultSrv := mcpadapter.NewServer(eng, mcpadapter.Options{Version: "0.3.0-test"})
 	dSrvT, dCliT := mcp.NewInMemoryTransports()
 	ds, err := defaultSrv.Connect(ctx, dSrvT, nil)
@@ -44,11 +44,11 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dListed.Tools) != 5 {
-		t.Fatalf("expected 5 MCP tools by default (opt-in resolve), got %d", len(dListed.Tools))
+	if len(dListed.Tools) != 6 {
+		t.Fatalf("expected 6 MCP tools by default (opt-in resolve), got %d", len(dListed.Tools))
 	}
 
-	// Opt-in EnableResolve=true exposes all 6 tools.
+	// Opt-in EnableResolve=true exposes all 7 tools.
 	srv := mcpadapter.NewServer(eng, mcpadapter.Options{Version: "0.3.0-test", EnableResolve: true})
 	srvT, cliT := mcp.NewInMemoryTransports()
 
@@ -65,13 +65,13 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	}
 	defer cliSession.Close()
 
-	// Verify all 6 tools are registered.
+	// Verify all 7 tools are registered.
 	listed, err := cliSession.ListTools(ctx, &mcp.ListToolsParams{})
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
-	if len(listed.Tools) != 6 {
-		t.Fatalf("expected 6 MCP tools, got %d", len(listed.Tools))
+	if len(listed.Tools) != 7 {
+		t.Fatalf("expected 7 MCP tools, got %d", len(listed.Tools))
 	}
 
 	// Call sidera_record via MCP.
@@ -159,8 +159,8 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rListed.Tools) != 5 {
-		t.Fatalf("expected 5 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
+	if len(rListed.Tools) != 6 {
+		t.Fatalf("expected 6 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
 
 	// #186: Registering a real root in eng so we can test presaturate root_paths inside vs outside it.
@@ -331,6 +331,7 @@ func TestRound5_155a_MCPRejectsPerCallHumanActors(t *testing.T) {
 			{"sidera_record", map[string]any{"batch": []map[string]any{{"scope": "docs", "title": "t", "summary": "s", "actor": actor}}}},
 			{"sidera_discover", map[string]any{"mode": "presaturate", "actor": actor}},
 			{"sidera_reflect", map[string]any{"mode": "diagnose", "actor": actor}},
+			{"sidera_write", map[string]any{"target_path": "notes/a.md", "content": "hi\n", "summary": "x", "actor": actor}},
 			{"sidera_resolve", map[string]any{"proposal_id": "P-1", "decision": "approve", "allow_protected": true, "actor": actor}},
 		} {
 			res, callErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
@@ -341,5 +342,77 @@ func TestRound5_155a_MCPRejectsPerCallHumanActors(t *testing.T) {
 				t.Fatalf("#155a: expected %s with actor=%q to be refused over MCP, got res=%+v", tc.tool, actor, res)
 			}
 		}
+	}
+}
+
+func TestMCPServerWriteToolWorkerEnforcement(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	storeDir := filepath.Join(tmp, "store")
+	_ = os.MkdirAll(filepath.Join(wsDir, "notes"), 0o755)
+	_ = os.MkdirAll(storeDir, 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte("max_diff_lines_default: 200\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "mcp-write.db")
+	cfg.ProposalStore.Dir = storeDir
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "kb", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Worker MCP session (EnableResolve=false) pinned to actor "worker-alpha".
+	srv := mcpadapter.NewServer(eng, mcpadapter.Options{
+		Version:       "0.3.0-test",
+		EnableResolve: false,
+		DefaultActor:  "worker-alpha",
+	})
+	srvT, cliT := mcp.NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, srvT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cliSession, err := mcp.NewClient(&mcp.Implementation{Name: "worker-client", Version: "0.3.0"}, nil).Connect(ctx, cliT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliSession.Close()
+
+	// 1. Per-call actor differing from session actor MUST be refused (#210 pt 5).
+	badRes, badErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_write",
+		Arguments: map[string]any{
+			"actor":       "worker-beta",
+			"target_path": "notes/mcp-note.md",
+			"content":     "# MCP Note\nhello\n",
+			"summary":     "add via mcp",
+		},
+	})
+	if badErr == nil && (badRes == nil || !badRes.IsError) {
+		t.Fatalf("#210 MCP: expected mismatched per-call actor to be refused, got res=%+v", badRes)
+	}
+
+	// 2. Omitted actor (or matching session actor) applies directly in worker mode!
+	okRes, okErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_write",
+		Arguments: map[string]any{
+			"target_path": "notes/mcp-note.md",
+			"content":     "# MCP Note\nhello\n",
+			"summary":     "add via mcp",
+		},
+	})
+	if okErr != nil || okRes == nil || okRes.IsError {
+		t.Fatalf("#210 MCP: expected worker sidera_write to succeed, err=%v res=%+v", okErr, okRes)
+	}
+	if got, err := os.ReadFile(filepath.Join(wsDir, "notes", "mcp-note.md")); err != nil || string(got) != "# MCP Note\nhello\n" {
+		t.Fatalf("#210 MCP: expected written file on disk, err=%v got=%q", err, string(got))
 	}
 }

@@ -117,6 +117,15 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 		}
 		return eng.Record(ctx, req)
 	})
+	mountVerb(mux, "POST /v1/write", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.WriteRequest) (memory.WriteResponse, error) {
+		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+			return memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
+		}
+		if strings.TrimSpace(req.Actor) == "" {
+			req.Actor = "http"
+		}
+		return eng.Write(ctx, req)
+	})
 	mountVerb(mux, "POST /v1/discover", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
 		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
 			return memory.DiscoverResponse{}, err

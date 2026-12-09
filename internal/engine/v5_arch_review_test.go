@@ -1530,6 +1530,8 @@ risk_classes:
 path_rules:
   - glob: "docs/**"
     risk_class: small_doc
+  - glob: "unmatched/**"
+    deny: true
 `), 0o644)
 
 	cfg := config.Default()
@@ -1598,8 +1600,8 @@ path_rules:
 			BaseSHA:    shaHex("# Unmatched\nline 1\n"),
 			Patch:      unmatchedPatch,
 		},
-	}); !errors.Is(err, memory.ErrForbidden) || !strings.Contains(err.Error(), "default-deny policy") {
-		t.Fatalf("#179/#188: expected default-deny ErrForbidden at propose for unmatched path, got %v", err)
+	}); !errors.Is(err, memory.ErrForbidden) || !strings.Contains(err.Error(), "policy deny") {
+		t.Fatalf("#179/#188: expected policy deny ErrForbidden at propose for denied path, got %v", err)
 	}
 	unmatchedMD := "---\nproposal_id: P-UNMATCHED-DISK\nkind: file_patch\nchange_kind: modify\nrisk_class: small_doc\nstatus: pending\nscope: unmatched\ntarget_ref: ws:unmatched/secret.md\ntarget_path: unmatched/secret.md\nbase_sha: " + shaHex("# Unmatched\nline 1\n") + "\npatch_rev: 1\ncreated_by: worker-1\n---\n\n## Summary\nUnmatched disk drop\n\n## Patch\n```diff\n" + unmatchedPatch + "```\n"
 	_ = os.WriteFile(filepath.Join(storeDir, "proposals", "P-UNMATCHED-DISK.md"), []byte(unmatchedMD), 0o644)
@@ -1619,8 +1621,8 @@ path_rules:
 	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: "P-UNMATCHED-DISK", Decision: "approve", ApplyWrite: true,
 		ExpectedPatchRev: 1, ExpectedPatchSHA: unmSHA, Actor: "guardian-agent",
-	}); !errors.Is(err, memory.ErrForbidden) || !strings.Contains(err.Error(), "default-deny policy") {
-		t.Fatalf("#179/#188: expected default-deny ErrForbidden at Resolve for unmatched disk proposal, got %v", err)
+	}); !errors.Is(err, memory.ErrForbidden) || !strings.Contains(err.Error(), "policy deny") {
+		t.Fatalf("#179/#188: expected policy deny ErrForbidden at Resolve for denied disk proposal, got %v", err)
 	}
 
 	// 2. --rev required on guardian root

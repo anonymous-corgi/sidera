@@ -16,38 +16,101 @@ import (
 
 // GovernancePolicy is a host-agnostic, declarative policy loaded from YAML or
 // Markdown YAML frontmatter (e.g. a user-configured policy file).
+// Simplified blocklist-first model: unmatched paths under a root are open for
+// direct apply within diff caps; list only exceptions (deny, protected,
+// require_review, or stricter caps) in path_rules.
 type GovernancePolicy struct {
-	MaxDiffLinesDefault int                 `yaml:"max_diff_lines_default"`
-	AllowGuardianDelete bool                `yaml:"allow_guardian_delete,omitempty"`
-	RiskClasses         map[string]RiskRule `yaml:"risk_classes"`
-	PathRules           []PathRule          `yaml:"path_rules"`
-	ChangeKindFloors    map[string]string   `yaml:"change_kind_floors,omitempty"`
+	MaxDiffLinesDefault    int                 `yaml:"max_diff_lines_default"`
+	MaxRemovedLinesDefault int                 `yaml:"max_removed_lines_default,omitempty"`
+	AllowGuardianDelete    bool                `yaml:"allow_guardian_delete,omitempty"`
+	RiskClasses            map[string]RiskRule `yaml:"risk_classes,omitempty"`
+	PathRules              []PathRule          `yaml:"path_rules,omitempty"`
+	ChangeKindFloors       map[string]string   `yaml:"change_kind_floors,omitempty"`
 }
 
-// RiskRule defines diff-size bounds and human-only protection for a risk class.
+// RiskRule defines diff-size bounds, human-only protection, and optional
+// pre-review gating for a risk class.
 type RiskRule struct {
-	MaxDiffLines    int  `yaml:"max_diff_lines,omitempty"`
-	MaxAddedLines   int  `yaml:"max_added_lines,omitempty"`
-	MaxRemovedLines int  `yaml:"max_removed_lines,omitempty"`
-	HumanOnly       bool `yaml:"human_only,omitempty"`
+	MaxDiffLines         int      `yaml:"max_diff_lines,omitempty"`
+	MaxAddedLines        int      `yaml:"max_added_lines,omitempty"`
+	MaxRemovedLines      int      `yaml:"max_removed_lines,omitempty"`
+	HumanOnly            bool     `yaml:"human_only,omitempty"`
+	RequireReview        bool     `yaml:"require_review,omitempty"`
+	AllowActors          []string `yaml:"allow_actors,omitempty"`
+	AllowDeclaredReasons []string `yaml:"allow_declared_reasons,omitempty"`
 }
 
-// PathRule maps a relative path glob to a risk class or marks it protected.
+// PathRule maps a relative path glob to deny/protected/require_review/caps or a risk_class.
 type PathRule struct {
-	Glob      string `yaml:"glob"`
-	RiskClass string `yaml:"risk_class,omitempty"`
-	Protected bool   `yaml:"protected,omitempty"`
+	Glob                 string   `yaml:"glob"`
+	RiskClass            string   `yaml:"risk_class,omitempty"`
+	Deny                 bool     `yaml:"deny,omitempty"`
+	Protected            bool     `yaml:"protected,omitempty"`
+	RequireReview        bool     `yaml:"require_review,omitempty"`
+	AllowActors          []string `yaml:"allow_actors,omitempty"`
+	AllowDeclaredReasons []string `yaml:"allow_declared_reasons,omitempty"`
+	MaxDiffLines         int      `yaml:"max_diff_lines,omitempty"`
+	MaxAddedLines        int      `yaml:"max_added_lines,omitempty"`
+	MaxRemovedLines      int      `yaml:"max_removed_lines,omitempty"`
 }
 
-// EffectiveRule is the component-wise merged rule for a concrete target path,
+// EffectiveRule is the component-wise strictest merged rule for a concrete target path,
 // declared risk class, and change_kind.
 type EffectiveRule struct {
-	RiskClass       string
-	MaxDiffLines    int
-	MaxAddedLines   int
-	MaxRemovedLines int
-	HumanOnly       bool
-	Protected       bool
+	RiskClass            string
+	MaxDiffLines         int
+	MaxAddedLines        int
+	MaxRemovedLines      int
+	HumanOnly            bool
+	Protected            bool
+	RequireReview        bool
+	AllowActors          []string // intersection across all matched review-requiring rules/classes
+	AllowDeclaredReasons []string // intersection across all matched review-requiring rules/classes
+}
+
+// AllowsActor reports whether actor is allowed to bypass RequireReview on this rule.
+func (r EffectiveRule) AllowsActor(actor string) bool {
+	a := strings.ToLower(strings.TrimSpace(actor))
+	if a == "" || isAdapterDefaultActor(a) || isGuardianActor(a) {
+		return false
+	}
+	for _, pat := range r.AllowActors {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == "" {
+			continue
+		}
+		if p == "*" || p == a {
+			return true
+		}
+		if ok, err := filepath.Match(p, a); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsDeclaredReason reports whether reason ("human_approved" or "high_confidence")
+// is accepted to bypass RequireReview on this rule.
+func (r EffectiveRule) AllowsDeclaredReason(reason string) bool {
+	norm := strings.ToLower(strings.TrimSpace(reason))
+	if norm == "" {
+		return false
+	}
+	for _, allowed := range r.AllowDeclaredReasons {
+		if strings.EqualFold(strings.TrimSpace(allowed), norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidDeclaredReason(r string) bool {
+	switch strings.ToLower(strings.TrimSpace(r)) {
+	case "human_approved", "high_confidence":
+		return true
+	default:
+		return false
+	}
 }
 
 // DefaultPolicy provides conservative built-in defaults if a root does not
@@ -169,12 +232,20 @@ func normalizePolicy(p *GovernancePolicy) {
 }
 
 func validatePolicy(p GovernancePolicy) error {
+	if p.MaxRemovedLinesDefault < 0 {
+		return fmt.Errorf("max_removed_lines_default cannot be negative")
+	}
 	for name, rule := range p.RiskClasses {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("risk_classes contains an empty class name")
 		}
 		if rule.MaxDiffLines < 0 || rule.MaxAddedLines < 0 || rule.MaxRemovedLines < 0 {
 			return fmt.Errorf("risk_class %q contains negative threshold", name)
+		}
+		for _, r := range rule.AllowDeclaredReasons {
+			if !isValidDeclaredReason(r) {
+				return fmt.Errorf("risk_class %q has unsupported allow_declared_reasons value %q (expected human_approved or high_confidence)", name, r)
+			}
 		}
 	}
 
@@ -186,13 +257,22 @@ func validatePolicy(p GovernancePolicy) error {
 		if err := validateGlobPattern(g); err != nil {
 			return fmt.Errorf("path_rules[%d] glob %q: %w", i, g, err)
 		}
+		if pr.MaxDiffLines < 0 || pr.MaxAddedLines < 0 || pr.MaxRemovedLines < 0 {
+			return fmt.Errorf("path_rules[%d] glob %q contains negative threshold", i, g)
+		}
 		if pr.RiskClass != "" {
 			if _, ok := p.RiskClasses[pr.RiskClass]; !ok {
 				return fmt.Errorf("path_rules[%d] glob %q references unknown risk_class %q", i, g, pr.RiskClass)
 			}
 		}
-		if !pr.Protected && pr.RiskClass == "" {
-			return fmt.Errorf("path_rules[%d] glob %q must specify protected: true or a risk_class", i, g)
+		for _, r := range pr.AllowDeclaredReasons {
+			if !isValidDeclaredReason(r) {
+				return fmt.Errorf("path_rules[%d] glob %q has unsupported allow_declared_reasons value %q (expected human_approved or high_confidence)", i, g, r)
+			}
+		}
+		if !pr.Deny && !pr.Protected && !pr.RequireReview && pr.RiskClass == "" &&
+			pr.MaxDiffLines == 0 && pr.MaxAddedLines == 0 && pr.MaxRemovedLines == 0 {
+			return fmt.Errorf("path_rules[%d] glob %q must specify deny, protected, require_review, risk_class, or a line cap", i, g)
 		}
 	}
 
@@ -264,6 +344,15 @@ func (p GovernancePolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, decla
 	}
 	merged := lexRule
 	merged.HumanOnly = merged.HumanOnly || resRule.HumanOnly
+	if lexRule.RequireReview && resRule.RequireReview {
+		merged.RequireReview = true
+		merged.AllowActors = intersectStringListsFold(lexRule.AllowActors, resRule.AllowActors)
+		merged.AllowDeclaredReasons = intersectStringListsFold(lexRule.AllowDeclaredReasons, resRule.AllowDeclaredReasons)
+	} else if resRule.RequireReview {
+		merged.RequireReview = true
+		merged.AllowActors = append([]string(nil), resRule.AllowActors...)
+		merged.AllowDeclaredReasons = append([]string(nil), resRule.AllowDeclaredReasons...)
+	}
 	if resRule.MaxDiffLines > 0 && (merged.MaxDiffLines == 0 || resRule.MaxDiffLines < merged.MaxDiffLines) {
 		merged.MaxDiffLines = resRule.MaxDiffLines
 	}
@@ -276,12 +365,50 @@ func (p GovernancePolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, decla
 	return merged, nil
 }
 
-// ResolveRuleForChangeStrict evaluates policy rules with optional default-deny
-// enforcement (used on promotion_policy: guardian roots). When defaultDeny is
-// true, relPath MUST match at least one path_rule; a proposer-declared
-// risk_class can only tighten matched limits and can never grant access to an
-// unmatched path.
-func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeKind string, defaultDeny bool) (EffectiveRule, error) {
+func intersectStringListsFold(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	hasWildcard := func(list []string) bool {
+		for _, s := range list {
+			if strings.TrimSpace(s) == "*" {
+				return true
+			}
+		}
+		return false
+	}
+	if hasWildcard(a) {
+		return append([]string(nil), b...)
+	}
+	if hasWildcard(b) {
+		return append([]string(nil), a...)
+	}
+	setB := make(map[string]bool, len(b))
+	for _, s := range b {
+		if k := strings.ToLower(strings.TrimSpace(s)); k != "" {
+			setB[k] = true
+		}
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, s := range a {
+		k := strings.ToLower(strings.TrimSpace(s))
+		if k != "" && setB[k] && !seen[k] {
+			seen[k] = true
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+// ResolveRuleForChangeStrict evaluates policy rules under Sidera's simplified
+// blocklist-first model: strictest matching rule wins across path_rules,
+// risk_classes, and change_kind_floors. Any matching deny:true rule refuses the
+// path; protected:true or human_only:true routes to human; require_review:true
+// gates to Guardian review (unless exempted by allow_actors or
+// allow_declared_reasons on EVERY matched review-requiring rule); unmatched
+// paths default to open direct-apply within default line caps.
+func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, changeKind string, guardianRoot bool) (EffectiveRule, error) {
 	normPath := cleanRelPath(relPath)
 	declared := strings.TrimSpace(declaredClass)
 	ck := strings.ToLower(strings.TrimSpace(changeKind))
@@ -297,16 +424,46 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 		matchedClasses = append(matchedClasses, c)
 	}
 
+	merged := EffectiveRule{}
+	hasReviewGate := false
+	applyReviewGate := func(actors, reasons []string) {
+		if !hasReviewGate {
+			hasReviewGate = true
+			merged.RequireReview = true
+			merged.AllowActors = append([]string(nil), actors...)
+			merged.AllowDeclaredReasons = append([]string(nil), reasons...)
+		} else {
+			merged.AllowActors = intersectStringListsFold(merged.AllowActors, actors)
+			merged.AllowDeclaredReasons = intersectStringListsFold(merged.AllowDeclaredReasons, reasons)
+		}
+	}
+	applyCap := func(maxDiff, maxAdd, maxRem int) {
+		if maxDiff > 0 && (merged.MaxDiffLines == 0 || maxDiff < merged.MaxDiffLines) {
+			merged.MaxDiffLines = maxDiff
+		}
+		if maxAdd > 0 && (merged.MaxAddedLines == 0 || maxAdd < merged.MaxAddedLines) {
+			merged.MaxAddedLines = maxAdd
+		}
+		if maxRem > 0 && (merged.MaxRemovedLines == 0 || maxRem < merged.MaxRemovedLines) {
+			merged.MaxRemovedLines = maxRem
+		}
+	}
+
 	protected := false
-	matchedAnyPathRule := false
 	for _, pr := range p.PathRules {
 		if !matchGlob(pr.Glob, normPath) {
 			continue
 		}
-		matchedAnyPathRule = true
+		if pr.Deny {
+			return EffectiveRule{}, fmt.Errorf("policy deny: path %q is denied by path_rule %q", normPath, pr.Glob)
+		}
 		if pr.Protected {
 			protected = true
 		}
+		if pr.RequireReview {
+			applyReviewGate(pr.AllowActors, pr.AllowDeclaredReasons)
+		}
+		applyCap(pr.MaxDiffLines, pr.MaxAddedLines, pr.MaxRemovedLines)
 		if pr.RiskClass != "" {
 			addClass(pr.RiskClass)
 		}
@@ -318,10 +475,6 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 			HumanOnly: true,
 			Protected: true,
 		}, nil
-	}
-
-	if defaultDeny && !matchedAnyPathRule {
-		return EffectiveRule{}, fmt.Errorf("default-deny policy: path %q matches no path_rule (proposer risk_class %q cannot grant access)", normPath, declared)
 	}
 
 	if declared != "" {
@@ -342,13 +495,8 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 		}
 	}
 
-	if len(matchedClasses) == 0 {
-		return EffectiveRule{}, fmt.Errorf("proposal has no risk_class and no matching path_rule for %q", normPath)
-	}
-
-	// Merge component-wise across matched classes; fall back to MaxDiffLinesDefault
-	// ONLY when none of the matched classes specifies an explicit max_diff_lines.
-	merged := EffectiveRule{}
+	// Merge component-wise across matched classes; unmatched paths default to
+	// open direct-apply within default caps (blocklist-first).
 	primaryClass := ""
 	primaryMaxDiff := 0
 	primaryHumanOnly := false
@@ -361,15 +509,10 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 
 		// Merge component-wise (strictest value on every dimension).
 		merged.HumanOnly = merged.HumanOnly || rule.HumanOnly
-		if rule.MaxDiffLines > 0 && (merged.MaxDiffLines == 0 || rule.MaxDiffLines < merged.MaxDiffLines) {
-			merged.MaxDiffLines = rule.MaxDiffLines
+		if rule.RequireReview {
+			applyReviewGate(rule.AllowActors, rule.AllowDeclaredReasons)
 		}
-		if rule.MaxAddedLines > 0 && (merged.MaxAddedLines == 0 || rule.MaxAddedLines < merged.MaxAddedLines) {
-			merged.MaxAddedLines = rule.MaxAddedLines
-		}
-		if rule.MaxRemovedLines > 0 && (merged.MaxRemovedLines == 0 || rule.MaxRemovedLines < merged.MaxRemovedLines) {
-			merged.MaxRemovedLines = rule.MaxRemovedLines
-		}
+		applyCap(rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines)
 
 		stricterLimit := rule.MaxDiffLines > 0 && (primaryMaxDiff == 0 || rule.MaxDiffLines < primaryMaxDiff)
 		if primaryClass == "" || (rule.HumanOnly && !primaryHumanOnly) || (rule.HumanOnly == primaryHumanOnly && stricterLimit) {
@@ -382,10 +525,13 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 	if merged.MaxDiffLines == 0 {
 		merged.MaxDiffLines = p.MaxDiffLinesDefault
 	}
+	if merged.MaxRemovedLines == 0 && p.MaxRemovedLinesDefault > 0 {
+		merged.MaxRemovedLines = p.MaxRemovedLinesDefault
+	}
 	merged.RiskClass = primaryClass
-	// #103: On guardian (default-deny) roots, file deletions are hard-blocked
-	// as human-only in code unless the policy file explicitly sets allow_guardian_delete: true.
-	if defaultDeny && ck == "delete" && !p.AllowGuardianDelete {
+	// #103: On guardian roots, file deletions are hard-blocked as human-only in
+	// code unless the policy file explicitly sets allow_guardian_delete: true.
+	if guardianRoot && ck == "delete" && !p.AllowGuardianDelete {
 		merged.HumanOnly = true
 		if merged.RiskClass == "" {
 			merged.RiskClass = "delete"

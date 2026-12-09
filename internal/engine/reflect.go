@@ -168,6 +168,17 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 		}
 	}
 
+	if want("direct_applies") {
+		directs, err := e.buildDirectAppliesReport(ctx, req.Scope, req.Since)
+		if err != nil {
+			recordSectionErr("direct_applies", err)
+		} else {
+			resp.DirectApplies = directs
+			ensureMeta()
+			resp.Meta["direct_applies_total"] = len(directs)
+		}
+	}
+
 	if want("unenriched_targets") {
 		unenriched, total, truncated, err := e.findUnenrichedTargets(ctx, req.Scope)
 		if err != nil {

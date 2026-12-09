@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -657,7 +658,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// reflect (+ subcommands: propose, feedback, dismiss)
 	// -----------------------------------------------------------------------
-	var refScope, refActor string
+	var refScope, refSince, refActor string
 	var refTasks []string
 	reflectCmd := &cobra.Command{
 		Use:   "reflect",
@@ -676,6 +677,7 @@ func NewRootCmd() *cobra.Command {
 			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
 				Mode:  "diagnose",
 				Scope: refScope,
+				Since: refSince,
 				Tasks: refTasks,
 				Actor: actor,
 			})
@@ -686,7 +688,8 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	reflectCmd.Flags().StringVar(&refScope, "scope", "", "Scope prefix filter")
-	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies")
+	reflectCmd.Flags().StringVar(&refSince, "since", "", "Optional RFC3339 lower-bound timestamp for direct_applies / shared_signals")
+	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, direct_applies, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies")
 	reflectCmd.Flags().StringVar(&refActor, "actor", "", "Caller identity (defaults to $SIDERA_ACTOR or cli)")
 
 	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode, propActor string
@@ -952,6 +955,81 @@ func NewRootCmd() *cobra.Command {
 	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution or revert note")
 	resolveCmd.Flags().StringVar(&resActor, "actor", "", "Resolver identity (required unless $SIDERA_ACTOR is set)")
 	rootCmd.AddCommand(resolveCmd)
+
+	// -----------------------------------------------------------------------
+	// write — unified single-call document add/update (#210)
+	// -----------------------------------------------------------------------
+	var docWrRootID, docWrTarget, docWrContent, docWrContentFile, docWrSummary, docWrRationale, docWrBaseSHA, docWrReason, docWrActor string
+	var docWrDryRun bool
+	writeCmd := &cobra.Command{
+		Use:   "write",
+		Short: "Add or update a document under a writable root (derives diff and policy automatically)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if docWrContent != "" && docWrContentFile != "" {
+				return fmt.Errorf("%w: specify either --content or --content-file, not both", memory.ErrInvalidInput)
+			}
+			body := docWrContent
+			if docWrContentFile != "" {
+				if docWrContentFile == "-" {
+					b, err := io.ReadAll(cmd.InOrStdin())
+					if err != nil {
+						return fmt.Errorf("read stdin: %w", err)
+					}
+					body = string(b)
+				} else {
+					b, err := os.ReadFile(docWrContentFile)
+					if err != nil {
+						return fmt.Errorf("read --content-file %q: %w", docWrContentFile, err)
+					}
+					body = string(b)
+				}
+			}
+
+			var eng *engine.CoreEngine
+			var cfg config.Config
+			var err error
+			if docWrDryRun {
+				eng, cfg, err = openEngineReadOnly(cmd.Context())
+			} else {
+				eng, cfg, err = openEngine(cmd.Context())
+			}
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			actor, err := resolveCLIActorChecked(cfg, docWrActor, "cli", false)
+			if err != nil {
+				return err
+			}
+			resp, err := eng.Write(cmd.Context(), memory.WriteRequest{
+				Actor:      actor,
+				RootID:     docWrRootID,
+				TargetPath: docWrTarget,
+				Content:    body,
+				Summary:    docWrSummary,
+				Rationale:  docWrRationale,
+				BaseSHA:    docWrBaseSHA,
+				Reason:     docWrReason,
+				DryRun:     docWrDryRun,
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	writeCmd.Flags().StringVar(&docWrRootID, "root-id", "", "Target root_id (optional if --target uses root_id:rel_path or one writable root exists)")
+	writeCmd.Flags().StringVar(&docWrTarget, "target", "", "Target path relative to root (or 'root_id:rel_path') (required)")
+	writeCmd.Flags().StringVar(&docWrContent, "content", "", "Full new file content (mutually exclusive with --content-file)")
+	writeCmd.Flags().StringVar(&docWrContentFile, "content-file", "", "Path to file containing full new content (or '-' for stdin)")
+	writeCmd.Flags().StringVar(&docWrSummary, "summary", "", "One-line summary of the change (required)")
+	writeCmd.Flags().StringVar(&docWrRationale, "rationale", "", "Optional longer rationale")
+	writeCmd.Flags().StringVar(&docWrBaseSHA, "base-sha", "", "SHA-256 of existing file bytes read before editing (omit for new files)")
+	writeCmd.Flags().StringVar(&docWrReason, "reason", "", "Optional declared reason for review-gated paths: human_approved or high_confidence")
+	writeCmd.Flags().StringVar(&docWrActor, "actor", "", "Caller identity (defaults to $SIDERA_ACTOR or cli)")
+	writeCmd.Flags().BoolVar(&docWrDryRun, "dry-run", false, "Preview policy/lint/base outcome without writing disk, store, or SQLite")
+	rootCmd.AddCommand(writeCmd)
 
 	// -----------------------------------------------------------------------
 	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))

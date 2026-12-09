@@ -39,6 +39,12 @@ type Engine interface {
 	// Also supports one-step rollback via decision="revert" using pre-write snapshots.
 	Resolve(ctx context.Context, req ResolveRequest) (ResolveResponse, error)
 
+	// Write is the unified single-call document add/update path (#210): derives
+	// diff and change_kind automatically, evaluates the root's policy, and either
+	// applies immediately (with snapshot, per-target cross-machine lock, and
+	// audit trail), queues a pending proposal, or refuses before mutating.
+	Write(ctx context.Context, req WriteRequest) (WriteResponse, error)
+
 	// Close releases underlying database resources.
 	Close() error
 }
