@@ -360,3 +360,168 @@ func TestArchReview_HTTPPrivilegeBindingToAdminToken(t *testing.T) {
 		t.Fatalf("expected 200 for admin-token on privileged discover remove_curation, got %d", rAdminDisc.StatusCode)
 	}
 }
+
+func TestArchRereview_P1_3_HTTPWriteCredentialBinding(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "skills"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "rules"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "policy.yaml"), []byte(`max_diff_lines_default: 200
+path_rules:
+  - glob: "docs/**"
+    require_review: true
+    allow_actors: ["docs-bot"]
+    allow_declared_reasons: ["human_approved"]
+  - glob: "rules/**"
+    protected: true
+`), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "http-write-auth.db")
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "ws", Path: wsDir, AccessMode: "read_write", DefaultRole: "knowledge",
+		PromotionPolicy: "guardian", PolicyFile: "policy.yaml",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	h := httpapi.NewHandler(eng, httpapi.Options{
+		AuthToken:   "shared-worker-token",
+		WorkerActor: "shared-worker",
+		AdminToken:  "admin-token",
+		AdminActor:  "guardian-agent",
+		Principals: map[string]httpapi.Principal{
+			"docs-bot-token": {Actor: "docs-bot", IsAdmin: false, IsHuman: false},
+			"alice-token":    {Actor: "alice-op", IsAdmin: true, IsHuman: true},
+		},
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	post := func(path, token string, body any) *http.Response {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		return r
+	}
+
+	// 1. Shared worker token CANNOT spoof a permitted actor ("docs-bot") on /v1/write.
+	rSpoof := post("/v1/write", "shared-worker-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "docs/spoof.md", Content: "# Spoof\n", Summary: "spoof", Actor: "docs-bot",
+	})
+	rSpoof.Body.Close()
+	if rSpoof.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when shared worker spoofs docs-bot, got %d", rSpoof.StatusCode)
+	}
+
+	// 2. Shared worker token CANNOT self-declare reason="human_approved" to bypass review.
+	rHumanClaim := post("/v1/write", "shared-worker-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "docs/claim.md", Content: "# Claim\n", Summary: "claim", Reason: "human_approved",
+	})
+	rHumanClaim.Body.Close()
+	if rHumanClaim.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when non-human credential claims human_approved, got %d", rHumanClaim.StatusCode)
+	}
+
+	// 3. Shared worker token with no actor is bound to "shared-worker" -> waits_for_approval on docs/**!
+	rWorkerQueue := post("/v1/write", "shared-worker-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "docs/worker.md", Content: "# Worker\n", Summary: "worker doc",
+	})
+	var workerResp memory.WriteResponse
+	_ = json.NewDecoder(rWorkerQueue.Body).Decode(&workerResp)
+	rWorkerQueue.Body.Close()
+	if rWorkerQueue.StatusCode != http.StatusOK || workerResp.Outcome != "waits_for_approval" {
+		t.Fatalf("expected shared worker to queue docs/** write, got status=%d resp=%+v", rWorkerQueue.StatusCode, workerResp)
+	}
+	// Verify attribution is bound to "shared-worker".
+	cat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	if err != nil || len(cat.Proposals) != 1 || cat.Proposals[0].CreatedBy != "shared-worker" {
+		t.Fatalf("expected proposal attributed to shared-worker, got err=%v props=%+v", err, cat.Proposals)
+	}
+
+	// 4. Permitted-actor credential ("docs-bot-token") direct-applies docs/** via allow_actors!
+	rBotApply := post("/v1/write", "docs-bot-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "docs/bot.md", Content: "# Bot\nhello\n", Summary: "bot direct apply",
+	})
+	var botResp memory.WriteResponse
+	_ = json.NewDecoder(rBotApply.Body).Decode(&botResp)
+	rBotApply.Body.Close()
+	if rBotApply.StatusCode != http.StatusOK || botResp.Outcome != "applied" || botResp.Case != "actor_allowed" {
+		t.Fatalf("expected docs-bot credential to direct-apply via allow_actors, got status=%d resp=%+v", rBotApply.StatusCode, botResp)
+	}
+	// Permitted-actor credential STILL cannot claim human_approved or spoof another actor.
+	rBotHuman := post("/v1/write", "docs-bot-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "docs/bot2.md", Content: "# Bot2\n", Summary: "bad claim", Reason: "human_approved",
+	})
+	rBotHuman.Body.Close()
+	if rBotHuman.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when non-human docs-bot claims human_approved, got %d", rBotHuman.StatusCode)
+	}
+
+	// 5. Authenticated human credential ("alice-token") IS permitted to use reason="human_approved"
+	//    on docs/** (direct apply attributed to alice-op), while protected rules/** still queues
+	//    for explicit human /v1/resolve --allow-protected.
+	rHumanDirect := post("/v1/write", "alice-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "docs/human-approved.md", Content: "# Human\napproved\n",
+		Summary: "human approved doc", Reason: "human_approved",
+	})
+	var humanDirectResp memory.WriteResponse
+	_ = json.NewDecoder(rHumanDirect.Body).Decode(&humanDirectResp)
+	rHumanDirect.Body.Close()
+	if rHumanDirect.StatusCode != http.StatusOK || humanDirectResp.Outcome != "applied" || humanDirectResp.Case != "human_approved" {
+		t.Fatalf("expected human credential to direct-apply with human_approved, got status=%d resp=%+v", rHumanDirect.StatusCode, humanDirectResp)
+	}
+
+	// Protected path queues waits_for_human; non-human guardian admin token CANNOT approve allow_protected,
+	// while human alice-token CAN approve allow_protected on /v1/resolve!
+	rProtQueue := post("/v1/write", "shared-worker-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "rules/core.md", Content: "# Core Rule\nbe safe\n", Summary: "add core rule",
+	})
+	var protResp memory.WriteResponse
+	_ = json.NewDecoder(rProtQueue.Body).Decode(&protResp)
+	rProtQueue.Body.Close()
+	if rProtQueue.StatusCode != http.StatusOK || protResp.Outcome != "waits_for_human" {
+		t.Fatalf("expected protected rule to wait for human, got status=%d resp=%+v", rProtQueue.StatusCode, protResp)
+	}
+	catProt, _ := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals", Status: "pending"})
+	var protProp memory.Proposal
+	for _, p := range catProt.Proposals {
+		if p.ProposalID == protResp.ProposalID {
+			protProp = p
+		}
+	}
+	// Non-human admin token (bound to guardian-agent) cannot spoof alice-op or approve protected.
+	rAdminSpoof := post("/v1/resolve", "admin-token", memory.ResolveRequest{
+		ProposalID: protProp.ProposalID, Decision: "approve", ApplyWrite: true, AllowProtected: true,
+		ExpectedPatchRev: protProp.PatchRev, ExpectedPatchSHA: protProp.PatchSHA, Actor: "alice-op",
+	})
+	rAdminSpoof.Body.Close()
+	if rAdminSpoof.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when guardian-agent admin token spoofs alice-op on /v1/resolve, got %d", rAdminSpoof.StatusCode)
+	}
+	// Human credential (alice-token) approves protected path cleanly.
+	rHumanResolve := post("/v1/resolve", "alice-token", memory.ResolveRequest{
+		ProposalID: protProp.ProposalID, Decision: "approve", ApplyWrite: true, AllowProtected: true,
+		ExpectedPatchRev: protProp.PatchRev, ExpectedPatchSHA: protProp.PatchSHA,
+	})
+	var resOut memory.ResolveResponse
+	_ = json.NewDecoder(rHumanResolve.Body).Decode(&resOut)
+	rHumanResolve.Body.Close()
+	if rHumanResolve.StatusCode != http.StatusOK || resOut.Status != "applied" {
+		t.Fatalf("expected human credential to approve protected rule, got status=%d resp=%+v", rHumanResolve.StatusCode, resOut)
+	}
+}

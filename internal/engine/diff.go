@@ -803,6 +803,13 @@ func GenerateUnifiedDiff(relPath string, oldBytes, newBytes []byte, oldExisted b
 	for pref < len(oldLines) && pref < len(newLines) && oldLines[pref] == newLines[pref] {
 		pref++
 	}
+	// If the only difference is adding or removing a trailing newline on the
+	// final line, keep that final line inside the changed region so the hunk
+	// emits -/+ lines with the corresponding `\ No newline at end of file` marker
+	// (Arch P2 #1).
+	if pref == len(oldLines) && pref == len(newLines) && oldNoNL != newNoNL && len(oldLines) > 0 {
+		pref--
+	}
 	oldEnd := len(oldLines)
 	newEnd := len(newLines)
 	for oldEnd > pref && newEnd > pref && oldLines[oldEnd-1] == newLines[newEnd-1] {

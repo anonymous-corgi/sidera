@@ -228,7 +228,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// serve
 	// -----------------------------------------------------------------------
-	var listenOverride string
+	var listenOverride, serveWorkerActor, serveAdminActor string
 	serveCmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run Sidera HTTP REST API daemon (for n8n, webhooks, and external tools)",
@@ -248,18 +248,30 @@ func NewRootCmd() *cobra.Command {
 			}
 			authToken := os.Getenv(cfg.Server.AuthTokenEnv)
 			adminToken := os.Getenv(cfg.Server.AdminTokenEnv)
+			workerActor := strings.TrimSpace(serveWorkerActor)
+			if workerActor == "" {
+				workerActor = strings.TrimSpace(os.Getenv("SIDERA_HTTP_WORKER_ACTOR"))
+			}
+			adminActor := strings.TrimSpace(serveAdminActor)
+			if adminActor == "" {
+				adminActor = strings.TrimSpace(os.Getenv("SIDERA_HTTP_ADMIN_ACTOR"))
+			}
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Sidera HTTP server listening on %s\n", listen)
 			return httpapi.Serve(ctx, eng, httpapi.Options{
 				ListenAddr:   listen,
 				AuthToken:    authToken,
+				WorkerActor:  workerActor,
 				AdminToken:   adminToken,
+				AdminActor:   adminActor,
 				Version:      Version,
 				IsHumanActor: cfg.IsHumanActor,
 			})
 		},
 	}
 	serveCmd.Flags().StringVar(&listenOverride, "listen", "", "Override HTTP listen address (e.g. 127.0.0.1:8765)")
+	serveCmd.Flags().StringVar(&serveWorkerActor, "worker-actor", "", "Bind AuthToken requests on /v1/write to this actor principal (defaults to $SIDERA_HTTP_WORKER_ACTOR or http)")
+	serveCmd.Flags().StringVar(&serveAdminActor, "admin-actor", "", "Bind AdminToken requests to this actor principal (defaults to $SIDERA_HTTP_ADMIN_ACTOR)")
 	rootCmd.AddCommand(serveCmd)
 
 	// -----------------------------------------------------------------------

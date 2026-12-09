@@ -31,6 +31,11 @@ type CoreEngine struct {
 	// invoked after flushPendingRootAdoptions finishes disk I/O and before it
 	// acknowledges completed transition IDs in SQLite (Arch P2 #2 concurrency test).
 	testHookAfterAdoptionFlushIO func()
+
+	// testHookBeforeDirectApplyWrite is an optional package-internal test hook
+	// invoked after directApplyWrite writes the snapshot mirror and before the
+	// final pre-mutation destination/base-state revalidation (Arch P1 #1 test).
+	testHookBeforeDirectApplyWrite func()
 }
 
 var _ memory.Engine = (*CoreEngine)(nil)

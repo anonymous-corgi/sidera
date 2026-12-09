@@ -63,7 +63,7 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		if e.handles == nil || e.handles.RW == nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden)
 		}
-		unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+		unlock, err := e.acquireDBLock(ctx)
 		if err != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire resolve lock: %v", memory.ErrConflict, err)
 		}
@@ -890,47 +890,14 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		}
 	}
 
-	// TOCTOU symlink + exclusion re-check right before writing/deleting disk.
-	reConfined, reResolvedRel, reHasSymlink, reErr := confinedPathWithRel(root.AbsPath, relPath, true)
-	if reErr != nil {
-		if mirrorPath != "" {
-			_ = os.Remove(mirrorPath)
-		}
-		return "", reErr
-	}
-	if reConfined != confined {
-		if mirrorPath != "" {
-			_ = os.Remove(mirrorPath)
-		}
-		return "", fmt.Errorf("%w: refusing write: target path %q resolved differently before write (%q -> %q)", memory.ErrForbidden, relPath, confined, reConfined)
-	}
+	// TOCTOU symlink + exclusion + base-state re-check right before writing/deleting disk,
+	// shared identically with direct apply (#33, Arch P1 #1).
 	blockPolicy := !isHuman || !allowProtected
-	if xerr := e.checkRootWriteExclusion(root, relPath, reResolvedRel, reConfined, reHasSymlink, blockPolicy, root.PromotionPolicy == "guardian"); xerr != nil {
+	if verr := e.revalidateTargetBeforeMutation(root, relPath, confined, existed, preSHA, blockPolicy, root.PromotionPolicy == "guardian"); verr != nil {
 		if mirrorPath != "" {
 			_ = os.Remove(mirrorPath)
 		}
-		return "", fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
-	}
-
-	// #33: Re-check target file right before mutating disk so a concurrent external
-	// edit (or accidental second writer) triggers needs_rebase instead of silent overwrite.
-	latestBytes, lrerr := os.ReadFile(confined)
-	latestExisted := lrerr == nil
-	if lrerr != nil && !errors.Is(lrerr, os.ErrNotExist) {
-		if mirrorPath != "" {
-			_ = os.Remove(mirrorPath)
-		}
-		return "", fmt.Errorf("re-read target file before write: %w", lrerr)
-	}
-	latestSHA := ""
-	if latestExisted {
-		latestSHA = sha256Hex(latestBytes)
-	}
-	if latestExisted != existed || latestSHA != preSHA {
-		if mirrorPath != "" {
-			_ = os.Remove(mirrorPath)
-		}
-		return "", fmt.Errorf("%w: %w: target file %q changed before write (expected pre_sha=%q, found %q)", memory.ErrConflict, ErrNeedsRebase, relPath, preSHA, latestSHA)
+		return "", verr
 	}
 
 	// 2. Apply filesystem change atomically (preserving existing file mode).
@@ -1552,7 +1519,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		if e.handles == nil || e.handles.RW == nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden)
 		}
-		unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+		unlock, lerr := e.acquireDBLock(ctx)
 		if lerr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire revert lock: %v", memory.ErrConflict, lerr)
 		}

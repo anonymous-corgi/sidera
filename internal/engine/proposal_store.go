@@ -367,18 +367,141 @@ func (e *CoreEngine) countProposalsUnderDir(ctx context.Context, propDir string)
 	return count
 }
 
+const (
+	proposalStoreMarkerFile = ".sidera-store.json"
+	proposalStoreIDMetaKey  = "proposal_store_id"
+)
+
+type proposalStoreMarker struct {
+	Schema    int    `json:"schema"`
+	StoreID   string `json:"store_id"`
+	CreatedAt string `json:"created_at"`
+}
+
+func readProposalStoreMarker(baseDir string) (proposalStoreMarker, bool, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		return proposalStoreMarker{}, false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(baseDir, proposalStoreMarkerFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return proposalStoreMarker{}, false, nil
+		}
+		return proposalStoreMarker{}, false, err
+	}
+	var m proposalStoreMarker
+	if err := json.Unmarshal(raw, &m); err != nil || strings.TrimSpace(m.StoreID) == "" {
+		return proposalStoreMarker{}, false, fmt.Errorf("malformed %s in %q", proposalStoreMarkerFile, baseDir)
+	}
+	return m, true, nil
+}
+
+func (e *CoreEngine) loadRecordedStoreID(ctx context.Context, baseDir string) string {
+	if e.handles == nil || e.handles.RO == nil || strings.TrimSpace(baseDir) == "" {
+		return ""
+	}
+	var raw string
+	if err := e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, proposalStoreIDMetaKey).Scan(&raw); err != nil {
+		return ""
+	}
+	var m map[string]string
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return ""
+	}
+	return strings.TrimSpace(m[filepath.Clean(baseDir)])
+}
+
+func (e *CoreEngine) recordStoreID(ctx context.Context, baseDir, storeID string) {
+	if e.handles == nil || e.handles.RW == nil || strings.TrimSpace(baseDir) == "" || strings.TrimSpace(storeID) == "" {
+		return
+	}
+	cleanBase := filepath.Clean(baseDir)
+	m := make(map[string]string)
+	var raw string
+	if err := e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, proposalStoreIDMetaKey).Scan(&raw); err == nil {
+		_ = json.Unmarshal([]byte(raw), &m)
+	}
+	if m[cleanBase] == storeID {
+		return
+	}
+	m[cleanBase] = storeID
+	data, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	_, _ = e.handles.RW.ExecContext(ctx, `
+		INSERT INTO sidera_meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		proposalStoreIDMetaKey, string(data),
+	)
+}
+
+// ensureProposalStoreMarker ensures <baseDir>/.sidera-store.json exists on an
+// initialized store and records its store_id in local sidera_meta so future
+// outage and root-adoption checks can require positive store identity proof
+// (Arch P2 #3).
+func (e *CoreEngine) ensureProposalStoreMarker(ctx context.Context, baseDir string) {
+	if strings.TrimSpace(baseDir) == "" {
+		return
+	}
+	if m, ok, err := readProposalStoreMarker(baseDir); err == nil && ok {
+		e.recordStoreID(ctx, baseDir, m.StoreID)
+		return
+	}
+	if err := fsutil.EnsureDir(baseDir, 0o755); err != nil {
+		return
+	}
+	m := proposalStoreMarker{
+		Schema:    1,
+		StoreID:   e.newID("store"),
+		CreatedAt: e.nowRFC3339(),
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return
+	}
+	markerPath := filepath.Join(baseDir, proposalStoreMarkerFile)
+	f, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if existing, ok, rerr := readProposalStoreMarker(baseDir); rerr == nil && ok {
+				e.recordStoreID(ctx, baseDir, existing.StoreID)
+			}
+		}
+		return
+	}
+	_, werr := f.Write(append(data, '\n'))
+	cerr := f.Close()
+	if werr == nil && cerr == nil {
+		e.recordStoreID(ctx, baseDir, m.StoreID)
+	} else {
+		_ = os.Remove(markerPath)
+	}
+}
+
 // checkProposalStoreAvailable enforces the unified store-availability rule
-// (#208, Arch P2 #1): when proposals/ does not exist on disk and local SQLite
-// tracks >=1 proposal whose source_file lies under proposals/, treat the store
-// as unavailable (offline or empty unmounted mountpoint).
+// (#208, Arch P2 #1 & #3): when proposals/ does not exist on disk and local
+// SQLite tracks >=1 proposal (or previously observed a store_id for this base),
+// OR when the store marker identity mismatches a previously observed store_id,
+// treat the store as unavailable (offline or empty unmounted mountpoint).
 func (e *CoreEngine) checkProposalStoreAvailable(ctx context.Context, propDir string) error {
 	if strings.TrimSpace(propDir) == "" {
 		return nil
 	}
+	baseDir := filepath.Dir(filepath.Clean(propDir))
+	expectedID := e.loadRecordedStoreID(ctx, baseDir)
+
 	fi, err := os.Stat(propDir)
 	if err == nil {
 		if !fi.IsDir() {
 			return fmt.Errorf("%w: proposal_store %q is not a directory", memory.ErrConflict, propDir)
+		}
+		if expectedID != "" {
+			if m, ok, merr := readProposalStoreMarker(baseDir); merr != nil {
+				return fmt.Errorf("%w: proposal_store unavailable: %v", memory.ErrConflict, merr)
+			} else if ok && m.StoreID != expectedID {
+				return fmt.Errorf("%w: proposal_store identity mismatch at %q (expected store_id %q, found %q)", memory.ErrConflict, baseDir, expectedID, m.StoreID)
+			}
 		}
 		return nil
 	}
@@ -388,13 +511,18 @@ func (e *CoreEngine) checkProposalStoreAvailable(ctx context.Context, propDir st
 	if tracked := e.countProposalsUnderDir(ctx, propDir); tracked > 0 {
 		return fmt.Errorf("%w: proposal_store unavailable: directory %q is missing while local DB tracks %d proposal(s) from it (remount the store, or recreate an empty %q directory if the store was intentionally cleared)", memory.ErrConflict, propDir, tracked, propDir)
 	}
+	if expectedID != "" {
+		if m, ok, _ := readProposalStoreMarker(baseDir); !ok || m.StoreID != expectedID {
+			return fmt.Errorf("%w: proposal_store unavailable: directory %q and store marker %q are missing for previously observed store %q (remount the store)", memory.ErrConflict, propDir, proposalStoreMarkerFile, expectedID)
+		}
+	}
 	return nil
 }
 
 // writeProposalMarkdown writes/updates proposals/<id>.md atomically when proposal_store is configured,
 // enforcing CAS against higher disk patch_rev or higher monotonic status rank (#32).
 func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
-	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
+	base, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return "", err
 	}
@@ -404,6 +532,7 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 	if err := fsutil.EnsureDir(propDir, 0o755); err != nil {
 		return "", fmt.Errorf("create proposals dir: %w", err)
 	}
+	e.ensureProposalStoreMarker(context.Background(), base)
 
 	dest := filepath.Join(propDir, sanitizeFilePart(p.ProposalID)+".md")
 	localRev := max(p.PatchRev, 1)
@@ -737,9 +866,10 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 		return 0, nil
 	}
 
-	// #208 & Arch P2 #1: Require positive proof that the expected store is mounted.
-	// An empty directory at baseDir (missing proposals/) must NEVER acknowledge
-	// pending adoptions when proposals were tracked or migrated.
+	// #208 & Arch P2 #1/#3: Require positive proof that the expected shared store
+	// is actually mounted and readable BEFORE acknowledging ANY root adoption —
+	// even on a host with zero locally cached proposals! An empty directory at
+	// baseDir (missing both .sidera-store.json and proposals/) must NEVER ack.
 	fi, statErr := os.Stat(base)
 	if statErr != nil || !fi.IsDir() {
 		for _, entry := range pending {
@@ -753,8 +883,33 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 		}
 		return 0, warnings
 	}
+	marker, markerOK, markerErr := readProposalStoreMarker(base)
+	if markerErr != nil {
+		for _, entry := range pending {
+			warnings = append(warnings, fmt.Sprintf("pending root adoption publication (%s -> %s): %v; will retry when store is reachable", entry.OldID, entry.NewID, markerErr))
+		}
+		return 0, warnings
+	}
+	expectedStoreID := e.loadRecordedStoreID(ctx, base)
+	if expectedStoreID != "" && (!markerOK || marker.StoreID != expectedStoreID) {
+		for _, entry := range pending {
+			warnings = append(warnings, fmt.Sprintf("pending root adoption publication (%s -> %s): expected store identity %q not present at %q; will retry when store is remounted", entry.OldID, entry.NewID, expectedStoreID, base))
+		}
+		return 0, warnings
+	}
 	propDirFI, propDirErr := os.Stat(propDir)
 	propDirReady := propDirErr == nil && propDirFI.IsDir()
+	if !propDirReady && !markerOK {
+		for _, entry := range pending {
+			warnings = append(warnings, fmt.Sprintf("pending root adoption publication (%s -> %s): proposal_store %q has no %s marker or proposals/ directory (possible unmounted mountpoint); will retry when store is reachable", entry.OldID, entry.NewID, base, proposalStoreMarkerFile))
+		}
+		return 0, warnings
+	}
+	if markerOK {
+		e.recordStoreID(ctx, base, marker.StoreID)
+	} else if propDirReady {
+		e.ensureProposalStoreMarker(ctx, base)
+	}
 
 	fallbackNow := e.nowRFC3339()
 	completedKeys := make(map[string]bool)
@@ -947,7 +1102,7 @@ func snapshotMirrorFileName(proposalID string, patchRev int) string {
 }
 
 func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) {
-	_, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	base, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
 		return "", err
 	}
@@ -957,6 +1112,7 @@ func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) 
 	if err := fsutil.EnsureDir(snapDir, 0o755); err != nil {
 		return "", fmt.Errorf("create snapshots dir: %w", err)
 	}
+	e.ensureProposalStoreMarker(context.Background(), base)
 	// #107: Key snapshot mirrors by both proposal_id and patch_rev so SUPERSEDE
 	// revisions never collide on an older leftover mirror.
 	dest := filepath.Join(snapDir, snapshotMirrorFileName(snap.ProposalID, snap.PatchRev))
@@ -1608,7 +1764,7 @@ func (e *CoreEngine) loadProposalSyncCache(ctx context.Context, propDir string) 
 // completely (eliminating SQLITE_BUSY under 50-session concurrency).
 func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir string) (proposalSyncReport, error) {
 	rep := proposalSyncReport{}
-	_, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
+	baseDir, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
 	if err != nil {
 		return rep, err
 	}
@@ -1650,6 +1806,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 
 	if entries, rerr := os.ReadDir(propDir); rerr == nil {
 		propDirScanned = true
+		e.ensureProposalStoreMarker(ctx, baseDir)
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {

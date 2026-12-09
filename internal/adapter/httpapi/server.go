@@ -19,12 +19,24 @@ import (
 
 const maxRequestBodyBytes = 4 * 1024 * 1024
 
+// Principal binds an authenticated HTTP Bearer credential to an actor identity
+// and privilege tier so write permissions and attribution derive from the
+// credential rather than caller-supplied JSON fields (Arch P1 #3).
+type Principal struct {
+	Actor   string // Verified actor identity bound to this credential (empty defaults to "http")
+	IsAdmin bool   // Permits /v1/resolve and privileged /v1/discover & /v1/reflect operations
+	IsHuman bool   // Marks a separately authenticated human credential (required for human_approved write authority)
+}
+
 // Options configures the thin HTTP REST adapter.
 type Options struct {
-	ListenAddr string
-	AuthToken  string // Required if binding to a non-loopback address; protects /v1/*
-	AdminToken string // Optional separate admin token required for /v1/resolve and privileged mutations
-	Version    string
+	ListenAddr  string
+	AuthToken   string               // Required if binding to a non-loopback address (unless Principals is set); protects /v1/*
+	WorkerActor string               // Optional actor identity bound to AuthToken for /v1/write (defaults to "http")
+	AdminToken  string               // Optional separate admin token required for /v1/resolve and privileged mutations
+	AdminActor  string               // Optional actor identity bound to AdminToken (sets IsHuman when matching IsHumanActor)
+	Principals  map[string]Principal // Optional per-token principal bindings (worker, permitted-actor, or human credentials)
+	Version     string
 	// IsHumanActor reports whether a per-call actor matches configured
 	// governance.human_actors. When nil and eng is *engine.CoreEngine,
 	// NewHandler falls back to eng.IsHumanActor automatically.
@@ -45,6 +57,17 @@ func ValidateListenAuth(listenAddr, authToken string) error {
 		return fmt.Errorf("refusing to bind non-loopback address %q without an HTTP auth token (set SIDERA_HTTP_TOKEN)", listenAddr)
 	}
 	return nil
+}
+
+func validateOptionsAuth(opts Options) error {
+	if len(opts.Principals) > 0 {
+		for tok := range opts.Principals {
+			if strings.TrimSpace(tok) != "" {
+				return ValidateListenAuth(opts.ListenAddr, tok)
+			}
+		}
+	}
+	return ValidateListenAuth(opts.ListenAddr, opts.AuthToken)
 }
 
 func isLoopbackHost(host string) bool {
@@ -68,16 +91,19 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 			isHumanFn = ce.IsHumanActor
 		}
 	}
-	rejectWorkerHumanActor := func(isAdmin bool, actor string) error {
-		if isAdmin {
-			return nil
-		}
+	isHumanName := func(actor string) bool {
 		a := strings.TrimSpace(actor)
 		if a == "" {
+			return false
+		}
+		return strings.EqualFold(a, "human") || (isHumanFn != nil && isHumanFn(a))
+	}
+	rejectWorkerHumanActor := func(p Principal, actor string) error {
+		if p.IsAdmin || p.IsHuman {
 			return nil
 		}
-		if strings.EqualFold(a, "human") || (isHumanFn != nil && isHumanFn(a)) {
-			return fmt.Errorf("%w: worker HTTP token cannot impersonate a human operator identity; authenticate with AdminToken for human/admin operations", memory.ErrForbidden)
+		if isHumanName(actor) {
+			return fmt.Errorf("%w: worker HTTP token cannot impersonate a human operator identity; authenticate with AdminToken or a human credential", memory.ErrForbidden)
 		}
 		return nil
 	}
@@ -91,52 +117,62 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 		})
 	})
 
-	mountVerb(mux, "POST /v1/catalog", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, _ bool, req memory.CatalogRequest) (memory.CatalogResponse, error) {
+	mountVerb(mux, "POST /v1/catalog", opts, isHumanFn, false, func(ctx context.Context, _ Principal, req memory.CatalogRequest) (memory.CatalogResponse, error) {
 		return eng.Catalog(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/recall", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.RecallRequest) (memory.RecallResponse, error) {
-		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+	mountVerb(mux, "POST /v1/recall", opts, isHumanFn, false, func(ctx context.Context, p Principal, req memory.RecallRequest) (memory.RecallResponse, error) {
+		if err := rejectWorkerHumanActor(p, req.Actor); err != nil {
 			return memory.RecallResponse{}, err
 		}
 		if strings.TrimSpace(req.Actor) == "" {
-			req.Actor = "http"
+			req.Actor = defaultPrincipalActor(p)
 		}
 		return eng.Recall(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/record", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.RecordRequest) (memory.RecordResponse, error) {
-		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+	mountVerb(mux, "POST /v1/record", opts, isHumanFn, false, func(ctx context.Context, p Principal, req memory.RecordRequest) (memory.RecordResponse, error) {
+		if err := rejectWorkerHumanActor(p, req.Actor); err != nil {
 			return memory.RecordResponse{}, err
 		}
 		for _, item := range req.Batch {
-			if err := rejectWorkerHumanActor(isAdmin, item.Actor); err != nil {
+			if err := rejectWorkerHumanActor(p, item.Actor); err != nil {
 				return memory.RecordResponse{}, err
 			}
 		}
 		if strings.TrimSpace(req.Actor) == "" {
-			req.Actor = "http"
+			req.Actor = defaultPrincipalActor(p)
 		}
 		return eng.Record(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/write", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.WriteRequest) (memory.WriteResponse, error) {
-		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+	mountVerb(mux, "POST /v1/write", opts, isHumanFn, false, func(ctx context.Context, p Principal, req memory.WriteRequest) (memory.WriteResponse, error) {
+		// Arch P1 #3: Always derive write actor identity and privileges from the
+		// authenticated HTTP credential, never from caller-supplied JSON fields.
+		boundActor := defaultPrincipalActor(p)
+		if !p.IsHuman && isHumanName(boundActor) {
+			err := fmt.Errorf("%w: credential bound to human identity %q is not authorized as a human credential", memory.ErrForbidden, boundActor)
 			return memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
 		}
-		if strings.TrimSpace(req.Actor) == "" {
-			req.Actor = "http"
+		if reqActor := strings.TrimSpace(req.Actor); reqActor != "" && !strings.EqualFold(reqActor, boundActor) {
+			err := fmt.Errorf("%w: HTTP write per-call actor %q differs from authenticated credential principal %q", memory.ErrForbidden, reqActor, boundActor)
+			return memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
 		}
+		if strings.EqualFold(strings.TrimSpace(req.Reason), "human_approved") && !p.IsHuman {
+			err := fmt.Errorf("%w: declared reason %q over HTTP requires a separately authenticated human credential (or human approval via /v1/resolve)", memory.ErrForbidden, "human_approved")
+			return memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
+		}
+		req.Actor = boundActor
 		return eng.Write(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/watch", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, _ bool, req memory.WatchRequest) (memory.WatchResponse, error) {
+	mountVerb(mux, "POST /v1/watch", opts, isHumanFn, false, func(ctx context.Context, _ Principal, req memory.WatchRequest) (memory.WatchResponse, error) {
 		if req.TimeoutSeconds <= 0 || req.TimeoutSeconds > 300 {
 			req.TimeoutSeconds = 55
 		}
 		return eng.Watch(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/discover", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
-		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+	mountVerb(mux, "POST /v1/discover", opts, isHumanFn, false, func(ctx context.Context, p Principal, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+		if err := rejectWorkerHumanActor(p, req.Actor); err != nil {
 			return memory.DiscoverResponse{}, err
 		}
-		if !isAdmin {
+		if !p.IsAdmin {
 			if strings.EqualFold(strings.TrimSpace(req.Mode), "presaturate") && len(req.RootPaths) > 0 {
 				wouldReg := true
 				if ce, ok := eng.(*engine.CoreEngine); ok {
@@ -154,26 +190,31 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 			}
 		}
 		if strings.TrimSpace(req.Actor) == "" {
-			req.Actor = "http"
+			req.Actor = defaultPrincipalActor(p)
 		}
 		return eng.Discover(ctx, req)
 	})
-	mountVerb(mux, "POST /v1/reflect", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.ReflectRequest) (memory.ReflectResponse, error) {
-		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
+	mountVerb(mux, "POST /v1/reflect", opts, isHumanFn, false, func(ctx context.Context, p Principal, req memory.ReflectRequest) (memory.ReflectResponse, error) {
+		if err := rejectWorkerHumanActor(p, req.Actor); err != nil {
 			return memory.ReflectResponse{}, err
 		}
-		if !isAdmin && engine.IsPrivilegedReflectRequest(req) {
+		if !p.IsAdmin && engine.IsPrivilegedReflectRequest(req) {
 			return memory.ReflectResponse{}, fmt.Errorf("%w: privileged reflect mutations (dismiss, verified, clear_misleading) over HTTP require AdminToken", memory.ErrForbidden)
 		}
 		if strings.TrimSpace(req.Actor) == "" {
-			req.Actor = "http"
+			req.Actor = defaultPrincipalActor(p)
 		}
 		return eng.Reflect(ctx, req)
 	})
 
-	mountVerb(mux, "POST /v1/resolve", opts.AuthToken, opts.AdminToken, true, func(ctx context.Context, _ bool, req memory.ResolveRequest) (memory.ResolveResponse, error) {
-		// #97b: Never default HTTP resolve actor to a privileged name.
-		if strings.TrimSpace(req.Actor) == "" {
+	mountVerb(mux, "POST /v1/resolve", opts, isHumanFn, true, func(ctx context.Context, p Principal, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+		if bound := strings.TrimSpace(p.Actor); bound != "" {
+			if reqActor := strings.TrimSpace(req.Actor); reqActor != "" && !strings.EqualFold(reqActor, bound) {
+				return memory.ResolveResponse{}, fmt.Errorf("%w: HTTP resolve per-call actor %q differs from authenticated credential principal %q", memory.ErrForbidden, reqActor, bound)
+			}
+			req.Actor = bound
+		} else if strings.TrimSpace(req.Actor) == "" {
+			// #97b: Never default HTTP resolve actor to a privileged name.
 			req.Actor = "http"
 		}
 		return eng.Resolve(ctx, req)
@@ -182,16 +223,23 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 	return mux
 }
 
+func defaultPrincipalActor(p Principal) string {
+	if a := strings.TrimSpace(p.Actor); a != "" {
+		return a
+	}
+	return "http"
+}
+
 func mountVerb[Req, Resp any](
 	mux *http.ServeMux,
 	pattern string,
-	authToken string,
-	adminToken string,
+	opts Options,
+	isHumanFn func(string) bool,
 	adminOnly bool,
-	fn func(context.Context, bool, Req) (Resp, error),
+	fn func(context.Context, Principal, Req) (Resp, error),
 ) {
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		ok, isAdmin := authCaller(r, authToken, adminToken, adminOnly)
+		ok, principal := authPrincipal(r, opts, isHumanFn, adminOnly)
 		if !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="sidera"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -222,7 +270,7 @@ func mountVerb[Req, Resp any](
 			}
 		}
 
-		resp, err := fn(r.Context(), isAdmin, req)
+		resp, err := fn(r.Context(), principal, req)
 		if err != nil {
 			writeJSON(w, statusForEngineError(err), map[string]any{"error": err.Error()})
 			return
@@ -277,44 +325,60 @@ func statusForEngineError(err error) int {
 	}
 }
 
-// authCaller verifies the Bearer token and binds caller privilege to the
-// authenticated credential rather than any self-declared JSON actor string.
-// When AdminToken is configured:
-//   - AdminToken is accepted on all /v1/* endpoints with isAdmin=true.
-//   - AuthToken is accepted on non-admin endpoints with isAdmin=false (blocked
-//     from /v1/resolve and from privileged /v1/discover & /v1/reflect mutations
-//     and human actor impersonation).
-//
-// When AdminToken is empty, single-token (or loopback no-token) mode preserves
-// backwards compatibility with isAdmin=true once AuthToken passes.
-func authCaller(r *http.Request, authToken, adminToken string, adminOnly bool) (ok bool, isAdmin bool) {
-	auth := strings.TrimSpace(authToken)
-	admin := strings.TrimSpace(adminToken)
+// authPrincipal verifies the Bearer token and binds caller identity & privilege
+// to the authenticated credential rather than any self-declared JSON actor string.
+func authPrincipal(r *http.Request, opts Options, isHumanFn func(string) bool, adminOnly bool) (ok bool, p Principal) {
+	auth := strings.TrimSpace(opts.AuthToken)
+	admin := strings.TrimSpace(opts.AdminToken)
+	hasPrincipals := false
+	for tok, cand := range opts.Principals {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		hasPrincipals = true
+		if bearerMatches(r, tok) {
+			cand.Actor = strings.TrimSpace(cand.Actor)
+			if adminOnly && !cand.IsAdmin {
+				return false, Principal{}
+			}
+			return true, cand
+		}
+	}
+
+	adminActor := strings.TrimSpace(opts.AdminActor)
+	adminIsHuman := adminActor != "" && (strings.EqualFold(adminActor, "human") || (isHumanFn != nil && isHumanFn(adminActor)))
+	workerActor := strings.TrimSpace(opts.WorkerActor)
 
 	if adminOnly {
-		required := auth
 		if admin != "" {
-			required = admin
+			if bearerMatches(r, admin) {
+				return true, Principal{Actor: adminActor, IsAdmin: true, IsHuman: adminIsHuman}
+			}
+			return false, Principal{}
 		}
-		if required == "" {
-			return true, true
+		if hasPrincipals {
+			return false, Principal{}
 		}
-		if bearerMatches(r, required) {
-			return true, true
+		if auth == "" {
+			return true, Principal{Actor: workerActor, IsAdmin: true, IsHuman: false}
 		}
-		return false, false
+		if bearerMatches(r, auth) {
+			return true, Principal{Actor: workerActor, IsAdmin: true, IsHuman: false}
+		}
+		return false, Principal{}
 	}
 
 	if admin != "" && bearerMatches(r, admin) {
-		return true, true
+		return true, Principal{Actor: adminActor, IsAdmin: true, IsHuman: adminIsHuman}
 	}
-	if auth == "" {
-		return true, admin == ""
+	if auth == "" && !hasPrincipals {
+		return true, Principal{Actor: workerActor, IsAdmin: admin == "", IsHuman: false}
 	}
-	if bearerMatches(r, auth) {
-		return true, admin == ""
+	if auth != "" && bearerMatches(r, auth) {
+		return true, Principal{Actor: workerActor, IsAdmin: admin == "" && !hasPrincipals, IsHuman: false}
 	}
-	return false, false
+	return false, Principal{}
 }
 
 func bearerMatches(r *http.Request, expected string) bool {
@@ -344,7 +408,7 @@ func Serve(ctx context.Context, eng memory.Engine, opts Options) error {
 	if opts.ListenAddr == "" {
 		opts.ListenAddr = "127.0.0.1:8765"
 	}
-	if err := ValidateListenAuth(opts.ListenAddr, opts.AuthToken); err != nil {
+	if err := validateOptionsAuth(opts); err != nil {
 		return err
 	}
 

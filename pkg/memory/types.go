@@ -727,11 +727,12 @@ type WatchRequest struct {
 }
 
 type WatchResponse struct {
-	Status     string         `json:"status"` // events | timed_out
-	Events     []WatchEvent   `json:"events,omitempty"`
-	NextCursor string         `json:"next_cursor"`
-	TimedOut   bool           `json:"timed_out,omitempty"`
-	Meta       map[string]any `json:"meta,omitempty"`
+	Status       string         `json:"status"` // events | timed_out | retention_gap
+	Events       []WatchEvent   `json:"events,omitempty"`
+	NextCursor   string         `json:"next_cursor"`
+	TimedOut     bool           `json:"timed_out,omitempty"`
+	RetentionGap bool           `json:"retention_gap,omitempty"`
+	Meta         map[string]any `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

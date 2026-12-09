@@ -1592,6 +1592,10 @@ func (e *CoreEngine) findDormantSources(ctx context.Context, scopePrefix string)
 // ---------------------------------------------------------------------------
 
 func (e *CoreEngine) reflectPropose(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
+	return e.reflectProposeInternal(ctx, req, false)
+}
+
+func (e *CoreEngine) reflectProposeInternal(ctx context.Context, req memory.ReflectRequest, alreadyLocked bool) (memory.ReflectResponse, error) {
 	if req.Proposal == nil {
 		return memory.ReflectResponse{}, fmt.Errorf("proposal draft is required for mode=propose")
 	}
@@ -1663,11 +1667,11 @@ func (e *CoreEngine) reflectPropose(ctx context.Context, req memory.ReflectReque
 
 	switch decision {
 	case "ADD":
-		return e.proposeAdd(ctx, d, req.Actor)
+		return e.proposeAddInternal(ctx, d, req.Actor, alreadyLocked)
 	case "REINFORCE":
-		return e.proposeReinforce(ctx, d, req.Actor)
+		return e.proposeReinforceInternal(ctx, d, req.Actor, alreadyLocked)
 	case "SUPERSEDE":
-		return e.proposeSupersede(ctx, d, req.Actor)
+		return e.proposeSupersedeInternal(ctx, d, req.Actor, alreadyLocked)
 	case "NOOP":
 		_ = e.logAudit(ctx, e.handles.RW, "proposal.noop", "proposal", d.TargetProposalID, req.Actor, nil, map[string]any{
 			"target_ref": d.TargetRef,
@@ -1713,7 +1717,7 @@ func (e *CoreEngine) findSimilarProposals(ctx context.Context, targetPath, targe
 	return matches, rows.Err()
 }
 
-func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, actor string) (memory.ReflectResponse, error) {
+func (e *CoreEngine) proposeAddInternal(ctx context.Context, d memory.ProposalDraft, actor string, alreadyLocked bool) (memory.ReflectResponse, error) {
 	validKinds := map[string]bool{
 		"promote_to_target": true,
 		"file_patch":        true,
@@ -1843,11 +1847,13 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		}
 	}
 
-	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
-	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("acquire propose lock: %w", err)
+	if !alreadyLocked {
+		unlock, err := e.acquireDBLock(ctx)
+		if err != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("acquire propose lock: %w", err)
+		}
+		defer func() { _ = unlock() }()
 	}
-	defer func() { _ = unlock() }()
 
 	id := strings.TrimSpace(d.ProposalID)
 	if id == "" {
@@ -1902,7 +1908,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 		payload["source_file"] = mdPath
 	}
 
-	_, err = e.handles.RW.ExecContext(ctx, `
+	_, err := e.handles.RW.ExecContext(ctx, `
 		INSERT INTO proposals (
 			proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 			base_sha, patch_rev, patch_sha, signature, summary, rationale,
@@ -1957,7 +1963,7 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	return resp, nil
 }
 
-func (e *CoreEngine) proposeReinforce(ctx context.Context, d memory.ProposalDraft, actor string) (memory.ReflectResponse, error) {
+func (e *CoreEngine) proposeReinforceInternal(ctx context.Context, d memory.ProposalDraft, actor string, alreadyLocked bool) (memory.ReflectResponse, error) {
 	targetID := strings.TrimSpace(d.TargetProposalID)
 	if targetID == "" {
 		return memory.ReflectResponse{}, fmt.Errorf("%w: target_proposal_id is required for proposal REINFORCE", memory.ErrInvalidInput)
@@ -1970,11 +1976,13 @@ func (e *CoreEngine) proposeReinforce(ctx context.Context, d memory.ProposalDraf
 		return memory.ReflectResponse{}, fmt.Errorf("%w: rationale, summary, or evidence_ids is required to REINFORCE proposal %q", memory.ErrInvalidInput, targetID)
 	}
 
-	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
-	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("acquire reinforce lock: %w", err)
+	if !alreadyLocked {
+		unlock, err := e.acquireDBLock(ctx)
+		if err != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("acquire reinforce lock: %w", err)
+		}
+		defer func() { _ = unlock() }()
 	}
-	defer func() { _ = unlock() }()
 
 	if err := e.syncSingleProposalFromDisk(ctx, targetID); err != nil {
 		return memory.ReflectResponse{}, err
@@ -2030,17 +2038,19 @@ func (e *CoreEngine) proposeReinforce(ctx context.Context, d memory.ProposalDraf
 	}, nil
 }
 
-func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraft, actor string) (memory.ReflectResponse, error) {
+func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.ProposalDraft, actor string, alreadyLocked bool) (memory.ReflectResponse, error) {
 	targetID := strings.TrimSpace(d.TargetProposalID)
 	if targetID == "" {
 		return memory.ReflectResponse{}, fmt.Errorf("%w: target_proposal_id is required for proposal SUPERSEDE", memory.ErrInvalidInput)
 	}
 
-	unlock, err := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
-	if err != nil {
-		return memory.ReflectResponse{}, fmt.Errorf("acquire supersede lock: %w", err)
+	if !alreadyLocked {
+		unlock, err := e.acquireDBLock(ctx)
+		if err != nil {
+			return memory.ReflectResponse{}, fmt.Errorf("acquire supersede lock: %w", err)
+		}
+		defer func() { _ = unlock() }()
 	}
-	defer func() { _ = unlock() }()
 
 	// #31: Refresh proposal from Markdown under lock so SUPERSEDE increments
 	// from disk's latest patch_rev and never overwrites another host's rev.

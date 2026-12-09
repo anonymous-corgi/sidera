@@ -16,10 +16,21 @@ import (
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
+// acquireDBLock acquires the local SQLite database file lock (Level 1 in the
+// global lock hierarchy: DB .lock -> cross-machine target .lockdir -> shard lock).
+// Returns a no-op unlock for in-memory test DBs.
+func (e *CoreEngine) acquireDBLock(ctx context.Context) (func() error, error) {
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		return fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	}
+	return func() error { return nil }, nil
+}
+
 // acquireCrossMachineTargetLock acquires a per-target atomic mkdir lock under
-// <proposal_store>/.locks/ when proposal_store is configured (safe on NFS/SMB/
-// FUSE where flock is unreliable). Returns a no-op unlock when no proposal_store
-// is configured (caller already holds or acquires the local DB lock).
+// <proposal_store>/.locks/ when proposal_store is configured (Level 2 in the
+// global lock hierarchy, safe on NFS/SMB/FUSE where flock is unreliable).
+// Callers must hold the local DB lock (Level 1) before acquiring this lock so
+// Write, Resolve, and Revert follow one deadlock-free lock order.
 func (e *CoreEngine) acquireCrossMachineTargetLock(ctx context.Context, rootID, relPath, actor string) (func() error, error) {
 	base, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil {
@@ -36,20 +47,40 @@ func (e *CoreEngine) acquireCrossMachineTargetLock(ctx context.Context, rootID, 
 	return fsutil.AcquireDirLock(ctx, lockDir, actor, 45*time.Second)
 }
 
-// acquireTargetWriteLock acquires the cross-machine per-target lock when
-// proposal_store is configured, or falls back to the local DB .lock otherwise.
-func (e *CoreEngine) acquireTargetWriteLock(ctx context.Context, rootID, relPath, actor string) (func() error, error) {
-	_, _, _, enabled, err := e.resolveProposalStoreDirs("")
-	if err != nil {
-		return nil, err
+// revalidateTargetBeforeMutation enforces the shared pre-mutation safety checks
+// immediately before touching disk across both direct apply and reviewed apply:
+// symlink/path confinement stability, root exclusions, and existence/pre_sha
+// agreement with the snapshot pre-image.
+func (e *CoreEngine) revalidateTargetBeforeMutation(
+	root memory.RootEntry,
+	relPath, expectedConfined string,
+	existed bool,
+	expectedPreSHA string,
+	blockPolicy, rejectSymlink bool,
+) error {
+	reConfined, reResolvedRel, reHasSymlink, reErr := confinedPathWithRel(root.AbsPath, relPath, true)
+	if reErr != nil {
+		return reErr
 	}
-	if enabled {
-		return e.acquireCrossMachineTargetLock(ctx, rootID, relPath, actor)
+	if reConfined != expectedConfined {
+		return fmt.Errorf("%w: refusing write: target path %q resolved differently before write (%q -> %q)", memory.ErrForbidden, relPath, expectedConfined, reConfined)
 	}
-	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
-		return fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	if xerr := e.checkRootWriteExclusion(root, relPath, reResolvedRel, reConfined, reHasSymlink, blockPolicy, rejectSymlink); xerr != nil {
+		return fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 	}
-	return func() error { return nil }, nil
+	latestBytes, lrerr := os.ReadFile(expectedConfined)
+	latestExisted := lrerr == nil
+	if lrerr != nil && !errors.Is(lrerr, os.ErrNotExist) {
+		return fmt.Errorf("re-read target file before write: %w", lrerr)
+	}
+	latestSHA := ""
+	if latestExisted {
+		latestSHA = sha256Hex(latestBytes)
+	}
+	if latestExisted != existed || latestSHA != expectedPreSHA {
+		return fmt.Errorf("%w: %w: target file %q changed before write (expected pre_sha=%q, found %q)", memory.ErrConflict, ErrNeedsRebase, relPath, expectedPreSHA, latestSHA)
+	}
+	return nil
 }
 
 // resolveWriteDestination resolves (root, relPath) from WriteRequest.
@@ -191,14 +222,25 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 		actor = "agent"
 	}
 
-	// 3. Acquire per-target cross-machine atomic lock on live calls BEFORE reading
-	//    the file so base_sha verification and write are atomic across machines.
+	// 3. Acquire locks in the global deadlock-free order on live calls:
+	//    Level 1 (local DB .lock) -> Level 2 (cross-machine target .lockdir).
+	//    Matching Resolve/Revert eliminates both SQLite-only self-deadlock and
+	//    shared-store AB/BA lock-order inversion (Arch P1 #2).
 	if !req.DryRun {
-		unlock, lerr := e.acquireTargetWriteLock(ctx, root.RootID, relPath, actor)
-		if lerr != nil {
-			return refused(lerr)
+		if e.handles == nil || e.handles.RW == nil {
+			return refused(fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden))
 		}
-		defer func() { _ = unlock() }()
+		unlockDB, lerr := e.acquireDBLock(ctx)
+		if lerr != nil {
+			return refused(fmt.Errorf("%w: acquire db lock: %v", memory.ErrConflict, lerr))
+		}
+		defer func() { _ = unlockDB() }()
+
+		unlockTarget, terr := e.acquireCrossMachineTargetLock(ctx, root.RootID, relPath, actor)
+		if terr != nil {
+			return refused(fmt.Errorf("%w: acquire target write lock: %v", memory.ErrConflict, terr))
+		}
+		defer func() { _ = unlockTarget() }()
 	}
 
 	// 4. Inspect target file on disk & enforce base_sha + non-noop invariants.
@@ -240,16 +282,35 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 		return refused(fmt.Errorf("%w: no change (new content equals file on disk)", memory.ErrInvalidInput))
 	}
 
-	// 5. Derive diff, change_kind, effective policy rule, and lint verdict.
+	// 5. Derive diff, verify lossless byte-preservation round-trip (Arch P2 #1),
+	//    then derive change_kind, effective policy rule, and lint verdict.
+	//    Byte-preservation contract:
+	//      - New files use LF ('\n') line endings.
+	//      - Edits to existing files preserve the file's dominant line ending (LF or CRLF)
+	//        and untouched context EOLs, and support trailing-newline-only edits.
+	//      - Direct and reviewed writes must produce identical bytes and post_sha;
+	//        content that cannot round-trip losslessly through the canonical unified diff
+	//        (e.g., CRLF on a brand-new file, bare CR, mixed line endings, or EOL-only
+	//        conversion) is refused up front before applying or queuing.
 	changeKind := "modify"
 	if !existed {
 		changeKind = "add"
 	}
-	patch := GenerateUnifiedDiff(relPath, curBytes, newBytes, existed)
-	pd, err := ParseUnifiedDiff(patch)
+	rawPatch := GenerateUnifiedDiff(relPath, curBytes, newBytes, existed)
+	pd, err := ParseUnifiedDiff(rawPatch)
 	if err != nil {
-		return refused(fmt.Errorf("internal diff generation error: %w", err))
+		return refused(fmt.Errorf("%w: content cannot be represented losslessly as a unified diff (normalize line endings to LF for new files or match the existing file's dominant EOL): %v", memory.ErrInvalidInput, err))
 	}
+	patch := FormatUnifiedDiff(pd)
+	pdCanonical, err := ParseUnifiedDiff(patch)
+	if err != nil {
+		return refused(fmt.Errorf("%w: canonical unified diff failed validation: %v", memory.ErrInvalidInput, err))
+	}
+	reconstructed, deleted, _, rerr := ApplyUnifiedDiff(curBytes, existed, pdCanonical, actualBaseSHA)
+	if rerr != nil || deleted || !bytes.Equal(reconstructed, newBytes) {
+		return refused(fmt.Errorf("%w: content violates unified-diff byte-preservation contract (new files must use LF; edits must preserve the existing file's dominant EOL without bare CR or mixed/EOL-only conversions)", memory.ErrInvalidInput))
+	}
+	pd = pdCanonical
 	patchSHA := canonicalPatchSHA(patch)
 	postSHA := sha256Hex(newBytes)
 
@@ -419,11 +480,11 @@ func (e *CoreEngine) recordWriteProposal(
 	} else {
 		draft.Decision = "ADD"
 	}
-	resp, err := e.reflectPropose(ctx, memory.ReflectRequest{
+	resp, err := e.reflectProposeInternal(ctx, memory.ReflectRequest{
 		Mode:     "propose",
 		Actor:    actor,
 		Proposal: draft,
-	})
+	}, true)
 	if err != nil {
 		return "", err
 	}
@@ -517,18 +578,44 @@ func (e *CoreEngine) directApplyWrite(
 		}
 	}
 
-	// 2. Atomically write target file on disk.
+	if e.testHookBeforeDirectApplyWrite != nil {
+		e.testHookBeforeDirectApplyWrite()
+	}
+
+	// 1b. Shared pre-mutation revalidation (symlink confinement, exclusions,
+	//     and existence/pre_sha match against disk) immediately before writing
+	//     so edits arriving after the initial read are never silently overwritten
+	//     (Arch P1 #1).
+	if verr := e.revalidateTargetBeforeMutation(root, relPath, confined, existed, baseSHA, true, root.PromotionPolicy == "guardian"); verr != nil {
+		cleanupMirror()
+		return "", "", false, verr
+	}
+
+	// 2. Atomically write target file on disk (ensuring parent dir exists).
+	if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
+		cleanupMirror()
+		return "", "", false, fmt.Errorf("create target parent dir for %q: %w", relPath, err)
+	}
 	if err := atomicWriteFile(confined, newBytes, perm); err != nil {
 		cleanupMirror()
 		return "", "", false, fmt.Errorf("write target %q: %w", relPath, err)
 	}
 	rollbackDisk := func() {
+		var restoreErr error
 		if existed {
-			_ = atomicWriteFile(confined, curBytes, perm)
+			if derr := fsutil.EnsureDir(filepath.Dir(confined), 0o755); derr != nil {
+				restoreErr = derr
+			} else {
+				restoreErr = atomicWriteFile(confined, curBytes, perm)
+			}
 		} else {
-			_ = os.Remove(confined)
+			if rerr := os.Remove(confined); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				restoreErr = rerr
+			}
 		}
-		cleanupMirror()
+		if restoreErr == nil {
+			cleanupMirror()
+		}
 	}
 
 	// 3. Commit SQLite proposal + snapshot + audit event in one transaction.

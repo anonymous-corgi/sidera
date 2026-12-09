@@ -3,9 +3,11 @@ package engine
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,12 +20,16 @@ import (
 )
 
 const (
-	machineIDMetaKey          = "machine_id"
-	pendingUsageSignalsKey    = "pending_usage_signals"
-	signalFileRotateBytes     = 256 * 1024 // rotate into next slot up to MaxSignalFilesPerMachine
-	eventFileRotateBytes      = 512 * 1024
-	maxEventFilesPerMachine   = 8
+	machineIDMetaKey        = "machine_id"
+	pendingUsageSignalsKey  = "pending_usage_signals"
+	signalFileRotateBytes   = 256 * 1024 // rotate into next slot up to MaxSignalFilesPerMachine
+	maxEventFilesPerMachine = 8
+	watchCursorV2Prefix     = "v2:"
 )
+
+// eventFileRotateBytes is a var so package-internal tests can exercise shard
+// rotation deterministically without writing 512 KiB per test.
+var eventFileRotateBytes int64 = 512 * 1024
 
 // machineID returns a stable, non-PII machine identifier persisted in local
 // SQLite sidera_meta so each machine writes its own signal/event shard files.
@@ -619,59 +625,363 @@ func (e *CoreEngine) emitWatchEventBestEffort(ctx context.Context, ev memory.Wat
 	_ = appendJSONLToCappedMachineShard(wctx, lockDir, evDir, machID, maxEventFilesPerMachine, eventFileRotateBytes, [][]byte{b})
 }
 
-func readJSONLWatchEvents(path, afterCursor string) []memory.WatchEvent {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
+// producerCursor tracks a durable per-producer publication position within
+// <proposal_store>/events/<producer>--<slot>.jsonl (Arch P2 #2). Because each
+// producer serializes its own shard appends, tracking (slot, byte_offset) per
+// producer makes Watch immune to cross-machine clock skew and delayed flush.
+type producerCursor struct {
+	Slot   int   `json:"s"`
+	Offset int64 `json:"o"`
+}
+
+type watchVectorCursor struct {
+	V         int                       `json:"v"`
+	Producers map[string]producerCursor `json:"p"`
+}
+
+func newWatchVectorCursor() watchVectorCursor {
+	return watchVectorCursor{
+		V:         2,
+		Producers: make(map[string]producerCursor),
 	}
-	defer f.Close()
-	var out []memory.WatchEvent
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var ev memory.WatchEvent
-		if json.Unmarshal([]byte(line), &ev) == nil && ev.EventID != "" {
-			if afterCursor == "" || afterCursor == "0" || ev.EventID > afterCursor {
-				out = append(out, ev)
-			}
-		}
+}
+
+func cloneWatchVectorCursor(c watchVectorCursor) watchVectorCursor {
+	out := newWatchVectorCursor()
+	for k, v := range c.Producers {
+		out.Producers[k] = v
 	}
 	return out
 }
 
-func (e *CoreEngine) scanWatchEvents(evDir, afterCursor string, kindFilter map[string]bool) (events []memory.WatchEvent, maxEventID string) {
+func encodeWatchCursor(c watchVectorCursor) string {
+	if c.V == 0 {
+		c.V = 2
+	}
+	if c.Producers == nil {
+		c.Producers = make(map[string]producerCursor)
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return watchCursorV2Prefix
+	}
+	return watchCursorV2Prefix + base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeWatchCursor(raw string) (watchVectorCursor, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return newWatchVectorCursor(), nil
+	}
+	if !strings.HasPrefix(s, watchCursorV2Prefix) {
+		return watchVectorCursor{}, fmt.Errorf("%w: invalid watch cursor %q (expected empty, \"0\", or %q token from a prior watch call)", memory.ErrInvalidInput, raw, watchCursorV2Prefix)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(s, watchCursorV2Prefix))
+	if err != nil {
+		return watchVectorCursor{}, fmt.Errorf("%w: malformed watch cursor: %v", memory.ErrInvalidInput, err)
+	}
+	var c watchVectorCursor
+	if err := json.Unmarshal(payload, &c); err != nil || c.V != 2 {
+		return watchVectorCursor{}, fmt.Errorf("%w: unsupported watch cursor payload", memory.ErrInvalidInput)
+	}
+	if c.Producers == nil {
+		c.Producers = make(map[string]producerCursor)
+	}
+	return c, nil
+}
+
+type watchShardFile struct {
+	producer string
+	slot     int
+	path     string
+	size     int64
+}
+
+func parseWatchShardName(name string) (producer string, slot int, ok bool) {
+	lower := strings.ToLower(name)
+	if !strings.HasSuffix(lower, ".jsonl") {
+		return "", 0, false
+	}
+	stem := name[:len(name)-len(".jsonl")]
+	if stem == "" {
+		return "", 0, false
+	}
+	if idx := strings.LastIndex(stem, "--"); idx > 0 {
+		if n, err := strconv.Atoi(stem[idx+2:]); err == nil && n > 0 {
+			return stem[:idx], n, true
+		}
+	}
+	return stem, 1, true
+}
+
+func listWatchShardsByProducer(evDir string) (map[string][]watchShardFile, []string) {
 	entries, err := os.ReadDir(evDir)
 	if err != nil {
-		return nil, afterCursor
+		return nil, nil
 	}
-	maxEventID = afterCursor
+	byProd := make(map[string][]watchShardFile)
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".jsonl") {
+		if ent.IsDir() {
 			continue
 		}
-		list := readJSONLWatchEvents(filepath.Join(evDir, ent.Name()), afterCursor)
-		for _, ev := range list {
-			if ev.EventID > maxEventID {
-				maxEventID = ev.EventID
-			}
-			if len(kindFilter) > 0 && !kindFilter[ev.Kind] {
-				continue
-			}
-			events = append(events, ev)
+		prod, slot, ok := parseWatchShardName(ent.Name())
+		if !ok {
+			continue
+		}
+		fi, ierr := ent.Info()
+		if ierr != nil {
+			continue
+		}
+		byProd[prod] = append(byProd[prod], watchShardFile{
+			producer: prod,
+			slot:     slot,
+			path:     filepath.Join(evDir, ent.Name()),
+			size:     fi.Size(),
+		})
+	}
+	producers := make([]string, 0, len(byProd))
+	for prod, shards := range byProd {
+		sort.Slice(shards, func(i, j int) bool { return shards[i].slot < shards[j].slot })
+		byProd[prod] = shards
+		producers = append(producers, prod)
+	}
+	sort.Strings(producers)
+	return byProd, producers
+}
+
+// completeLinesEndOffset returns the byte offset immediately after the last
+// complete '\n'-terminated line in path so snapshotting never skips a line
+// that is mid-write.
+func completeLinesEndOffset(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64*1024)
+	var off int64
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			off += int64(len(line))
+		}
+		if rerr != nil {
+			break
 		}
 	}
-	sort.Slice(events, func(i, j int) bool { return events[i].EventID < events[j].EventID })
-	return events, maxEventID
+	return off
+}
+
+func snapshotCurrentWatchCursor(evDir string) watchVectorCursor {
+	cur := newWatchVectorCursor()
+	byProd, producers := listWatchShardsByProducer(evDir)
+	for _, prod := range producers {
+		shards := byProd[prod]
+		if len(shards) == 0 {
+			continue
+		}
+		last := shards[len(shards)-1]
+		cur.Producers[prod] = producerCursor{
+			Slot:   last.slot,
+			Offset: completeLinesEndOffset(last.path),
+		}
+	}
+	return cur
+}
+
+type watchRecord struct {
+	producer string
+	slot     int
+	offset   int64
+	event    memory.WatchEvent
+	matched  bool
+}
+
+func readWatchShardFromOffset(shard watchShardFile, startOffset int64, kindFilter map[string]bool) (records []watchRecord, endOffset int64) {
+	f, err := os.Open(shard.path)
+	if err != nil {
+		return nil, startOffset
+	}
+	defer f.Close()
+	if startOffset > 0 {
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			return nil, startOffset
+		}
+	}
+	r := bufio.NewReaderSize(f, 64*1024)
+	off := startOffset
+	for {
+		rawLine, rerr := r.ReadBytes('\n')
+		if len(rawLine) == 0 {
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		// Never advance past a partial line lacking its trailing '\n'.
+		if rawLine[len(rawLine)-1] != '\n' {
+			break
+		}
+		off += int64(len(rawLine))
+		trimmed := strings.TrimSpace(string(rawLine))
+		if trimmed == "" {
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		var ev memory.WatchEvent
+		if json.Unmarshal([]byte(trimmed), &ev) == nil && ev.EventID != "" {
+			matched := len(kindFilter) == 0 || kindFilter[ev.Kind]
+			records = append(records, watchRecord{
+				producer: shard.producer,
+				slot:     shard.slot,
+				offset:   off,
+				event:    ev,
+				matched:  matched,
+			})
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return records, off
+}
+
+// scanWatchEventsVector scans all per-producer event shards starting strictly
+// after cur, preserving per-producer publication order via a k-way merge up to
+// limit, detecting retention-window gaps when rotated/truncated shards cause
+// cursor loss, and returning the exact next cursor covering only consumed items.
+func (e *CoreEngine) scanWatchEventsVector(
+	evDir string,
+	cur watchVectorCursor,
+	kindFilter map[string]bool,
+	limit int,
+) (events []memory.WatchEvent, nextCur watchVectorCursor, retentionGaps []string) {
+	nextCur = cloneWatchVectorCursor(cur)
+	byProd, producers := listWatchShardsByProducer(evDir)
+	if len(producers) == 0 {
+		return nil, nextCur, nil
+	}
+
+	type producerStream struct {
+		producer string
+		matches  []watchRecord
+		idx      int
+		tailPos  producerCursor
+		hasTail  bool
+	}
+	streams := make([]*producerStream, 0, len(producers))
+
+	for _, prod := range producers {
+		shards := byProd[prod]
+		if len(shards) == 0 {
+			continue
+		}
+		prev, known := cur.Producers[prod]
+		gap := false
+		if known {
+			if shards[0].slot > prev.Slot {
+				gap = true
+			} else {
+				for _, sh := range shards {
+					if sh.slot == prev.Slot && sh.size < prev.Offset {
+						gap = true
+						break
+					}
+				}
+			}
+		}
+		if gap {
+			retentionGaps = append(retentionGaps, prod)
+		}
+
+		ps := &producerStream{producer: prod}
+		var lastPos producerCursor
+		hasLastPos := false
+		for _, sh := range shards {
+			if known && !gap && sh.slot < prev.Slot {
+				continue
+			}
+			startOff := int64(0)
+			if known && !gap && sh.slot == prev.Slot {
+				startOff = prev.Offset
+			}
+			recs, endOff := readWatchShardFromOffset(sh, startOff, kindFilter)
+			if endOff > startOff || (gap && sh.slot == shards[0].slot) || (!known && endOff == 0) {
+				lastPos = producerCursor{Slot: sh.slot, Offset: endOff}
+				hasLastPos = true
+			}
+			for _, rec := range recs {
+				if rec.matched {
+					ps.matches = append(ps.matches, rec)
+				}
+			}
+		}
+		if hasLastPos {
+			ps.tailPos = lastPos
+			ps.hasTail = true
+		}
+		if len(ps.matches) == 0 {
+			// No matching events left in this producer: advance past any
+			// filtered-out lines or retention-gap reset immediately.
+			if ps.hasTail {
+				nextCur.Producers[prod] = ps.tailPos
+			}
+			continue
+		}
+		streams = append(streams, ps)
+	}
+
+	// K-way merge across producers: always emit the head with smallest EventID
+	// (breaking ties by producer) while preserving strict (slot, offset) order
+	// within every individual producer so stopping at limit never skips or
+	// duplicates an event.
+	for len(events) < limit {
+		best := -1
+		for i, ps := range streams {
+			if ps.idx >= len(ps.matches) {
+				continue
+			}
+			if best == -1 {
+				best = i
+				continue
+			}
+			a := ps.matches[ps.idx].event.EventID
+			b := streams[best].matches[streams[best].idx].event.EventID
+			if a < b || (a == b && ps.producer < streams[best].producer) {
+				best = i
+			}
+		}
+		if best == -1 {
+			break
+		}
+		rec := streams[best].matches[streams[best].idx]
+		streams[best].idx++
+		events = append(events, rec.event)
+		nextCur.Producers[rec.producer] = producerCursor{
+			Slot:   rec.slot,
+			Offset: rec.offset,
+		}
+	}
+
+	// For any producer whose matching records were completely drained in this
+	// batch, advance its cursor to tailPos so trailing non-matching lines are
+	// not re-scanned on the next poll.
+	for _, ps := range streams {
+		if ps.idx >= len(ps.matches) && ps.hasTail {
+			nextCur.Producers[ps.producer] = ps.tailPos
+		}
+	}
+
+	return events, nextCur, retentionGaps
 }
 
 // Watch implements memory.Engine.Watch: blocks until new store events arrive
 // after req.Cursor (or until req.TimeoutSeconds elapses or ctx is cancelled).
-// Uses lightweight stat-and-read polling under the hood so it works identically
-// across local disks and NFS/SMB/FUSE network mounts where inotify fails.
+// Uses per-producer (slot, byte_offset) vector cursors and lightweight stat-and-
+// read polling so it is immune to cross-machine clock skew / delayed flush and
+// works identically across local disks and NFS/SMB/FUSE network mounts.
 func (e *CoreEngine) Watch(ctx context.Context, req memory.WatchRequest) (memory.WatchResponse, error) {
 	_, _, evDir, enabled, err := e.resolveEventsDir()
 	if err != nil {
@@ -699,15 +1009,18 @@ func (e *CoreEngine) Watch(ctx context.Context, req memory.WatchRequest) (memory
 		pollMs = 50
 	}
 
-	cursor := strings.TrimSpace(req.Cursor)
-	if cursor == "" {
-		// First call without cursor: advance watermark to latest existing event
-		// so we block waiting for genuinely new changes after now!
-		_, maxID := e.scanWatchEvents(evDir, "0", nil)
-		if maxID != "" && maxID != "0" {
-			cursor = maxID
-		} else {
-			cursor = e.newID("ev")
+	var cur watchVectorCursor
+	rawCur := strings.TrimSpace(req.Cursor)
+	if rawCur == "" {
+		// First call without cursor: snapshot current end offsets of every
+		// existing producer shard so we block waiting for genuinely new events
+		// from both existing and brand-new producers.
+		cur = snapshotCurrentWatchCursor(evDir)
+	} else {
+		var derr error
+		cur, derr = decodeWatchCursor(rawCur)
+		if derr != nil {
+			return memory.WatchResponse{}, derr
 		}
 	}
 
@@ -718,31 +1031,30 @@ func (e *CoreEngine) Watch(ctx context.Context, req memory.WatchRequest) (memory
 	}
 
 	for {
-		events, maxID := e.scanWatchEvents(evDir, cursor, kindFilter)
-		if len(events) > 0 {
-			if len(events) > limit {
-				events = events[:limit]
-				maxID = events[len(events)-1].EventID
+		events, nextCur, retentionGaps := e.scanWatchEventsVector(evDir, cur, kindFilter, limit)
+		if len(events) > 0 || len(retentionGaps) > 0 {
+			status := "events"
+			if len(events) == 0 {
+				status = "retention_gap"
 			}
-			nextCur := maxID
-			if nextCur == "" {
-				nextCur = cursor
+			meta := map[string]any{"event_count": len(events)}
+			if len(retentionGaps) > 0 {
+				meta["retention_gaps"] = retentionGaps
 			}
 			return memory.WatchResponse{
-				Status:     "events",
-				Events:     events,
-				NextCursor: nextCur,
-				Meta:       e.attachConfigMeta(map[string]any{"event_count": len(events)}),
+				Status:       status,
+				Events:       events,
+				NextCursor:   encodeWatchCursor(nextCur),
+				RetentionGap: len(retentionGaps) > 0,
+				Meta:         e.attachConfigMeta(meta),
 			}, nil
 		}
-		if maxID != "" && maxID > cursor {
-			cursor = maxID
-		}
+		cur = nextCur
 
 		if hasTimeout && !time.Now().Before(deadline) {
 			return memory.WatchResponse{
 				Status:     "timed_out",
-				NextCursor: cursor,
+				NextCursor: encodeWatchCursor(cur),
 				TimedOut:   true,
 				Meta:       e.attachConfigMeta(nil),
 			}, nil
@@ -760,7 +1072,7 @@ func (e *CoreEngine) Watch(ctx context.Context, req memory.WatchRequest) (memory
 			timer.Stop()
 			return memory.WatchResponse{
 				Status:     "timed_out",
-				NextCursor: cursor,
+				NextCursor: encodeWatchCursor(cur),
 				TimedOut:   true,
 			}, ctx.Err()
 		case <-timer.C:
