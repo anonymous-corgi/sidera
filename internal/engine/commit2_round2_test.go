@@ -252,24 +252,22 @@ risk_classes:
 		t.Fatal(err)
 	}
 
-	// Host A syncs proposal_store (getting applied proposal + snapshot mirror) and checks drift.
-	if _, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+	// Host A syncs proposal_store (getting applied proposal + snapshot mirror);
+	// under #211, sync_proposals reconciles the target index & baseline immediately
+	// so check_drift reports 0 drift with no second command required.
+	syncResp, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if syncResp.IndexedCount != 1 {
+		t.Fatalf("expected sync_proposals to reconcile 1 target, got %+v", syncResp)
 	}
 	d1, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "kb"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(d1.Drift) != 1 || d1.Drift[0].Kind != "applied_elsewhere" || d1.Drift[0].ProposalID != pB.Proposal.ProposalID {
-		t.Fatalf("expected applied_elsewhere drift referencing %s, got %+v", pB.Proposal.ProposalID, d1.Drift)
-	}
-	// Next check_drift on Host A should be completely clean because hash was refreshed!
-	d2, err := engA.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "kb"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(d2.Drift) != 0 {
-		t.Fatalf("expected zero drift after applied_elsewhere hash refresh, got %+v", d2.Drift)
+	if len(d1.Drift) != 0 {
+		t.Fatalf("expected zero drift after #211 sync_proposals target reconciliation, got %+v", d1.Drift)
 	}
 }
 

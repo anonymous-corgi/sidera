@@ -228,7 +228,7 @@ func TestRound4_140_PartialCrawlProtectionsAndNeedsPresaturate(t *testing.T) {
 	}
 	_ = os.RemoveAll(filepath.Join(rootA, "a"))
 
-	presEmpty, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	presEmpty, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"})
 	if err != nil {
 		t.Fatal(err)
 	}

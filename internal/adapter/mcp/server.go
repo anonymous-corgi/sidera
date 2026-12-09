@@ -135,6 +135,10 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		// target metadata mutations and registering new ad-hoc roots, while still
 		// allowing presaturate on already-registered active roots or subfolders.
 		if !resolveEnabled {
+			if in.Options == nil {
+				in.Options = map[string]any{}
+			}
+			in.Options["mcp_unprivileged"] = true
 			if strings.EqualFold(strings.TrimSpace(in.Mode), "presaturate") && len(in.RootPaths) > 0 {
 				wouldReg := true
 				if ce, ok := eng.(*engine.CoreEngine); ok {

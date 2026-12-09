@@ -1020,7 +1020,7 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 	// 4. Refresh the modified/deleted target in the index ONCE (preserving true
 	//    scope & curation overlay — #108, #112, #113) before writing Markdown back.
 	if isDelete {
-		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, relPath)
+		e.deleteRemovedTarget(ctx, root.RootID, relPath)
 	} else {
 		e.reindexSingleTargetBestEffortWithPre(ctx, root, relPath, confined, preBytes, existed, true)
 	}
@@ -1845,7 +1845,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	if existed {
 		e.reindexSingleTargetBestEffortWithPre(ctx, root, relPath, confined, curBytes, curExisted, true)
 	} else {
-		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND rel_path = ?`, e.nowRFC3339(), root.RootID, cleanRelPath(relPath))
+		e.deleteRemovedTarget(ctx, root.RootID, relPath)
 	}
 
 	updated, err := e.getProposalByID(ctx, req.ProposalID)

@@ -496,19 +496,19 @@ path_rules:
 		t.Fatalf("hostA apply failed: err=%v res=%+v", err, res)
 	}
 
-	// Host B syncs proposals/snapshots from shared proposal_store.
-	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Inject a transient update failure on Host B's DB to verify failure does NOT
-	// advance content_hash and keeps the target visibly "modified" for retry.
+	// Inject a transient update failure on Host B's DB BEFORE sync_proposals so both
+	// sync_proposals and check_drift hit the failure path without advancing content_hash.
 	hostBDB, err := sql.Open("sqlite", filepath.Join(tmp, "hostB.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hostBDB.Close()
 	if _, err := hostBDB.Exec(`CREATE TRIGGER fail_target_update BEFORE UPDATE ON knowledge_targets BEGIN SELECT RAISE(ABORT, 'simulated reindex failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host B syncs proposals/snapshots from shared proposal_store.
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1102,10 +1102,6 @@ path_rules:
 		t.Fatalf("hostA apply failed: err=%v res=%+v", err, res)
 	}
 
-	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
-		t.Fatal(err)
-	}
-
 	// P3: Inject a failure ONLY in the SECOND transaction (knowledge_links insert inside recomputeSingleTargetAndFamily)!
 	hostBDB, err := sql.Open("sqlite", filepath.Join(tmp, "hostB.db"))
 	if err != nil {
@@ -1113,6 +1109,10 @@ path_rules:
 	}
 	defer hostBDB.Close()
 	if _, err := hostBDB.Exec(`CREATE TRIGGER fail_links_insert BEFORE INSERT ON knowledge_links BEGIN SELECT RAISE(ABORT, 'simulated link recompute failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2123,13 +2123,13 @@ path_rules:
 		t.Fatalf("#180: Machine 1 recall failed to return unarchived doc: err=%v targets=%+v", err, rec1.Targets)
 	}
 
-	// Machine 2 runs sync_proposals -> check_drift (applied_elsewhere) -> bare presaturate.
+	// Machine 2 runs sync_proposals (#211 reconciles target immediately -> 0 drift) -> bare presaturate.
 	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 	d2, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"})
-	if err != nil || len(d2.Drift) != 1 || d2.Drift[0].Kind != "applied_elsewhere" {
-		t.Fatalf("#180: expected applied_elsewhere on Machine 2, got err=%v drift=%+v", err, d2.Drift)
+	if err != nil || len(d2.Drift) != 0 {
+		t.Fatalf("#180/#211: expected 0 drift on Machine 2 after sync_proposals, got err=%v drift=%+v", err, d2.Drift)
 	}
 	if _, err := eng2.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
@@ -2377,11 +2377,7 @@ path_rules:
 		t.Fatalf("apply plain: err=%v res=%+v", err, res)
 	}
 
-	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Arch P3a: Block BOTH knowledge_links insert AND any compensating content_hash update!
+	// Arch P3a: Block BOTH knowledge_links insert AND any compensating content_hash update BEFORE sync_proposals!
 	// Because content_hash is NOT advanced in tx 1 (it advances atomically inside tx 2),
 	// failure leaves content_hash at origGuide even when compensating writes are blocked!
 	hostBDB, err := sql.Open("sqlite", filepath.Join(tmp, "hostB.db"))
@@ -2396,6 +2392,10 @@ path_rules:
 		WHEN NEW.target_key = 'ws:docs/guide.md' AND OLD.content_hash != NEW.content_hash AND NEW.content_hash = '` + shaHex(origGuide) + `'
 		BEGIN SELECT RAISE(ABORT, 'simulated compensating write failure'); END;
 	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3116,16 +3116,16 @@ path_rules:
 		}
 		checkFeedbackCleared("hostA-after-apply", filepath.Join(tmp, "a.db"), engA, 0, 0)
 
-		// Host B: sync proposals, inject tx 2 failure -> feedback MUST stay intact (not prematurely cleared)!
-		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
-			t.Fatal(err)
-		}
+		// Host B: inject tx 2 failure BEFORE sync_proposals -> feedback MUST stay intact (not prematurely cleared)!
 		rawB, err := sql.Open("sqlite", filepath.Join(tmp, "b.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer rawB.Close()
 		if _, err := rawB.Exec(`CREATE TRIGGER fail_links_195 BEFORE INSERT ON knowledge_links BEGIN SELECT RAISE(ABORT, 'tx2 fail'); END;`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals", Actor: "guardian-agent"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "check_drift", RootID: "ws", Actor: "guardian-agent"}); err != nil {

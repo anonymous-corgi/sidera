@@ -188,7 +188,7 @@ func TestSectionC111_112_DeletedMissingRenameRemoveAndBrokenYAMLResilience(t *te
 	if err := os.Rename(oldPath, newPath); err != nil {
 		t.Fatal(err)
 	}
-	pres, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"})
+	pres, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -74,6 +74,9 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 	}
 
 	if want("targets") && len(req.IDs) == 0 && req.AsOf == "" {
+		if err := e.ensureRootsIndexedForRecall(ctx); err != nil {
+			return resp, err
+		}
 		targets, err := e.recallTargets(ctx, req, limit)
 		if err != nil {
 			return resp, err

@@ -101,8 +101,12 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 			repaired, wbWarn = e.retryPendingWriteBacks(ctx, rep.NeedsWriteBack)
 			rep.Warnings = append(rep.Warnings, wbWarn...)
 		}
+		// #211 + #216: Bootstrap any empty active roots and incrementally reconcile
+		// targets modified, added, deleted, or reverted by Sidera on other machines.
+		bootstrapped, targetsSynced, targetsRemoved, recWarns := e.reconcileTargetsAfterProposalSync(ctx)
+		rep.Warnings = append(rep.Warnings, recWarns...)
 		var meta map[string]any
-		if len(rep.Warnings) > 0 || repaired > 0 {
+		if len(rep.Warnings) > 0 || repaired > 0 || bootstrapped > 0 || targetsSynced > 0 || targetsRemoved > 0 {
 			meta = map[string]any{}
 			if len(rep.Warnings) > 0 {
 				meta["warnings"] = rep.Warnings
@@ -110,9 +114,19 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 			if repaired > 0 {
 				meta["writebacks_repaired"] = repaired
 			}
+			if bootstrapped > 0 {
+				meta["bootstrapped_roots"] = bootstrapped
+			}
+			if targetsSynced > 0 {
+				meta["targets_synced"] = targetsSynced
+			}
+			if targetsRemoved > 0 {
+				meta["targets_removed"] = targetsRemoved
+			}
 		}
 		return memory.DiscoverResponse{
 			Status:          "ok",
+			IndexedCount:    targetsSynced,
 			SyncedProposals: rep.SyncedProposals,
 			Meta:            meta,
 		}, nil
@@ -774,6 +788,7 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	skippedFiles := 0
 	missingMarked := 0
 	curationExported := 0
+	unacceptedEdits := 0
 
 	if dualWarn := e.dualCurationOverlayWarning(); dualWarn != "" {
 		warnings = append(warnings, dualWarn)
@@ -823,6 +838,13 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, req.IgnoreGlobs, "", false, false)
 		seenRelPaths := make(map[string]bool)
 		walkHadErr := false
+
+		// #211 point 4: A fresh DB / empty root takes disk as its initial baseline.
+		// Once a root already has baseline rows, only human or privileged guardian/
+		// curation actors (and NEVER unprivileged worker MCP) accept out-of-band edits.
+		var existingRootTargets int
+		_ = e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&existingRootTargets)
+		acceptBaseline := existingRootTargets == 0 || e.canAcceptDriftBaseline(req.Actor, req)
 
 		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -893,9 +915,12 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 
 			seenRelPaths[cleanRel] = true
 			rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, ov.Targets[makeTargetKey(root.RootID, relSlash)], nil)
-			target, err := e.upsertTargetRowWithOpts(ctx, root, rowInput, preserveCurated)
+			target, unaccepted, err := e.upsertTargetRowWithBaseline(ctx, root, rowInput, preserveCurated, acceptBaseline)
 			if err != nil {
 				return err
+			}
+			if unaccepted {
+				unacceptedEdits++
 			}
 			resp.IndexedCount++
 			resp.Targets = append(resp.Targets, target)
@@ -958,7 +983,11 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 					}
 				}
 				if len(toMark) > 0 {
-					if len(seenRelPaths) == 0 && prevWithinDepth > 0 && !req.Force {
+					if !acceptBaseline {
+						// #211 point 4: Unprivileged bare discover never accepts out-of-band
+						// deletions into the drift baseline; keep rows active so check_drift reports them.
+						unacceptedEdits += len(toMark)
+					} else if len(seenRelPaths) == 0 && prevWithinDepth > 0 && !req.Force {
 						warnings = append(warnings, fmt.Sprintf("root %q yielded 0 indexable files (previously had %d active targets); skipped mark-missing to protect against unmounted/empty mount (pass force=true to override)", root.RootID, prevWithinDepth))
 					} else if prevWithinDepth >= 4 && len(toMark)*2 > prevWithinDepth && !req.Force {
 						warnings = append(warnings, fmt.Sprintf("root %q would mark %d/%d active targets missing (>50%%); skipped bulk mark-missing for safety (pass force=true to override)", root.RootID, len(toMark), prevWithinDepth))
@@ -982,6 +1011,9 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 	}
 	if missingMarked > 0 {
 		resp.Meta["missing_marked"] = missingMarked
+	}
+	if unacceptedEdits > 0 {
+		resp.Meta["unaccepted_edits"] = unacceptedEdits
 	}
 	if skippedFiles > 0 {
 		resp.Meta["skipped_files"] = skippedFiles
@@ -1862,12 +1894,266 @@ func (e *CoreEngine) getTargetByKey(ctx context.Context, targetKey string) (memo
 	return scanTargetSummary(row)
 }
 
+// deleteRemovedTarget removes a target row and its links after Sidera itself
+// removed the file via an applied delete proposal or the revert of an add (#216).
+func (e *CoreEngine) deleteRemovedTarget(ctx context.Context, rootID, relPath string) {
+	if e.handles == nil || e.handles.RW == nil {
+		return
+	}
+	rel := cleanRelPath(relPath)
+	tkey := makeTargetKey(rootID, rel)
+	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM knowledge_targets WHERE root_id = ? AND rel_path = ?`, rootID, rel)
+	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM knowledge_links WHERE src_key = ? OR dst_key = ?`, tkey, tkey)
+}
+
+// canAcceptDriftBaseline reports whether actor/request may advance the drift
+// baseline for out-of-band file edits during a bare discover (#211 point 4).
+// Unprivileged worker MCP calls (without --enable-resolve) NEVER accept.
+func (e *CoreEngine) canAcceptDriftBaseline(actor string, req memory.DiscoverRequest) bool {
+	if req.Options != nil {
+		if unpriv, ok := req.Options["mcp_unprivileged"].(bool); ok && unpriv {
+			return false
+		}
+	}
+	return e.isCurationAuthorized(actor)
+}
+
+// rootHasIndexableFile returns true as soon as it finds one indexable,
+// non-excluded regular file inside root (O(1) fast path for #211 bootstrap).
+func (e *CoreEngine) rootHasIndexableFile(root memory.RootEntry) bool {
+	info, err := os.Stat(root.AbsPath)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	exclPatterns, skipAbs := e.effectiveExclusionsForRoot(root, nil, "", false, false)
+	found := false
+	errStop := errors.New("found")
+	_ = filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || path == root.AbsPath {
+			return nil
+		}
+		rel, err := filepath.Rel(root.AbsPath, path)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		depth := strings.Count(relSlash, "/") + 1
+		if d.IsDir() {
+			if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") || depth > 5 ||
+				isPathExcluded(path, relSlash, true, exclPatterns, skipAbs) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if depth > 5 || skipFileNames[d.Name()] || strings.HasPrefix(d.Name(), ".") ||
+			isPathExcluded(path, relSlash, false, exclPatterns, skipAbs) {
+			return nil
+		}
+		if !indexableExts[strings.ToLower(filepath.Ext(d.Name()))] {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil || fi.Size() > maxIndexedFileBytes || !fi.Mode().IsRegular() {
+			return nil
+		}
+		found = true
+		return errStop
+	})
+	return found
+}
+
+// ensureRootsIndexedForRecall guarantees that recall never silently answers 0
+// results with exit 0 on a machine whose active root has 0 indexed targets
+// while indexable files exist on disk (#211 point 1).
+func (e *CoreEngine) ensureRootsIndexedForRecall(ctx context.Context) error {
+	scanRoots, writeRoots, err := e.listRoots(ctx, false)
+	if err != nil {
+		return nil
+	}
+	allRoots := append(scanRoots, writeRoots...)
+	for _, root := range allRoots {
+		var cnt int
+		if err := e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&cnt); err != nil || cnt > 0 {
+			continue
+		}
+		if !e.rootHasIndexableFile(root) {
+			continue
+		}
+		if e.handles.RW == nil {
+			return fmt.Errorf("%w: active root %q (%s) has 0 indexed targets while indexable files exist on disk; run 'sidera discover --sync-proposals' or 'sidera discover' first", memory.ErrConflict, root.RootID, root.AbsPath)
+		}
+		if _, perr := e.discoverPresaturate(ctx, memory.DiscoverRequest{
+			Mode:      "presaturate",
+			RootPaths: []string{root.AbsPath},
+		}); perr != nil {
+			return fmt.Errorf("bootstrap recall index for root %q: %w", root.RootID, perr)
+		}
+	}
+	return nil
+}
+
+// reconcileTargetsAfterProposalSync runs after syncProposalsFromMarkdown to:
+//  1. Bootstrap any active root that has 0 indexed targets while indexable files exist (#211 pt 1).
+//  2. Incrementally re-index or remove targets changed, added, deleted, or reverted
+//     by Sidera on other machines (O(changed targets), #211 pt 2 & #216).
+func (e *CoreEngine) reconcileTargetsAfterProposalSync(ctx context.Context) (bootstrapped, synced, removed int, warnings []string) {
+	if e.handles == nil || e.handles.RW == nil {
+		return 0, 0, 0, nil
+	}
+
+	// 1. Bootstrap any empty active root with indexable files on disk.
+	scanRoots, writeRoots, err := e.listRoots(ctx, false)
+	if err == nil {
+		for _, root := range append(scanRoots, writeRoots...) {
+			var cnt int
+			if e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&cnt) != nil || cnt > 0 {
+				continue
+			}
+			if !e.rootHasIndexableFile(root) {
+				continue
+			}
+			if _, perr := e.discoverPresaturate(ctx, memory.DiscoverRequest{
+				Mode:      "presaturate",
+				RootPaths: []string{root.AbsPath},
+			}); perr != nil {
+				warnings = append(warnings, fmt.Sprintf("bootstrap index for root %q failed: %v", root.RootID, perr))
+			} else {
+				bootstrapped++
+			}
+		}
+	}
+
+	// 2. Reconcile targets touched by applied/reverted file proposals against disk.
+	rows, qerr := e.handles.RO.QueryContext(ctx, `
+		SELECT p.proposal_id, p.status, p.change_kind, fs.root_id, fs.rel_path,
+		       fs.existed, fs.pre_sha, fs.post_sha, fs.pre_content
+		FROM file_snapshots fs
+		JOIN proposals p ON p.proposal_id = fs.proposal_id
+		WHERE p.status IN ('applied', 'reverted')
+		  AND p.kind IN ('file_patch', 'promote_to_target')
+		  AND (p.snapshot_id = '' OR fs.snapshot_id = p.snapshot_id)
+		ORDER BY COALESCE(NULLIF(p.resolved_at, ''), fs.created_at) DESC, fs.created_at DESC`)
+	if qerr != nil {
+		return bootstrapped, synced, removed, warnings
+	}
+	type latestOp struct {
+		propID     string
+		status     string
+		changeKind string
+		rootID     string
+		relPath    string
+		existed    bool
+		preSHA     string
+		postSHA    string
+		preContent []byte
+	}
+	seenTarget := make(map[string]bool)
+	var ops []latestOp
+	for rows.Next() {
+		var op latestOp
+		var existedInt int
+		if rows.Scan(&op.propID, &op.status, &op.changeKind, &op.rootID, &op.relPath, &existedInt, &op.preSHA, &op.postSHA, &op.preContent) != nil {
+			continue
+		}
+		op.relPath = cleanRelPath(op.relPath)
+		op.existed = existedInt == 1
+		key := makeTargetKey(op.rootID, op.relPath)
+		if seenTarget[key] {
+			continue
+		}
+		seenTarget[key] = true
+		ops = append(ops, op)
+	}
+	rows.Close()
+
+	rootCache := make(map[string]*memory.RootEntry)
+	for _, op := range ops {
+		root, ok := rootCache[op.rootID]
+		if !ok {
+			if r, rerr := e.getRootByID(ctx, op.rootID); rerr == nil && r.Status == "active" {
+				rc := r
+				root = &rc
+			}
+			rootCache[op.rootID] = root
+		}
+		if root == nil {
+			continue
+		}
+		// Skip non-indexable extensions or excluded paths.
+		if !indexableExts[strings.ToLower(filepath.Ext(op.relPath))] {
+			continue
+		}
+
+		var curHash, curStatus string
+		hasTarget := e.handles.RO.QueryRowContext(ctx,
+			`SELECT content_hash, status FROM knowledge_targets WHERE root_id = ? AND rel_path = ?`,
+			op.rootID, op.relPath,
+		).Scan(&curHash, &curStatus) == nil
+
+		shouldExist := (op.status == "applied" && op.changeKind != "delete") ||
+			(op.status == "reverted" && op.existed)
+
+		if shouldExist {
+			expectedSHA := op.postSHA
+			if op.status == "reverted" {
+				expectedSHA = op.preSHA
+			}
+			if expectedSHA == "" {
+				continue
+			}
+			if hasTarget && curStatus == "active" && strings.EqualFold(curHash, expectedSHA) {
+				continue // Already up to date (zero disk I/O!)
+			}
+			confined, cerr := confinedPath(root.AbsPath, op.relPath, false)
+			if cerr != nil {
+				continue
+			}
+			diskBytes, rerr := os.ReadFile(confined)
+			if rerr != nil {
+				continue
+			}
+			if !strings.EqualFold(sha256Hex(diskBytes), expectedSHA) {
+				// Disk has an out-of-band edit on top; NEVER overwrite baseline!
+				continue
+			}
+			if rerr := e.reindexSingleTargetWithPre(ctx, *root, op.relPath, confined, op.preContent, op.existed, true); rerr != nil {
+				warnings = append(warnings, fmt.Sprintf("reconcile target %s:%s from proposal %q failed: %v", op.rootID, op.relPath, op.propID, rerr))
+				continue
+			}
+			synced++
+		} else {
+			// Applied delete or reverted add: file was removed by Sidera (#216).
+			if !hasTarget {
+				continue // Already removed
+			}
+			fullPath := filepath.Join(root.AbsPath, filepath.FromSlash(op.relPath))
+			if _, serr := os.Stat(fullPath); errors.Is(serr, os.ErrNotExist) {
+				e.deleteRemovedTarget(ctx, op.rootID, op.relPath)
+				removed++
+			}
+		}
+	}
+
+	return bootstrapped, synced, removed, warnings
+}
+
 func (e *CoreEngine) upsertTargetRowWithOpts(
 	ctx context.Context,
 	root memory.RootEntry,
 	in targetUpsertInput,
 	preserveCurated bool,
 ) (memory.TargetSummary, error) {
+	t, _, err := e.upsertTargetRowWithBaseline(ctx, root, in, preserveCurated, true)
+	return t, err
+}
+
+func (e *CoreEngine) upsertTargetRowWithBaseline(
+	ctx context.Context,
+	root memory.RootEntry,
+	in targetUpsertInput,
+	preserveCurated bool,
+	acceptBaseline bool,
+) (memory.TargetSummary, bool, error) {
 	nowStr := e.nowRFC3339()
 	relSlash := cleanRelPath(in.RelPath)
 	targetKey := makeTargetKey(root.RootID, relSlash)
@@ -1891,8 +2177,27 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		&prevEnrichedSummary, &prevAliases, &prevVerifiedAt, &prevEnrichedHash,
 	) == nil
 
+	diskHash := in.ContentHash
+	storedHash := diskHash
+	unaccepted := false
+	if !acceptBaseline {
+		if hasExisting {
+			if prevHash != diskHash {
+				// Keep accepted baseline hash untouched (or "" if previously untracked)
+				// while still refreshing recall index fields!
+				storedHash = prevHash
+				unaccepted = true
+			}
+		} else {
+			// Brand-new file outside Sidera on an already-indexed root: make it
+			// recallable immediately, but mark baseline unaccepted (content_hash = '').
+			storedHash = ""
+			unaccepted = true
+		}
+	}
+
 	contentChangedAt := nowStr
-	if hasExisting && prevHash == in.ContentHash && prevChangedAt != "" {
+	if hasExisting && prevHash == diskHash && prevChangedAt != "" {
 		contentChangedAt = prevChangedAt
 	} else if !hasExisting && in.FileModTime != "" {
 		// #126: On first index / rebuild, initialize content_changed_at from the
@@ -1900,7 +2205,7 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		contentChangedAt = in.FileModTime
 	}
 	if preserveCurated && hasExisting {
-		fileChanged := prevHash != "" && prevHash != in.ContentHash
+		fileChanged := prevHash != "" && prevHash != diskHash
 		if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
 			in.EnrichedSummary = prevEnrichedSummary
 		}
@@ -1989,15 +2294,15 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		marshalJSONString(in.Tags, "[]"), marshalJSONString(in.Aliases, "[]"),
 		in.KnowledgeKind, in.Volatility, in.CanonicalStatus, in.SupersededBy,
 		clampAuthorityWeight(in.AuthorityWeight), in.VerifiedAt, in.EnrichedHash,
-		in.ContentHash, contentChangedAt, in.PromotionPolicy, nowStr, nowStr,
+		storedHash, contentChangedAt, in.PromotionPolicy, nowStr, nowStr,
 	)
 	if err != nil {
-		return memory.TargetSummary{}, fmt.Errorf("upsert knowledge_target: %w", err)
+		return memory.TargetSummary{}, false, fmt.Errorf("upsert knowledge_target: %w", err)
 	}
 
-	// #120: When target file content actually changes, auto-clear prior misleading
-	// feedback tied to the previous content_hash so fixed docs recover immediately!
-	if hasExisting && prevHash != "" && prevHash != in.ContentHash {
+	// #120: When target file content actually changes and is accepted into the
+	// baseline, auto-clear prior misleading feedback tied to the previous content_hash.
+	if acceptBaseline && hasExisting && prevHash != "" && prevHash != diskHash {
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE target_stats SET negative_count = 0 WHERE target_key = ?`, targetKey)
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE target_feedback_events SET cleared_at = ? WHERE target_key = ? AND signal = 'misleading' AND cleared_at = ''`, nowStr, targetKey)
 	}
@@ -2023,13 +2328,13 @@ func (e *CoreEngine) upsertTargetRowWithOpts(
 		AuthorityWeight:  clampAuthorityWeight(in.AuthorityWeight),
 		VerifiedAt:       in.VerifiedAt,
 		EnrichedHash:     in.EnrichedHash,
-		ContentHash:      in.ContentHash,
+		ContentHash:      storedHash,
 		ContentChangedAt: contentChangedAt,
 		PromotionPolicy:  in.PromotionPolicy,
 		Status:           "active",
 		LastIndexedAt:    nowStr,
 		UpdatedAt:        nowStr,
-	}, nil
+	}, unaccepted, nil
 }
 
 type manifestEntry struct {
@@ -2338,6 +2643,12 @@ func (e *CoreEngine) computeDriftDetailed(
 		if err := rows.Scan(&r.targetID, &r.rootID, &r.relPath, &r.rootAbs, &r.exclJSON, &r.role, &r.scope, &r.hash, &r.status); err != nil {
 			rows.Close()
 			return nil, nil, err
+		}
+		// #211 point 4: Rows with empty content_hash were indexed for recall by an
+		// unprivileged worker discover without being accepted into the drift baseline;
+		// leave them out of trackedSet so check_drift --untracked still reports them!
+		if r.hash == "" {
+			continue
 		}
 		trackedSet[r.rootID+"::"+filepath.ToSlash(r.relPath)] = true
 		if scopePrefixMatch(r.scope, scopePrefix) {

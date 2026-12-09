@@ -42,7 +42,7 @@ func TestSectionD116_117_122_ProportionalBM25SupersededInvariantExplicitFilterAn
 	}
 	defer eng.Close()
 
-	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 	// Mark runbook.md as explicitly superseded by deploy-guide.md.
@@ -187,7 +187,7 @@ func TestSectionD118_SubassetParentLiftingRespectsFiltersAndDemotion(t *testing.
 	}
 	defer eng.Close()
 
-	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 	// Archive archived-skill/SKILL.md.
@@ -276,7 +276,7 @@ func TestSectionD120_121_119_FeedbackDedupeAutoClearDecaySingleCJKAndTelemetryDr
 	}
 	defer eng.Close()
 
-	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -347,7 +347,7 @@ func TestSectionD120_121_119_FeedbackDedupeAutoClearDecaySingleCJKAndTelemetryDr
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(lockDoc, []byte("# Go 并发锁指南 (Fixed)\n\n使用 sync.Mutex 与 RWMutex 正确加锁。\n"), 0o644)
-	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate"}); err != nil {
+	if _, err := eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"}); err != nil {
 		t.Fatal(err)
 	}
 	rFixed, err := eng.Recall(ctx, memory.RecallRequest{
