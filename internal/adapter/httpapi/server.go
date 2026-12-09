@@ -126,6 +126,12 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 		}
 		return eng.Write(ctx, req)
 	})
+	mountVerb(mux, "POST /v1/watch", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, _ bool, req memory.WatchRequest) (memory.WatchResponse, error) {
+		if req.TimeoutSeconds <= 0 || req.TimeoutSeconds > 300 {
+			req.TimeoutSeconds = 55
+		}
+		return eng.Watch(ctx, req)
+	})
 	mountVerb(mux, "POST /v1/discover", opts.AuthToken, opts.AdminToken, false, func(ctx context.Context, isAdmin bool, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
 		if err := rejectWorkerHumanActor(isAdmin, req.Actor); err != nil {
 			return memory.DiscoverResponse{}, err

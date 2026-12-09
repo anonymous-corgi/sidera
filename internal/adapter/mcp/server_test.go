@@ -48,7 +48,7 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatalf("expected 6 MCP tools by default (opt-in resolve), got %d", len(dListed.Tools))
 	}
 
-	// Opt-in EnableResolve=true exposes all 7 tools.
+	// Opt-in EnableResolve=true exposes all 8 tools (6 worker + sidera_resolve + sidera_watch).
 	srv := mcpadapter.NewServer(eng, mcpadapter.Options{Version: "0.3.0-test", EnableResolve: true})
 	srvT, cliT := mcp.NewInMemoryTransports()
 
@@ -65,13 +65,13 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	}
 	defer cliSession.Close()
 
-	// Verify all 7 tools are registered.
+	// Verify all 8 tools are registered.
 	listed, err := cliSession.ListTools(ctx, &mcp.ListToolsParams{})
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
-	if len(listed.Tools) != 7 {
-		t.Fatalf("expected 7 MCP tools, got %d", len(listed.Tools))
+	if len(listed.Tools) != 8 {
+		t.Fatalf("expected 8 MCP tools, got %d", len(listed.Tools))
 	}
 
 	// Call sidera_record via MCP.

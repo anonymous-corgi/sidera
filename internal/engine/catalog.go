@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/anonymous-corgi/sidera/pkg/memory"
+	"gopkg.in/yaml.v3"
 )
 
 const proposalSelectCols = `
@@ -70,6 +73,8 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 	switch view {
 	case "l0":
 		return e.catalogL0(ctx, req, resp)
+	case "index":
+		return e.catalogIndex(ctx, req, resp)
 	case "roots":
 		scanRoots, writeRoots, err := e.listRoots(ctx, req.IncludeDormant)
 		if err != nil {
@@ -110,8 +115,112 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		resp.AuditEvents = events
 		return resp, nil
 	default:
-		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, roots, targets, sources, proposals, or audit)", view)
+		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, index, roots, targets, sources, proposals, or audit)", view)
 	}
+}
+
+// extractFrontmatterDescription reads only the YAML frontmatter description
+// field from a Markdown file if present (used by #213 catalog --view index).
+func extractFrontmatterDescription(absPath string) string {
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return ""
+	}
+	s := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if !strings.HasPrefix(s, "---\n") {
+		return ""
+	}
+	rest := strings.TrimPrefix(s, "---\n")
+	idx := strings.Index(rest, "\n---")
+	if idx < 0 {
+		return ""
+	}
+	var fm struct {
+		Description string `yaml:"description"`
+	}
+	if err := yaml.Unmarshal([]byte(rest[:idx]), &fm); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(fm.Description)
+}
+
+// catalogIndex implements #213: compact one-line-per-active-document view
+// replacing hand-maintained index files. Returns path, title, and when_to_use
+// (frontmatter description, else enriched_summary/summary) with an explicit
+// size bound, total count, and truncated flag.
+func (e *CoreEngine) catalogIndex(ctx context.Context, req memory.CatalogRequest, resp memory.CatalogResponse) (memory.CatalogResponse, error) {
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	maxTokens := req.MaxTokens
+
+	rows, err := e.handles.RO.QueryContext(ctx, `
+		SELECT t.root_id, t.rel_path, r.abs_path, t.scope, t.title, t.summary, t.enriched_summary
+		FROM knowledge_targets t
+		JOIN knowledge_roots r ON r.root_id = t.root_id
+		WHERE t.status = 'active' AND r.status = 'active'
+		ORDER BY t.root_id ASC, t.rel_path ASC`)
+	if err != nil {
+		return resp, err
+	}
+	defer rows.Close()
+
+	var entries []memory.IndexEntry
+	total := 0
+	for rows.Next() {
+		var rid, rel, rootAbs, scope, title, summary, enriched string
+		if err := rows.Scan(&rid, &rel, &rootAbs, &scope, &title, &summary, &enriched); err != nil {
+			return resp, err
+		}
+		if !scopePrefixMatch(scope, req.ScopePrefix) {
+			continue
+		}
+		total++
+		if len(entries) >= limit {
+			continue
+		}
+		when := extractFrontmatterDescription(filepath.Join(rootAbs, filepath.FromSlash(rel)))
+		if when == "" {
+			when = strings.TrimSpace(enriched)
+		}
+		if when == "" {
+			when = strings.TrimSpace(summary)
+		}
+		// Keep compact single-line representation.
+		when = strings.Join(strings.Fields(when), " ")
+		if len([]rune(when)) > 200 {
+			when = truncateRunes(when, 197) + "..."
+		}
+		entries = append(entries, memory.IndexEntry{
+			RootID:    rid,
+			RelPath:   cleanRelPath(rel),
+			Title:     strings.TrimSpace(title),
+			WhenToUse: when,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return resp, err
+	}
+
+	truncated := total > len(entries)
+	if maxTokens > 0 {
+		estimate := func(list []memory.IndexEntry) int {
+			b, _ := json.Marshal(list)
+			return (len(b) + 3) / 4
+		}
+		for len(entries) > 0 && estimate(entries) > maxTokens {
+			entries = entries[:len(entries)-1]
+			truncated = true
+		}
+		resp.EstimatedTokens = estimate(entries)
+	}
+
+	resp.IndexEntries = entries
+	resp.TargetsTotal = total
+	resp.TargetsTruncated = truncated
+	resp.Truncated = truncated
+	return resp, nil
 }
 
 func (e *CoreEngine) catalogL0(ctx context.Context, req memory.CatalogRequest, resp memory.CatalogResponse) (memory.CatalogResponse, error) {

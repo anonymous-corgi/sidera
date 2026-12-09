@@ -105,8 +105,10 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		// targets modified, added, deleted, or reverted by Sidera on other machines.
 		bootstrapped, targetsSynced, targetsRemoved, recWarns := e.reconcileTargetsAfterProposalSync(ctx)
 		rep.Warnings = append(rep.Warnings, recWarns...)
+		// #212: Flush any locally-buffered offline usage signals into the shared store.
+		signalsFlushed := e.flushPendingUsageSignals(ctx)
 		var meta map[string]any
-		if len(rep.Warnings) > 0 || repaired > 0 || bootstrapped > 0 || targetsSynced > 0 || targetsRemoved > 0 {
+		if len(rep.Warnings) > 0 || repaired > 0 || bootstrapped > 0 || targetsSynced > 0 || targetsRemoved > 0 || signalsFlushed > 0 {
 			meta = map[string]any{}
 			if len(rep.Warnings) > 0 {
 				meta["warnings"] = rep.Warnings
@@ -122,6 +124,9 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 			}
 			if targetsRemoved > 0 {
 				meta["targets_removed"] = targetsRemoved
+			}
+			if signalsFlushed > 0 {
+				meta["signals_flushed"] = signalsFlushed
 			}
 		}
 		return memory.DiscoverResponse{

@@ -45,6 +45,11 @@ type Engine interface {
 	// audit trail), queues a pending proposal, or refuses before mutating.
 	Write(ctx context.Context, req WriteRequest) (WriteResponse, error)
 
+	// Watch blocks until new store events (direct applies, pending proposals,
+	// reverts, or cross-machine usage signals) arrive after req.Cursor, or until
+	// req.TimeoutSeconds elapses — enabling zero-polling background maintenance.
+	Watch(ctx context.Context, req WatchRequest) (WatchResponse, error)
+
 	// Close releases underlying database resources.
 	Close() error
 }

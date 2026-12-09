@@ -186,9 +186,6 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		}
 		return e.resolveRetireSource(ctx, prop, req, defaultActor(actor), nowStr)
 	case "flag_suspect":
-		if req.DryRun {
-			return memory.ResolveResponse{Status: "dry_run", DryRun: true, Proposal: &prop, Meta: e.attachConfigMeta(map[string]any{"would_status": "applied"})}, nil
-		}
 		return e.resolveFlagSuspect(ctx, prop, req, defaultActor(actor), nowStr)
 	case "custom":
 		if req.DryRun {
@@ -1898,6 +1895,13 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			}),
 		}, nil
 	}
+	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
+		Kind:       "proposal_reverted",
+		ProposalID: req.ProposalID,
+		TargetRef:  updated.TargetRef,
+		Actor:      actor,
+		Summary:    req.Reason,
+	})
 	return memory.ResolveResponse{
 		Status:      "reverted",
 		Proposal:    &updated,
@@ -2092,9 +2096,32 @@ func (e *CoreEngine) resolveFlagSuspect(
 	req memory.ResolveRequest,
 	actor, nowStr string,
 ) (memory.ResolveResponse, error) {
+	// #215: Dry-run and live approve run the exact same validation checks on
+	// every flag_suspect proposal (payload.archive, target memory existence,
+	// and active/candidate status).
 	archive, ok := prop.Payload["archive"].(bool)
 	if !ok || !archive {
-		return memory.ResolveResponse{}, fmt.Errorf("%w: flag_suspect proposal %q has no actionable payload (set payload.archive=true to archive target memory)", memory.ErrInvalidInput, prop.ProposalID)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: flag_suspect proposal %q has no actionable payload (set payload.archive=true to archive target memory; for documents use 'sidera reflect feedback --signal misleading')", memory.ErrInvalidInput, prop.ProposalID)
+	}
+
+	if req.DryRun {
+		before, err := e.getMemoryByID(ctx, prop.TargetRef)
+		if err != nil {
+			return memory.ResolveResponse{}, err
+		}
+		if before == nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: memory %q not found", memory.ErrNotFound, prop.TargetRef)
+		}
+		if before.Status != "active" && before.Status != "candidate" {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: cannot archive memory %q with status %q (expected active or candidate)", memory.ErrConflict, prop.TargetRef, before.Status)
+		}
+		return memory.ResolveResponse{
+			Status:      "dry_run",
+			DryRun:      true,
+			Proposal:    &prop,
+			AffectedIDs: []string{prop.TargetRef},
+			Meta:        e.attachConfigMeta(map[string]any{"would_status": "applied"}),
+		}, nil
 	}
 
 	tx, err := e.handles.RW.BeginTx(ctx, nil)

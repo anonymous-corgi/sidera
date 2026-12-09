@@ -204,6 +204,18 @@ func (e *CoreEngine) recordRecallTelemetryBestEffort(
 		}
 	}
 	_ = tx.Commit()
+
+	// #212: Propagate zero-hit queries across machines via <proposal_store>/signals/
+	// (best-effort; buffers locally in sidera_meta when the store is unavailable).
+	if len(resp.Memories) == 0 && len(resp.Targets) == 0 && len(resp.Sources) == 0 {
+		e.emitUsageSignalBestEffort(ctx, memory.UsageSignal{
+			Kind:      "zero_hit_query",
+			Actor:     actor,
+			Query:     strings.TrimSpace(req.Query),
+			Scope:     req.Scope,
+			CreatedAt: nowStr,
+		})
+	}
 }
 
 func escapeSQLLike(s string) string {

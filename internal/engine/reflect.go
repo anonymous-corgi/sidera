@@ -38,8 +38,10 @@ func (e *CoreEngine) Reflect(ctx context.Context, req memory.ReflectRequest) (me
 		return e.reflectFeedback(ctx, req)
 	case "dismiss":
 		return e.reflectDismiss(ctx, req)
+	case "compact_signals":
+		return e.compactSharedSignals(ctx, req.Actor)
 	default:
-		return memory.ReflectResponse{}, fmt.Errorf("%w: unsupported reflect mode %q (expected diagnose, propose, feedback, or dismiss)", memory.ErrInvalidInput, req.Mode)
+		return memory.ReflectResponse{}, fmt.Errorf("%w: unsupported reflect mode %q (expected diagnose, propose, feedback, dismiss, or compact_signals)", memory.ErrInvalidInput, req.Mode)
 	}
 }
 
@@ -176,6 +178,15 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 			resp.DirectApplies = directs
 			ensureMeta()
 			resp.Meta["direct_applies_total"] = len(directs)
+		}
+	}
+
+	if want("shared_signals") {
+		sigs, err := e.buildSharedSignalsReport(ctx, req.Scope, req.Since)
+		if err != nil {
+			recordSectionErr("shared_signals", err)
+		} else {
+			resp.SharedSignals = sigs
 		}
 	}
 
@@ -1528,6 +1539,18 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 	}
 	_ = e.logAudit(ctx, e.handles.RW, "target.feedback", "target", targetKey, actor, nil, fbAfter)
 
+	// #212: Propagate target feedback across machines via <proposal_store>/signals/.
+	e.emitUsageSignalBestEffort(ctx, memory.UsageSignal{
+		Kind:        "target_feedback",
+		Actor:       actor,
+		TargetKey:   targetKey,
+		Scope:       target.Scope,
+		Signal:      sig,
+		Note:        fb.Note,
+		ContentHash: target.ContentHash,
+		CreatedAt:   nowStr,
+	})
+
 	refreshed, _ := e.getTargetByKey(ctx, targetKey)
 	if refreshed.TargetKey != "" {
 		target = refreshed
@@ -1707,6 +1730,11 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	}
 	if strings.TrimSpace(d.Scope) == "" || strings.TrimSpace(d.TargetRef) == "" || strings.TrimSpace(d.Summary) == "" {
 		return memory.ReflectResponse{}, fmt.Errorf("%w: scope, target_ref, and summary are required for proposal", memory.ErrInvalidInput)
+	}
+	// #215: Refuse flag_suspect on document targets (<root_id>:<rel_path>) at propose
+	// time; documents report issues via cross-machine misleading feedback (#212).
+	if d.Kind == "flag_suspect" && strings.Contains(d.TargetRef, ":") {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: flag_suspect applies to memories only; to report a wrong or outdated document (%q), run 'sidera reflect feedback --target-key %s --signal misleading --note \"<evidence>\"'", memory.ErrInvalidInput, d.TargetRef, d.TargetRef)
 	}
 
 	if strings.TrimSpace(d.BaseSHA) != "" && !isValidSHA256Hex(d.BaseSHA) {
@@ -1905,6 +1933,14 @@ func (e *CoreEngine) proposeAdd(ctx context.Context, d memory.ProposalDraft, act
 	if err != nil {
 		return memory.ReflectResponse{}, err
 	}
+
+	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
+		Kind:       "proposal_pending",
+		ProposalID: prop.ProposalID,
+		TargetRef:  prop.TargetRef,
+		Actor:      actor,
+		Summary:    prop.Summary,
+	})
 
 	resp := memory.ReflectResponse{
 		Mode:     "propose",
@@ -2199,6 +2235,14 @@ func (e *CoreEngine) proposeSupersede(ctx context.Context, d memory.ProposalDraf
 	if err != nil {
 		return memory.ReflectResponse{}, err
 	}
+
+	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
+		Kind:       "proposal_updated",
+		ProposalID: updated.ProposalID,
+		TargetRef:  updated.TargetRef,
+		Actor:      actor,
+		Summary:    updated.Summary,
+	})
 
 	resp := memory.ReflectResponse{
 		Mode:     "propose",

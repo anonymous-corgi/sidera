@@ -282,6 +282,8 @@ func IsPrivilegedReflectRequest(req memory.ReflectRequest) bool {
 	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
 	case "dismiss":
 		return req.Dismiss == nil || !req.Dismiss.List
+	case "compact_signals":
+		return true
 	case "feedback":
 		if req.Feedback == nil {
 			return false

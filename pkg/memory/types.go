@@ -210,13 +210,21 @@ type AuditEvent struct {
 // 1. Catalog — L0 Atlas & Metadata Views (Read-Only)
 // ---------------------------------------------------------------------------
 
+// IndexEntry is a compact one-line-per-document catalog entry (#213).
+type IndexEntry struct {
+	RootID    string `json:"root_id"`
+	RelPath   string `json:"rel_path"`
+	Title     string `json:"title"`
+	WhenToUse string `json:"when_to_use"`
+}
+
 type CatalogRequest struct {
-	View           string         `json:"view,omitempty" jsonschema:"View mode: l0 (default), roots, targets, sources, proposals, or audit"`
+	View           string         `json:"view,omitempty" jsonschema:"View mode: l0 (default), index, roots, targets, sources, proposals, or audit"`
 	ScopePrefix    string         `json:"scope_prefix,omitempty" jsonschema:"Optional scope prefix filter (e.g. domain:finance)"`
 	Status         string         `json:"status,omitempty" jsonschema:"Optional status filter for proposals/sources/targets"`
 	EntityID       string         `json:"entity_id,omitempty" jsonschema:"Optional entity_id filter for audit view"`
 	IncludeDormant bool           `json:"include_dormant,omitempty" jsonschema:"Include dormant sources or non-active roots"`
-	MaxTokens      int            `json:"max_tokens,omitempty" jsonschema:"Soft token budget for view=l0 (defaults to config catalog_max_tokens)"`
+	MaxTokens      int            `json:"max_tokens,omitempty" jsonschema:"Soft token budget for view=l0 or view=index"`
 	Limit          int            `json:"limit,omitempty" jsonschema:"Maximum items for list views"`
 	Options        map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
@@ -227,12 +235,15 @@ type CatalogResponse struct {
 	ScanRoots          []RootEntry     `json:"scan_roots,omitempty"`
 	WriteRoots         []RootEntry     `json:"write_roots,omitempty"`
 	Targets            []TargetSummary `json:"targets,omitempty"`
+	IndexEntries       []IndexEntry    `json:"index_entries,omitempty"`
 	Sources            []SourceEntry   `json:"sources,omitempty"`
 	Proposals          []Proposal      `json:"proposals,omitempty"`
 	AuditEvents        []AuditEvent    `json:"audit_events,omitempty"`
 	PendingProposals   int             `json:"pending_proposals"`
 	ProposalsTotal     int             `json:"proposals_total,omitempty"`
 	ProposalsTruncated bool            `json:"proposals_truncated,omitempty"`
+	TargetsTotal       int             `json:"targets_total,omitempty"`
+	TargetsTruncated   bool            `json:"targets_truncated,omitempty"`
 	EstimatedTokens    int             `json:"estimated_tokens,omitempty"`
 	Truncated          bool            `json:"truncated,omitempty"`
 	Meta               map[string]any  `json:"meta,omitempty"`
@@ -573,10 +584,54 @@ type DirectApplyEntry struct {
 	HasLaterUpdate bool   `json:"has_later_update"`
 }
 
+// UsageSignal is a cross-machine zero-hit query or target feedback event
+// propagated through <proposal_store>/signals/ (#212).
+type UsageSignal struct {
+	SignalID    string `json:"signal_id"`
+	Kind        string `json:"kind"` // zero_hit_query | target_feedback
+	MachineID   string `json:"machine_id"`
+	Actor       string `json:"actor"`
+	CreatedAt   string `json:"created_at"`
+	Query       string `json:"query,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	TargetKey   string `json:"target_key,omitempty"`
+	Signal      string `json:"signal,omitempty"` // misleading | adopted | verified | clear_misleading
+	Note        string `json:"note,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+}
+
+// FoldedQueryCount summarizes compacted zero-hit queries across machines (#212).
+type FoldedQueryCount struct {
+	Query      string `json:"query"`
+	Count      int    `json:"count"`
+	LastActor  string `json:"last_actor,omitempty"`
+	LastSeenAt string `json:"last_seen_at"`
+}
+
+// FoldedTargetCount summarizes compacted target feedback signals across machines (#212).
+type FoldedTargetCount struct {
+	TargetKey  string `json:"target_key"`
+	Signal     string `json:"signal"`
+	Count      int    `json:"count"`
+	LastActor  string `json:"last_actor,omitempty"`
+	LastNote   string `json:"last_note,omitempty"`
+	LastSeenAt string `json:"last_seen_at"`
+}
+
+// SharedSignalsReport aggregates cross-machine zero-hit queries and misleading
+// feedback from <proposal_store>/signals/ (read-only list; #212).
+type SharedSignalsReport struct {
+	ZeroHitQueries     []UsageSignal       `json:"zero_hit_queries,omitempty"`
+	MisleadingFeedback []UsageSignal       `json:"misleading_feedback,omitempty"`
+	FoldedQueries      []FoldedQueryCount  `json:"folded_queries,omitempty"`
+	FoldedTargets      []FoldedTargetCount `json:"folded_targets,omitempty"`
+	SignalFileCount    int                 `json:"signal_file_count"`
+}
+
 type ReflectRequest struct {
-	Mode     string               `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), feedback (record target adoption/verification/misleading/clear_misleading signal), or dismiss (suppress a reviewed diagnose finding)"`
+	Mode     string               `json:"mode,omitempty" jsonschema:"diagnose (default, strictly read-only), propose (4-way proposal admission), feedback (record target adoption/verification/misleading/clear_misleading signal), dismiss (suppress a reviewed diagnose finding), or compact_signals (fold old cross-machine signal files into summary counts)"`
 	Scope    string               `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
-	Tasks    []string             `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, direct_applies, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies (defaults to all)"`
+	Tasks    []string             `json:"tasks,omitempty" jsonschema:"Diagnostic checks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, direct_applies, shared_signals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies (defaults to all)"`
 	Since    string               `json:"since,omitempty" jsonschema:"Optional RFC3339 lower bound filter for direct_applies / shared_signals tasks"`
 	Proposal *ProposalDraft       `json:"proposal,omitempty" jsonschema:"Proposal draft when mode=propose"`
 	Feedback *TargetFeedbackInput `json:"feedback,omitempty" jsonschema:"Target usage/accuracy feedback when mode=feedback"`
@@ -597,6 +652,7 @@ type ReflectResponse struct {
 	FileDrift            []DriftItem             `json:"file_drift,omitempty"`
 	PendingProposals     []Proposal              `json:"pending_proposals,omitempty"`
 	DirectApplies        []DirectApplyEntry      `json:"direct_applies,omitempty"`
+	SharedSignals        *SharedSignalsReport    `json:"shared_signals,omitempty"`
 	UnenrichedTargets    []TargetSummary         `json:"unenriched_targets,omitempty"`
 	VersionConflicts     []VersionConflictGroup  `json:"version_conflicts,omitempty"`
 	StaleStatefulTargets []TargetSummary         `json:"stale_stateful_targets,omitempty"`
@@ -644,6 +700,38 @@ type WriteResponse struct {
 	WriteBackPending bool           `json:"writeback_pending,omitempty"`
 	DryRun           bool           `json:"dry_run,omitempty"`
 	Meta             map[string]any `json:"meta,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// 8. Watch — Blocking Event-Driven Change Feed for Continuous Maintenance
+// ---------------------------------------------------------------------------
+
+// WatchEvent represents one store-level change that wakes a blocked maintenance session.
+type WatchEvent struct {
+	EventID    string `json:"event_id"`
+	Kind       string `json:"kind"` // direct_apply | proposal_pending | proposal_updated | proposal_reverted | signal_misleading | signal_zero_hit
+	ProposalID string `json:"proposal_id,omitempty"`
+	TargetRef  string `json:"target_ref,omitempty"`
+	Actor      string `json:"actor,omitempty"`
+	Case       string `json:"case,omitempty"`
+	Summary    string `json:"summary,omitempty"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type WatchRequest struct {
+	Cursor         string   `json:"cursor,omitempty" jsonschema:"Opaque cursor returned by the previous watch call (omit to wait for new events after now; pass '0' to catch up from earliest recorded events)"`
+	Kinds          []string `json:"kinds,omitempty" jsonschema:"Optional event kind filter: direct_apply, proposal_pending, proposal_updated, proposal_reverted, signal_misleading, signal_zero_hit"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"Max seconds to block waiting for events (0 = wait indefinitely until context cancelled)"`
+	PollIntervalMs int      `json:"poll_interval_ms,omitempty" jsonschema:"Internal store check interval in milliseconds (default 1000, min 50)"`
+	Limit          int      `json:"limit,omitempty" jsonschema:"Maximum events returned in one wake-up batch (default 50)"`
+}
+
+type WatchResponse struct {
+	Status     string         `json:"status"` // events | timed_out
+	Events     []WatchEvent   `json:"events,omitempty"`
+	NextCursor string         `json:"next_cursor"`
+	TimedOut   bool           `json:"timed_out,omitempty"`
+	Meta       map[string]any `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

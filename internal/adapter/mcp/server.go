@@ -210,6 +210,19 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 			out, err := eng.Resolve(ctx, in)
 			return nil, out, err
 		})
+
+		mcp.AddTool(s, &mcp.Tool{
+			Name:        "sidera_watch",
+			Description: "Block until new store events (direct applies, pending proposals, reverts, or cross-machine signals) arrive after cursor, or timeout elapses. Keeps MCP timeout bounded (default 55s, max 300s).",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.WatchRequest) (*mcp.CallToolResult, memory.WatchResponse, error) {
+			if in.TimeoutSeconds <= 0 {
+				in.TimeoutSeconds = 55
+			} else if in.TimeoutSeconds > 300 {
+				in.TimeoutSeconds = 300
+			}
+			out, err := eng.Watch(ctx, in)
+			return nil, out, err
+		})
 	}
 
 	return s

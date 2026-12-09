@@ -155,10 +155,13 @@ func (l *LifecycleConfig) UnmarshalYAML(value *yaml.Node) error {
 // synced or shared volume) as the source of truth for proposals and pre-write
 // snapshots, keeping local SQLite rebuildable.
 type ProposalStoreConfig struct {
-	Dir             string `yaml:"dir,omitempty"`
-	ProposalsSubdir string `yaml:"proposals_subdir,omitempty"` // default: "proposals"
-	SnapshotsSubdir string `yaml:"snapshots_subdir,omitempty"` // default: "snapshots"
-	ManifestPath    string `yaml:"manifest_path,omitempty"`    // optional default manifest.json output
+	Dir                      string `yaml:"dir,omitempty"`
+	ProposalsSubdir          string `yaml:"proposals_subdir,omitempty"`            // default: "proposals"
+	SnapshotsSubdir          string `yaml:"snapshots_subdir,omitempty"`            // default: "snapshots"
+	SignalsSubdir            string `yaml:"signals_subdir,omitempty"`              // default: "signals"
+	EventsSubdir             string `yaml:"events_subdir,omitempty"`               // default: "events"
+	MaxSignalFilesPerMachine int    `yaml:"max_signal_files_per_machine,omitempty"` // default: 16
+	ManifestPath             string `yaml:"manifest_path,omitempty"`               // optional default manifest.json output
 }
 
 type RoleRuleConfig struct {
@@ -224,8 +227,11 @@ func Default() Config {
 			GuardianLiveApply:     false,
 		},
 		ProposalStore: ProposalStoreConfig{
-			ProposalsSubdir: "proposals",
-			SnapshotsSubdir: "snapshots",
+			ProposalsSubdir:          "proposals",
+			SnapshotsSubdir:          "snapshots",
+			SignalsSubdir:            "signals",
+			EventsSubdir:             "events",
+			MaxSignalFilesPerMachine: 16,
 		},
 		ScanRoots:       []RootConfig{},
 		WriteRoots:      []RootConfig{},
@@ -578,6 +584,15 @@ func normalize(cfg *Config) {
 	}
 	if cfg.ProposalStore.SnapshotsSubdir == "" {
 		cfg.ProposalStore.SnapshotsSubdir = def.ProposalStore.SnapshotsSubdir
+	}
+	if cfg.ProposalStore.SignalsSubdir == "" {
+		cfg.ProposalStore.SignalsSubdir = def.ProposalStore.SignalsSubdir
+	}
+	if cfg.ProposalStore.EventsSubdir == "" {
+		cfg.ProposalStore.EventsSubdir = def.ProposalStore.EventsSubdir
+	}
+	if cfg.ProposalStore.MaxSignalFilesPerMachine <= 0 {
+		cfg.ProposalStore.MaxSignalFilesPerMachine = def.ProposalStore.MaxSignalFilesPerMachine
 	}
 	for i := range cfg.ScanRoots {
 		if cfg.ScanRoots[i].AccessMode == "" {

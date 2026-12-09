@@ -851,6 +851,36 @@ func NewRootCmd() *cobra.Command {
 	reflectDismissCmd.Flags().StringVar(&disActor, "actor", "", "Authorized guardian/admin/human actor (required unless $SIDERA_ACTOR is set or --list is used)")
 	reflectCmd.AddCommand(reflectDismissCmd)
 
+	var compActor string
+	reflectCompactSignalsCmd := &cobra.Command{
+		Use:   "compact-signals",
+		Short: "Fold cross-machine usage signal JSONL files in proposal_store/signals/ into summary counts (maintenance only)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			eng, cfg, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+			if strings.TrimSpace(compActor) == "" && strings.TrimSpace(os.Getenv("SIDERA_ACTOR")) == "" {
+				return fmt.Errorf("%w: --actor or SIDERA_ACTOR is required for compact-signals", memory.ErrInvalidInput)
+			}
+			actor, err := resolveCLIActorChecked(cfg, compActor, "", true)
+			if err != nil {
+				return err
+			}
+			resp, err := eng.Reflect(cmd.Context(), memory.ReflectRequest{
+				Mode:  "compact_signals",
+				Actor: actor,
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	reflectCompactSignalsCmd.Flags().StringVar(&compActor, "actor", "", "Authorized guardian/maintenance or human actor")
+	reflectCmd.AddCommand(reflectCompactSignalsCmd)
+
 	rootCmd.AddCommand(reflectCmd)
 
 	// -----------------------------------------------------------------------
@@ -1030,6 +1060,45 @@ func NewRootCmd() *cobra.Command {
 	writeCmd.Flags().StringVar(&docWrActor, "actor", "", "Caller identity (defaults to $SIDERA_ACTOR or cli)")
 	writeCmd.Flags().BoolVar(&docWrDryRun, "dry-run", false, "Preview policy/lint/base outcome without writing disk, store, or SQLite")
 	rootCmd.AddCommand(writeCmd)
+
+	// -----------------------------------------------------------------------
+	// watch — blocking event-driven watcher for continuous maintenance
+	// -----------------------------------------------------------------------
+	var watchCursor string
+	var watchKinds []string
+	var watchTimeout, watchPollMs, watchLimit int
+	watchCmd := &cobra.Command{
+		Use:   "watch",
+		Short: "Block until new store events (direct applies, proposals, reverts, or signals) arrive",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			eng, _, err := openEngine(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer eng.Close()
+
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			resp, err := eng.Watch(ctx, memory.WatchRequest{
+				Cursor:         watchCursor,
+				Kinds:          watchKinds,
+				TimeoutSeconds: watchTimeout,
+				PollIntervalMs: watchPollMs,
+				Limit:          watchLimit,
+			})
+			if err != nil && !resp.TimedOut {
+				return err
+			}
+			return printJSON(cmd, resp)
+		},
+	}
+	watchCmd.Flags().StringVar(&watchCursor, "cursor", "", "Opaque cursor from previous watch call (omit to wait for new events; pass '0' to catch up from start)")
+	watchCmd.Flags().StringSliceVar(&watchKinds, "kind", nil, "Optional event kinds: direct_apply, proposal_pending, proposal_updated, proposal_reverted, signal_misleading, signal_zero_hit")
+	watchCmd.Flags().IntVar(&watchTimeout, "timeout", 0, "Max seconds to block waiting (0 = wait indefinitely until an event arrives or SIGINT/SIGTERM)")
+	watchCmd.Flags().IntVar(&watchPollMs, "poll-ms", 1000, "Internal store poll interval in ms (default 1000, min 50)")
+	watchCmd.Flags().IntVar(&watchLimit, "limit", 50, "Max events per wake-up batch")
+	rootCmd.AddCommand(watchCmd)
 
 	// -----------------------------------------------------------------------
 	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))

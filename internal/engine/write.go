@@ -654,6 +654,15 @@ func (e *CoreEngine) directApplyWrite(
 	if _, merr := e.writeProposalMarkdown(updated); merr != nil {
 		return pid, snapID, true, nil
 	}
+	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
+		Kind:       "direct_apply",
+		ProposalID: pid,
+		TargetRef:  targetRef,
+		Actor:      actor,
+		Case:       applyCase,
+		Summary:    summary,
+		CreatedAt:  nowStr,
+	})
 	return pid, snapID, false, nil
 }
 
