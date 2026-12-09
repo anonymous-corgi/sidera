@@ -270,14 +270,14 @@ func buildDSN(absPath string, readOnly bool) string {
 	q := url.Values{}
 	if readOnly {
 		q.Add("mode", "ro")
-		q.Add("_pragma", "busy_timeout(3000)")
+		q.Add("_pragma", "busy_timeout(10000)")
 		q.Add("_pragma", "query_only(ON)")
 	} else {
 		// #128: busy_timeout MUST be applied first before any other pragma.
 		// #119: journal_mode(WAL) is checked read-only in OpenWithOptions and
 		// only written when not already WAL, avoiding write-lock contention on open.
 		q.Add("_txlock", "immediate")
-		q.Add("_pragma", "busy_timeout(5000)")
+		q.Add("_pragma", "busy_timeout(15000)")
 		q.Add("_pragma", "foreign_keys(ON)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 	}

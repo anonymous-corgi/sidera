@@ -222,18 +222,20 @@ type CatalogRequest struct {
 }
 
 type CatalogResponse struct {
-	View             string          `json:"view"`
-	Scopes           []ScopeSummary  `json:"scopes,omitempty"`
-	ScanRoots        []RootEntry     `json:"scan_roots,omitempty"`
-	WriteRoots       []RootEntry     `json:"write_roots,omitempty"`
-	Targets          []TargetSummary `json:"targets,omitempty"`
-	Sources          []SourceEntry   `json:"sources,omitempty"`
-	Proposals        []Proposal      `json:"proposals,omitempty"`
-	AuditEvents      []AuditEvent    `json:"audit_events,omitempty"`
-	PendingProposals int             `json:"pending_proposals"`
-	EstimatedTokens  int             `json:"estimated_tokens,omitempty"`
-	Truncated        bool            `json:"truncated,omitempty"`
-	Meta             map[string]any  `json:"meta,omitempty"`
+	View               string          `json:"view"`
+	Scopes             []ScopeSummary  `json:"scopes,omitempty"`
+	ScanRoots          []RootEntry     `json:"scan_roots,omitempty"`
+	WriteRoots         []RootEntry     `json:"write_roots,omitempty"`
+	Targets            []TargetSummary `json:"targets,omitempty"`
+	Sources            []SourceEntry   `json:"sources,omitempty"`
+	Proposals          []Proposal      `json:"proposals,omitempty"`
+	AuditEvents        []AuditEvent    `json:"audit_events,omitempty"`
+	PendingProposals   int             `json:"pending_proposals"`
+	ProposalsTotal     int             `json:"proposals_total,omitempty"`
+	ProposalsTruncated bool            `json:"proposals_truncated,omitempty"`
+	EstimatedTokens    int             `json:"estimated_tokens,omitempty"`
+	Truncated          bool            `json:"truncated,omitempty"`
+	Meta               map[string]any  `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

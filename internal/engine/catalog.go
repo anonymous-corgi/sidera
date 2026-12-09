@@ -93,11 +93,14 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		resp.Sources = sources
 		return resp, nil
 	case "proposals":
-		proposals, err := e.listProposals(ctx, req.ScopePrefix, req.Status, limit)
+		proposals, total, err := e.listProposals(ctx, req.ScopePrefix, req.Status, limit)
 		if err != nil {
 			return resp, err
 		}
 		resp.Proposals = proposals
+		resp.ProposalsTotal = total
+		resp.ProposalsTruncated = total > len(proposals)
+		resp.Truncated = resp.ProposalsTruncated
 		return resp, nil
 	case "audit":
 		events, err := e.listAuditEvents(ctx, req.EntityID, limit)
@@ -362,7 +365,7 @@ func (e *CoreEngine) listSources(ctx context.Context, scopePrefix, status string
 	return out, rows.Err()
 }
 
-func (e *CoreEngine) listProposals(ctx context.Context, scopePrefix, status string, limit int) ([]memory.Proposal, error) {
+func (e *CoreEngine) listProposals(ctx context.Context, scopePrefix, status string, limit int) ([]memory.Proposal, int, error) {
 	query := `SELECT ` + proposalSelectCols + ` FROM proposals WHERE 1=1`
 	var args []any
 	if status != "" {
@@ -373,25 +376,26 @@ func (e *CoreEngine) listProposals(ctx context.Context, scopePrefix, status stri
 
 	rows, err := e.handles.RO.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
 	var out []memory.Proposal
+	total := 0
 	for rows.Next() {
 		p, err := scanProposal(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if !scopePrefixMatch(p.Scope, scopePrefix) {
 			continue
 		}
-		out = append(out, p)
-		if len(out) >= limit {
-			break
+		total++
+		if len(out) < limit {
+			out = append(out, p)
 		}
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 func scanProposal(scanner interface {

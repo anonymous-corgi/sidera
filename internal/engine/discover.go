@@ -542,6 +542,7 @@ func (e *CoreEngine) adoptRootID(
 	// later Open / sync_proposals runs without leaving shared mirrors stranded.
 	if strings.TrimSpace(e.cfg.ProposalStore.Dir) != "" {
 		if err := enqueuePendingRootAdoptionTx(ctx, tx, pendingRootAdoption{
+			ID:          e.newID("radopt"),
 			OldID:       oldID,
 			NewID:       newID,
 			ProposalIDs: adoptedPropIDs,

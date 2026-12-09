@@ -341,11 +341,64 @@ func renderProposalMarkdown(p memory.Proposal) ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
+// countProposalsUnderDir returns the number of rows in proposals whose
+// payload.source_file lies under propDir.
+func (e *CoreEngine) countProposalsUnderDir(ctx context.Context, propDir string) int {
+	if e.handles == nil || e.handles.RO == nil || strings.TrimSpace(propDir) == "" {
+		return 0
+	}
+	rows, err := e.handles.RO.QueryContext(ctx, `SELECT payload_json FROM proposals`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var pJSON string
+		if rows.Scan(&pJSON) != nil {
+			continue
+		}
+		if sf, ok := stringField(unmarshalMap(pJSON), "source_file"); ok {
+			if isUnderDir(propDir, filepath.Clean(sf)) {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// checkProposalStoreAvailable enforces the unified store-availability rule
+// (#208, Arch P2 #1): when proposals/ does not exist on disk and local SQLite
+// tracks >=1 proposal whose source_file lies under proposals/, treat the store
+// as unavailable (offline or empty unmounted mountpoint).
+func (e *CoreEngine) checkProposalStoreAvailable(ctx context.Context, propDir string) error {
+	if strings.TrimSpace(propDir) == "" {
+		return nil
+	}
+	fi, err := os.Stat(propDir)
+	if err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("%w: proposal_store %q is not a directory", memory.ErrConflict, propDir)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat proposals dir %q: %w", propDir, err)
+	}
+	if tracked := e.countProposalsUnderDir(ctx, propDir); tracked > 0 {
+		return fmt.Errorf("%w: proposal_store unavailable: directory %q is missing while local DB tracks %d proposal(s) from it (remount the store, or recreate an empty %q directory if the store was intentionally cleared)", memory.ErrConflict, propDir, tracked, propDir)
+	}
+	return nil
+}
+
 // writeProposalMarkdown writes/updates proposals/<id>.md atomically when proposal_store is configured,
 // enforcing CAS against higher disk patch_rev or higher monotonic status rank (#32).
 func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
+		return "", err
+	}
+	if err := e.checkProposalStoreAvailable(context.Background(), propDir); err != nil {
 		return "", err
 	}
 	if err := fsutil.EnsureDir(propDir, 0o755); err != nil {
@@ -391,10 +444,18 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 // published (Arch P2a, #204, Arch P2b). Stored in sidera_meta so store outages
 // are retried automatically on later Open / sync_proposals runs.
 type pendingRootAdoption struct {
+	ID          string   `json:"id,omitempty"`
 	OldID       string   `json:"old_id"`
 	NewID       string   `json:"new_id"`
 	ProposalIDs []string `json:"proposal_ids,omitempty"`
 	CreatedAt   string   `json:"created_at"`
+}
+
+func (p pendingRootAdoption) ackKey() string {
+	if strings.TrimSpace(p.ID) != "" {
+		return "id:" + p.ID
+	}
+	return "legacy:" + p.OldID + "\x00" + p.NewID + "\x00" + p.CreatedAt
 }
 
 const pendingRootAdoptionsMetaKey = "pending_root_adoptions"
@@ -426,27 +487,240 @@ func enqueuePendingRootAdoptionTx(ctx context.Context, tx *sql.Tx, entry pending
 	return err
 }
 
-func (e *CoreEngine) savePendingRootAdoptions(ctx context.Context, remaining []pendingRootAdoption) error {
-	if e.handles == nil || e.handles.RW == nil {
+// ackPendingRootAdoptions removes ONLY the completed transition keys from the
+// latest sidera_meta queue inside a short RW transaction so entries enqueued
+// concurrently while disk I/O ran are never discarded (Arch P2 #2).
+func (e *CoreEngine) ackPendingRootAdoptions(ctx context.Context, completedKeys map[string]bool) error {
+	if e.handles == nil || e.handles.RW == nil || len(completedKeys) == 0 {
 		return nil
 	}
-	if len(remaining) == 0 {
-		_, err := e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, pendingRootAdoptionsMetaKey)
-		return err
-	}
-	data, err := json.Marshal(remaining)
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	_, err = e.handles.RW.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingRootAdoptionsMetaKey, string(data))
-	return err
+	defer func() { _ = tx.Rollback() }()
+
+	var current []pendingRootAdoption
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingRootAdoptionsMetaKey).Scan(&raw); err == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &current)
+	}
+	var remaining []pendingRootAdoption
+	for _, item := range current {
+		if completedKeys[item.ackKey()] {
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	if len(remaining) == 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, pendingRootAdoptionsMetaKey); err != nil {
+			return err
+		}
+	} else {
+		data, err := json.Marshal(remaining)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingRootAdoptionsMetaKey, string(data)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// rewriteFrontmatterLineScalar rewrites a single top-level YAML scalar line
+// (`key: value`) by applying transform to its decoded scalar value, preserving
+// key formatting, quoting style, trailing `# comment`, and line ending.
+func rewriteFrontmatterLineScalar(line, key string, transform func(val string) (string, bool)) (string, bool) {
+	eol := ""
+	body := line
+	if strings.HasSuffix(body, "\r\n") {
+		eol = "\r\n"
+		body = strings.TrimSuffix(body, "\r\n")
+	} else if strings.HasSuffix(body, "\n") {
+		eol = "\n"
+		body = strings.TrimSuffix(body, "\n")
+	}
+	prefix := key + ":"
+	if !strings.HasPrefix(body, prefix) {
+		return line, false
+	}
+	rest := body[len(prefix):]
+	// Preserve exact whitespace between ":" and the value token.
+	wsLen := 0
+	for wsLen < len(rest) && (rest[wsLen] == ' ' || rest[wsLen] == '\t') {
+		wsLen++
+	}
+	ws := rest[:wsLen]
+	valAndComment := rest[wsLen:]
+	if valAndComment == "" {
+		return line, false
+	}
+
+	// Parse the single line as a YAML mapping to extract the exact scalar string.
+	var parsed map[string]string
+	if err := yaml.Unmarshal([]byte(body), &parsed); err != nil {
+		return line, false
+	}
+	oldVal, ok := parsed[key]
+	if !ok {
+		return line, false
+	}
+	newVal, changed := transform(oldVal)
+	if !changed || newVal == oldVal {
+		return line, false
+	}
+
+	// Split optional trailing comment while respecting single/double quotes.
+	comment := ""
+	quote := byte(0)
+	if valAndComment[0] == '"' || valAndComment[0] == '\'' {
+		quote = valAndComment[0]
+		endIdx := -1
+		for i := 1; i < len(valAndComment); i++ {
+			if quote == '"' && valAndComment[i] == '\\' && i+1 < len(valAndComment) {
+				i++
+				continue
+			}
+			if quote == '\'' && valAndComment[i] == '\'' && i+1 < len(valAndComment) && valAndComment[i+1] == '\'' {
+				i++
+				continue
+			}
+			if valAndComment[i] == quote {
+				endIdx = i
+				break
+			}
+		}
+		if endIdx > 0 {
+			comment = valAndComment[endIdx+1:]
+		}
+	} else {
+		if idx := strings.Index(valAndComment, " #"); idx >= 0 {
+			comment = valAndComment[idx:]
+		} else if idx := strings.Index(valAndComment, "\t#"); idx >= 0 {
+			comment = valAndComment[idx:]
+		}
+	}
+
+	var encoded string
+	switch quote {
+	case '"':
+		encoded = strconv.Quote(newVal)
+	case '\'':
+		encoded = "'" + strings.ReplaceAll(newVal, "'", "''") + "'"
+	default:
+		// Use yaml.Marshal to safely quote only if newVal requires quoting.
+		if b, merr := yaml.Marshal(newVal); merr == nil {
+			encoded = strings.TrimRight(string(b), "\r\n")
+		} else {
+			encoded = strconv.Quote(newVal)
+		}
+	}
+	if ws == "" {
+		ws = " "
+	}
+	return prefix + ws + encoded + comment + eol, true
+}
+
+// rewriteProposalFrontmatterRootID updates target_ref (oldRootID: -> newRootID:)
+// and root_id (oldRootID -> newRootID) inside a proposal file's YAML frontmatter
+// while preserving unknown frontmatter keys, YAML comments, and the Markdown
+// body byte-for-byte (Arch P2 #3).
+func rewriteProposalFrontmatterRootID(raw []byte, oldRootID, newRootID string) ([]byte, bool) {
+	s := string(raw)
+	openerLen := 0
+	if strings.HasPrefix(s, "---\r\n") {
+		openerLen = 5
+	} else if strings.HasPrefix(s, "---\n") {
+		openerLen = 4
+	} else {
+		return nil, false
+	}
+
+	// Find the closing "---" line in the frontmatter block.
+	pos := openerLen
+	fmEnd := -1
+	for pos < len(s) {
+		lineEnd := strings.IndexByte(s[pos:], '\n')
+		var line string
+		var nextPos int
+		if lineEnd < 0 {
+			line = s[pos:]
+			nextPos = len(s)
+		} else {
+			line = s[pos : pos+lineEnd+1]
+			nextPos = pos + lineEnd + 1
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "---" {
+			fmEnd = pos
+			break
+		}
+		pos = nextPos
+	}
+	if fmEnd < 0 {
+		return nil, false
+	}
+
+	opener := s[:openerLen]
+	fmBlock := s[openerLen:fmEnd]
+	tail := s[fmEnd:] // closing "---" and the entire Markdown body byte-for-byte
+
+	oldPrefix := oldRootID + ":"
+	newPrefix := newRootID + ":"
+
+	var out strings.Builder
+	out.Grow(len(s) + 16)
+	out.WriteString(opener)
+
+	changed := false
+	p := 0
+	for p < len(fmBlock) {
+		nl := strings.IndexByte(fmBlock[p:], '\n')
+		var line string
+		if nl < 0 {
+			line = fmBlock[p:]
+			p = len(fmBlock)
+		} else {
+			line = fmBlock[p : p+nl+1]
+			p += nl + 1
+		}
+		if updated, ok := rewriteFrontmatterLineScalar(line, "target_ref", func(val string) (string, bool) {
+			if strings.HasPrefix(val, oldPrefix) {
+				return newPrefix + strings.TrimPrefix(val, oldPrefix), true
+			}
+			return val, false
+		}); ok {
+			out.WriteString(updated)
+			changed = true
+			continue
+		}
+		if updated, ok := rewriteFrontmatterLineScalar(line, "root_id", func(val string) (string, bool) {
+			if val == oldRootID {
+				return newRootID, true
+			}
+			return val, false
+		}); ok {
+			out.WriteString(updated)
+			changed = true
+			continue
+		}
+		out.WriteString(line)
+	}
+	if !changed {
+		return nil, false
+	}
+	out.WriteString(tail)
+	return []byte(out.String()), true
 }
 
 // flushPendingRootAdoptions publishes any pending root_id adoptions to the
 // shared proposal_store (snapshot mirrors + proposal Markdown files), preserving
-// all shared discussion notes and approvals (#204, Arch P2a, Arch P2b). Entries
-// that fail (e.g. while the store is offline or unwritable) remain queued in
-// sidera_meta and emit warnings until a later Open or sync_proposals succeeds.
+// hand-written Markdown, unknown frontmatter keys, comments, discussion notes,
+// and approvals byte-for-byte (#204, #207, #208, Arch P2 #1/#2/#3). Entries
+// that fail (e.g. while the store is offline, an empty mountpoint, or unwritable)
+// remain queued in sidera_meta and emit warnings until a later Open or
+// sync_proposals succeeds.
 func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir string) (flushed int, warnings []string) {
 	if e.handles == nil || e.handles.RW == nil {
 		return 0, nil
@@ -463,6 +737,9 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 		return 0, nil
 	}
 
+	// #208 & Arch P2 #1: Require positive proof that the expected store is mounted.
+	// An empty directory at baseDir (missing proposals/) must NEVER acknowledge
+	// pending adoptions when proposals were tracked or migrated.
 	fi, statErr := os.Stat(base)
 	if statErr != nil || !fi.IsDir() {
 		for _, entry := range pending {
@@ -470,19 +747,30 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 		}
 		return 0, warnings
 	}
+	if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
+		for _, entry := range pending {
+			warnings = append(warnings, fmt.Sprintf("pending root adoption publication (%s -> %s): %v; will retry when store is reachable", entry.OldID, entry.NewID, err))
+		}
+		return 0, warnings
+	}
+	propDirFI, propDirErr := os.Stat(propDir)
+	propDirReady := propDirErr == nil && propDirFI.IsDir()
 
 	fallbackNow := e.nowRFC3339()
-	var remaining []pendingRootAdoption
+	completedKeys := make(map[string]bool)
 	deferredRoots := make(map[string]bool)
 	for _, entry := range pending {
 		if deferredRoots[entry.OldID] {
 			deferredRoots[entry.NewID] = true
-			remaining = append(remaining, entry)
+			continue
+		}
+		if !propDirReady && len(entry.ProposalIDs) > 0 {
+			deferredRoots[entry.NewID] = true
+			warnings = append(warnings, fmt.Sprintf("pending root adoption publication (%s -> %s): proposal_store proposals directory %q missing while %d proposal(s) await publication; will retry when store is reachable", entry.OldID, entry.NewID, propDir, len(entry.ProposalIDs)))
 			continue
 		}
 		entryOK := true
 		oldPrefix := entry.OldID + ":"
-		newPrefix := entry.NewID + ":"
 
 		// 1. Update matching snapshot mirrors in snapshots/, preserving all fields & file mode.
 		if snapEntries, rerr := os.ReadDir(snapDir); rerr == nil {
@@ -530,18 +818,16 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 			warnings = append(warnings, fmt.Sprintf("pending root adoption (%s -> %s): read snapshots dir %q: %v", entry.OldID, entry.NewID, snapDir, rerr))
 		}
 
-		// 2. Update existing proposal .md files IN PLACE from their parsed disk content
-		//    (#204, Arch P2b): NEVER overwrite from local SQLite row when the file exists,
-		//    so same-revision discussion notes and approvals from other machines survive!
-		seenExistingFiles := make(map[string]bool)
-		seenExistingPropIDs := make(map[string]bool)
+		// 2. Update existing proposal .md files IN PLACE by surgically rewriting ONLY
+		//    the root prefix in YAML frontmatter and preserving the Markdown body,
+		//    unknown frontmatter keys, and comments byte-for-byte (#204, #207, Arch P2 #3).
+		//    Deleted .md files are NEVER resurrected from local SQLite rows (#207).
 		if propEntries, rerr := os.ReadDir(propDir); rerr == nil {
 			for _, ent := range propEntries {
 				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
 					continue
 				}
 				mdPath := filepath.Clean(filepath.Join(propDir, ent.Name()))
-				seenExistingFiles[mdPath] = true
 				rawBefore, rerr := os.ReadFile(mdPath)
 				if rerr != nil {
 					entryOK = false
@@ -553,20 +839,19 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 					// #204: Unparseable files are left alone.
 					continue
 				}
-				if parsed.ProposalID != "" {
-					seenExistingPropIDs[parsed.ProposalID] = true
-				}
 				if !strings.HasPrefix(parsed.TargetRef, oldPrefix) {
 					// #204: Files targeting another root prefix are left alone.
 					continue
 				}
-				parsed.TargetRef, parsed.TargetPath = canonicalTargetRefAndPath(
-					newPrefix+strings.TrimPrefix(parsed.TargetRef, oldPrefix),
-					parsed.TargetPath,
-				)
-				rendered, merr := renderProposalMarkdown(parsed)
-				if merr != nil {
+				rewritten, ok := rewriteProposalFrontmatterRootID(rawBefore, entry.OldID, entry.NewID)
+				if !ok {
+					// Fallback: if frontmatter omitted both target_ref and root_id (impossible when
+					// parsed.TargetRef has oldPrefix), skip rather than clobbering hand-written content.
+					continue
+				}
+				if _, verr := parseProposalMarkdownBytes(mdPath, rewritten, fallbackNow); verr != nil {
 					entryOK = false
+					warnings = append(warnings, fmt.Sprintf("pending root adoption (%s -> %s): rewritten proposal %q failed validation: %v", entry.OldID, entry.NewID, mdPath, verr))
 					continue
 				}
 				perm := os.FileMode(0o644)
@@ -579,7 +864,7 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 					warnings = append(warnings, fmt.Sprintf("pending root adoption (%s -> %s): proposal %q changed concurrently; will retry", entry.OldID, entry.NewID, mdPath))
 					continue
 				}
-				if werr := atomicWriteFile(mdPath, rendered, perm); werr != nil {
+				if werr := atomicWriteFile(mdPath, rewritten, perm); werr != nil {
 					entryOK = false
 					warnings = append(warnings, fmt.Sprintf("pending root adoption (%s -> %s): write proposal %q: %v", entry.OldID, entry.NewID, mdPath, werr))
 				}
@@ -589,39 +874,20 @@ func (e *CoreEngine) flushPendingRootAdoptions(ctx context.Context, overrideDir 
 			warnings = append(warnings, fmt.Sprintf("pending root adoption (%s -> %s): read proposals dir %q: %v", entry.OldID, entry.NewID, propDir, rerr))
 		}
 
-		// 3. Render from local SQLite row ONLY for migrated proposals whose .md file
-		//    does not exist on disk yet (#204).
-		for _, pid := range entry.ProposalIDs {
-			canonPath := filepath.Clean(filepath.Join(propDir, sanitizeFilePart(pid)+".md"))
-			if seenExistingFiles[canonPath] || seenExistingPropIDs[pid] {
-				continue
-			}
-			if _, serr := os.Stat(canonPath); serr == nil {
-				continue
-			} else if !errors.Is(serr, os.ErrNotExist) {
-				entryOK = false
-				continue
-			}
-			p, gerr := e.getProposalByID(ctx, pid)
-			if gerr != nil {
-				continue
-			}
-			if _, werr := e.writeProposalMarkdown(p); werr != nil {
-				entryOK = false
-				warnings = append(warnings, fmt.Sprintf("pending root adoption (%s -> %s): write missing proposal %q: %v", entry.OldID, entry.NewID, pid, werr))
-			}
-		}
-
 		if entryOK {
 			flushed++
+			completedKeys[entry.ackKey()] = true
 		} else {
 			deferredRoots[entry.NewID] = true
-			remaining = append(remaining, entry)
 		}
 	}
 
-	if len(remaining) != len(pending) {
-		_ = e.savePendingRootAdoptions(ctx, remaining)
+	if e.testHookAfterAdoptionFlushIO != nil {
+		e.testHookAfterAdoptionFlushIO()
+	}
+
+	if len(completedKeys) > 0 {
+		_ = e.ackPendingRootAdoptions(ctx, completedKeys)
 	}
 	return flushed, warnings
 }
@@ -681,8 +947,11 @@ func snapshotMirrorFileName(proposalID string, patchRev int) string {
 }
 
 func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) {
-	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
+		return "", err
+	}
+	if err := e.checkProposalStoreAvailable(context.Background(), propDir); err != nil {
 		return "", err
 	}
 	if err := fsutil.EnsureDir(snapDir, 0o755); err != nil {
@@ -722,8 +991,11 @@ func (e *CoreEngine) writeSnapshotMirror(snap fileSnapshotDisk) (string, error) 
 }
 
 func (e *CoreEngine) writePreRevertSnapshotMirror(snap fileSnapshotDisk) (string, error) {
-	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	_, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
+		return "", err
+	}
+	if err := e.checkProposalStoreAvailable(context.Background(), propDir); err != nil {
 		return "", err
 	}
 	if err := fsutil.EnsureDir(snapDir, 0o755); err != nil {
@@ -1281,15 +1553,62 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 	return res
 }
 
-// syncProposalsFromMarkdown ingests Markdown proposals, per-session evidence
-// files, and mirrored snapshots from proposal_store into local SQLite.
-// All disk reads and parsing happen BEFORE opening the SQLite write transaction
-// so slow/network mounts never hold the SQLite write lock. Non-ENOENT I/O errors
-// abort before pruning; malformed or duplicate-ID files emit warnings and
-// quarantine stale open DB rows without blocking healthy proposals.
+type proposalSyncFileFingerprint struct {
+	MtimeUnixNano int64  `json:"m"`
+	Size          int64  `json:"s"`
+	Inode         uint64 `json:"i"`
+	ProposalID    string `json:"p,omitempty"`
+	PatchRev      int    `json:"r,omitempty"`
+	Status        string `json:"st,omitempty"`
+	SnapshotID    string `json:"k,omitempty"`
+}
+
+type proposalSyncCache struct {
+	ContextSig string                                 `json:"ctx"`
+	PropFiles  map[string]proposalSyncFileFingerprint `json:"props"`
+	SnapFiles  map[string]proposalSyncFileFingerprint `json:"snaps"`
+}
+
+func proposalSyncCacheMetaKey(propDir string) string {
+	return "proposal_sync_cache:" + sha256Hex([]byte(filepath.Clean(propDir)))[:16]
+}
+
+func hashAdoptedPairs(pairs map[[2]string]string) string {
+	if len(pairs) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(pairs))
+	for k, v := range pairs {
+		keys = append(keys, k[0]+"\x00"+k[1]+"="+v)
+	}
+	sort.Strings(keys)
+	return sha256Hex([]byte(strings.Join(keys, "\n")))[:16]
+}
+
+func (e *CoreEngine) loadProposalSyncCache(ctx context.Context, propDir string) *proposalSyncCache {
+	if e.handles == nil || e.handles.RO == nil {
+		return nil
+	}
+	var raw string
+	if err := e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, proposalSyncCacheMetaKey(propDir)).Scan(&raw); err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var c proposalSyncCache
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		return nil
+	}
+	return &c
+}
+
+// syncProposalsFromMarkdown ingests Markdown proposals and mirrored snapshots
+// from proposal_store into local SQLite. All disk reads and parsing happen
+// BEFORE opening the SQLite write transaction so slow/network mounts never hold
+// the SQLite write lock. Unchanged files older than 2s reuse their persisted
+// fingerprint cache, and a clean no-op sync skips opening a SQLite write tx
+// completely (eliminating SQLITE_BUSY under 50-session concurrency).
 func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir string) (proposalSyncReport, error) {
 	rep := proposalSyncReport{}
-	baseDir, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
+	_, propDir, snapDir, enabled, err := e.resolveProposalStoreDirs(overrideDir)
 	if err != nil {
 		return rep, err
 	}
@@ -1309,17 +1628,24 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	singleWriteRootID := e.unambiguousWriteRootID(ctx)
 	adoptedPairs := e.loadAdoptedRootPairs(ctx)
 	fallbackNow := e.nowRFC3339()
+	ctxSig := singleWriteRootID + "\x00" + hashAdoptedPairs(adoptedPairs)
+	nowWall := time.Now()
+	const racyGitWindow = 2 * time.Second
 
 	// -----------------------------------------------------------------------
-	// Phase 1: Read & parse everything from disk outside any SQLite transaction.
+	// Phase 1: Stat directories and read/parse only changed/recent files outside
+	// any SQLite transaction.
 	// -----------------------------------------------------------------------
-	type parsedPropItem struct {
-		path string
-		prop memory.Proposal
+	type fileStatInfo struct {
+		path    string
+		name    string
+		mtime   int64
+		size    int64
+		inode   uint64
+		modTime time.Time
 	}
-	var rawProps []parsedPropItem
+	var propStatList []fileStatInfo
 	seenProposalFiles := make(map[string]bool)
-	malformedProposalFiles := make(map[string]string) // cleanPath -> error
 	propDirScanned := false
 
 	if entries, rerr := os.ReadDir(propDir); rerr == nil {
@@ -1331,26 +1657,216 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			}
 			fullPath := filepath.Clean(filepath.Join(propDir, entry.Name()))
 			seenProposalFiles[fullPath] = true
-			p, perr := parseProposalMarkdown(fullPath, fallbackNow)
-			if perr != nil {
-				var pe markdownParseError
-				if errors.As(perr, &pe) {
-					msg := fmt.Sprintf("malformed proposal %q: %v", fullPath, pe.err)
-					rep.Warnings = append(rep.Warnings, "skipped "+msg)
-					malformedProposalFiles[fullPath] = msg
+			fi, ierr := entry.Info()
+			if ierr != nil {
+				if errors.Is(ierr, os.ErrNotExist) {
+					delete(seenProposalFiles, fullPath)
 					continue
 				}
-				return rep, fmt.Errorf("read proposal %q: %w", fullPath, perr)
+				return rep, fmt.Errorf("stat proposal %q: %w", fullPath, ierr)
 			}
-			rawProps = append(rawProps, parsedPropItem{path: fullPath, prop: p})
+			propStatList = append(propStatList, fileStatInfo{
+				path:    fullPath,
+				name:    entry.Name(),
+				mtime:   fi.ModTime().UnixNano(),
+				size:    fi.Size(),
+				inode:   fsutil.FileInode(fi),
+				modTime: fi.ModTime(),
+			})
 		}
 	} else if os.IsNotExist(rerr) {
-		if _, baseErr := os.Stat(baseDir); baseErr == nil {
-			propDirScanned = true
+		// #208 & Arch P2 #1: NEVER treat a missing proposals/ dir as scanned even
+		// if baseDir exists (e.g. an empty unmounted mountpoint). Warn when local
+		// DB tracks proposals from this store.
+		if availErr := e.checkProposalStoreAvailable(ctx, propDir); availErr != nil {
+			rep.Warnings = append(rep.Warnings, availErr.Error())
 		}
 	} else {
 		return rep, fmt.Errorf("read proposals dir %q: %w", propDir, rerr)
 	}
+
+	var snapStatList []fileStatInfo
+	if snapFiles, rerr := os.ReadDir(snapDir); rerr == nil {
+		sort.Slice(snapFiles, func(i, j int) bool { return snapFiles[i].Name() < snapFiles[j].Name() })
+		for _, sf := range snapFiles {
+			if sf.IsDir() || !strings.HasSuffix(strings.ToLower(sf.Name()), ".json") {
+				continue
+			}
+			fullPath := filepath.Clean(filepath.Join(snapDir, sf.Name()))
+			fi, ierr := sf.Info()
+			if ierr != nil {
+				if errors.Is(ierr, os.ErrNotExist) {
+					continue
+				}
+				return rep, fmt.Errorf("stat snapshot mirror %q: %w", fullPath, ierr)
+			}
+			snapStatList = append(snapStatList, fileStatInfo{
+				path:    fullPath,
+				name:    sf.Name(),
+				mtime:   fi.ModTime().UnixNano(),
+				size:    fi.Size(),
+				inode:   fsutil.FileInode(fi),
+				modTime: fi.ModTime(),
+			})
+		}
+	} else if !os.IsNotExist(rerr) {
+		return rep, fmt.Errorf("read snapshots dir %q: %w", snapDir, rerr)
+	}
+
+	// Read existing DB proposal/snapshot index strictly via RO handle to power
+	// incremental fingerprint skipping and zero-write-tx no-op fast paths.
+	type dbPropBrief struct {
+		status     string
+		patchRev   int
+		sourceFile string
+	}
+	dbProps := make(map[string]dbPropBrief)
+	if pRows, perr := e.handles.RO.QueryContext(ctx, `SELECT proposal_id, status, patch_rev, payload_json FROM proposals`); perr == nil {
+		for pRows.Next() {
+			var pid, st, pJSON string
+			var rev int
+			if pRows.Scan(&pid, &st, &rev, &pJSON) == nil {
+				sf, _ := stringField(unmarshalMap(pJSON), "source_file")
+				dbProps[pid] = dbPropBrief{status: st, patchRev: rev, sourceFile: filepath.Clean(sf)}
+			}
+		}
+		pRows.Close()
+	}
+	dbSnaps := make(map[string]bool)
+	if sRows, serr := e.handles.RO.QueryContext(ctx, `SELECT snapshot_id FROM file_snapshots`); serr == nil {
+		for sRows.Next() {
+			var sid string
+			if sRows.Scan(&sid) == nil {
+				dbSnaps[sid] = true
+			}
+		}
+		sRows.Close()
+	}
+
+	cache := e.loadProposalSyncCache(ctx, propDir)
+	cacheValid := cache != nil && cache.ContextSig == ctxSig
+
+	// Fast check: if propDir wasn't scanned and there are no snapshots to ingest,
+	// avoid opening an RW write transaction unnecessarily.
+	if !propDirScanned && len(snapStatList) == 0 {
+		return rep, nil
+	}
+
+	// Fast path: 100% cache hit across all proposals and snapshots -> zero file
+	// reads, zero YAML/JSON parses, zero SQLite write transaction!
+	if propDirScanned && cacheValid && len(propStatList) == len(cache.PropFiles) && len(snapStatList) == len(cache.SnapFiles) {
+		allHit := true
+		cachedIDs := make(map[string]bool, len(propStatList))
+		for _, st := range propStatList {
+			ce, ok := cache.PropFiles[st.path]
+			if !ok || ce.MtimeUnixNano != st.mtime || ce.Size != st.size || ce.Inode != st.inode || nowWall.Sub(st.modTime) < racyGitWindow {
+				allHit = false
+				break
+			}
+			dbRow, exists := dbProps[ce.ProposalID]
+			if !exists || dbRow.patchRev != ce.PatchRev || dbRow.status != ce.Status {
+				allHit = false
+				break
+			}
+			cachedIDs[ce.ProposalID] = true
+		}
+		if allHit {
+			for _, st := range snapStatList {
+				ce, ok := cache.SnapFiles[st.path]
+				if !ok || ce.MtimeUnixNano != st.mtime || ce.Size != st.size || ce.Inode != st.inode || nowWall.Sub(st.modTime) < racyGitWindow {
+					allHit = false
+					break
+				}
+				if ce.SnapshotID != "" && !dbSnaps[ce.SnapshotID] {
+					allHit = false
+					break
+				}
+			}
+		}
+		if allHit {
+			// Verify no unpruned DB rows exist under propDir outside seenProposalFiles.
+			for pid, dbRow := range dbProps {
+				if cachedIDs[pid] {
+					continue
+				}
+				if dbRow.sourceFile != "" && dbRow.sourceFile != "." && isUnderDir(propDir, dbRow.sourceFile) && !seenProposalFiles[dbRow.sourceFile] {
+					allHit = false
+					break
+				}
+			}
+		}
+		if allHit {
+			rep.SyncedProposals = len(propStatList)
+			return rep, nil
+		}
+	}
+
+	// Incremental Phase 1: parse only changed/recent/uncached proposal files.
+	type parsedPropItem struct {
+		path string
+		stat fileStatInfo
+		prop memory.Proposal
+	}
+	var rawProps []parsedPropItem
+	malformedProposalFiles := make(map[string]string) // cleanPath -> error
+	seenProposalIDs := make(map[string]bool)
+	cachedPropByID := make(map[string]fileStatInfo) // for duplicate-ID collision re-parse
+	newPropCache := make(map[string]proposalSyncFileFingerprint, len(propStatList))
+	cachedSkippedCount := 0
+
+	for _, st := range propStatList {
+		if cacheValid {
+			if ce, ok := cache.PropFiles[st.path]; ok &&
+				ce.MtimeUnixNano == st.mtime && ce.Size == st.size && ce.Inode == st.inode &&
+				nowWall.Sub(st.modTime) >= racyGitWindow {
+				if dbRow, exists := dbProps[ce.ProposalID]; exists && dbRow.patchRev == ce.PatchRev && dbRow.status == ce.Status {
+					seenProposalIDs[ce.ProposalID] = true
+					cachedPropByID[ce.ProposalID] = st
+					newPropCache[st.path] = ce
+					cachedSkippedCount++
+					continue
+				}
+			}
+		}
+		p, perr := parseProposalMarkdown(st.path, fallbackNow)
+		if perr != nil {
+			var pe markdownParseError
+			if errors.As(perr, &pe) {
+				msg := fmt.Sprintf("malformed proposal %q: %v", st.path, pe.err)
+				rep.Warnings = append(rep.Warnings, "skipped "+msg)
+				malformedProposalFiles[st.path] = msg
+				continue
+			}
+			return rep, fmt.Errorf("read proposal %q: %w", st.path, perr)
+		}
+		rawProps = append(rawProps, parsedPropItem{path: st.path, stat: st, prop: p})
+	}
+
+	// If any freshly parsed proposal shares an ID with a cached-skipped file,
+	// re-parse the cached file too so #26 duplicate-ID resolution sees both!
+	recheckIDs := make(map[string]bool)
+	for _, item := range rawProps {
+		if _, collided := cachedPropByID[item.prop.ProposalID]; collided && !recheckIDs[item.prop.ProposalID] {
+			recheckIDs[item.prop.ProposalID] = true
+			st := cachedPropByID[item.prop.ProposalID]
+			delete(seenProposalIDs, item.prop.ProposalID)
+			delete(newPropCache, st.path)
+			cachedSkippedCount--
+			p, perr := parseProposalMarkdown(st.path, fallbackNow)
+			if perr != nil {
+				var pe markdownParseError
+				if errors.As(perr, &pe) {
+					msg := fmt.Sprintf("malformed proposal %q: %v", st.path, pe.err)
+					rep.Warnings = append(rep.Warnings, "skipped "+msg)
+					malformedProposalFiles[st.path] = msg
+					continue
+				}
+				return rep, fmt.Errorf("read proposal %q: %w", st.path, perr)
+			}
+			rawProps = append(rawProps, parsedPropItem{path: st.path, stat: st, prop: p})
+		}
+	}
+	rep.SyncedProposals += cachedSkippedCount
 
 	// #26: Detect duplicate frontmatter proposal IDs across files.
 	// If multiple files share an ID, prefer the canonical filename sanitizeFilePart(id)+".md"
@@ -1366,13 +1882,14 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	}
 
 	var parsedProps []parsedPropItem
-	seenProposalIDs := make(map[string]bool)
 	quarantinedIDs := make(map[string]string)
+	parsedPropIDSet := make(map[string]bool)
 	for _, id := range idOrder {
 		items := byPropID[id]
 		if len(items) == 1 {
 			parsedProps = append(parsedProps, items[0])
 			seenProposalIDs[id] = true
+			parsedPropIDSet[id] = true
 			continue
 		}
 		canonicalName := sanitizeFilePart(id) + ".md"
@@ -1389,6 +1906,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("duplicate proposal id %q: keeping canonical %q, skipping %v", id, chosen.path, skipped))
 			parsedProps = append(parsedProps, *chosen)
 			seenProposalIDs[id] = true
+			parsedPropIDSet[id] = true
 		} else {
 			msg := fmt.Sprintf("duplicate proposal id %q across non-canonical files %v", id, skipped)
 			rep.Warnings = append(rep.Warnings, "quarantined "+msg)
@@ -1398,28 +1916,32 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 
 	type parsedSnapItem struct {
 		name string
+		stat fileStatInfo
 		snap fileSnapshotDisk
 	}
 	var parsedSnaps []parsedSnapItem
-	if snapFiles, rerr := os.ReadDir(snapDir); rerr == nil {
-		for _, sf := range snapFiles {
-			if sf.IsDir() || !strings.HasSuffix(strings.ToLower(sf.Name()), ".json") {
+	newSnapCache := make(map[string]proposalSyncFileFingerprint, len(snapStatList))
+	for _, st := range snapStatList {
+		if cacheValid {
+			if ce, ok := cache.SnapFiles[st.path]; ok &&
+				ce.MtimeUnixNano == st.mtime && ce.Size == st.size && ce.Inode == st.inode &&
+				nowWall.Sub(st.modTime) >= racyGitWindow &&
+				!parsedPropIDSet[ce.ProposalID] &&
+				(ce.SnapshotID == "" || dbSnaps[ce.SnapshotID]) {
+				newSnapCache[st.path] = ce
 				continue
 			}
-			fullPath := filepath.Join(snapDir, sf.Name())
-			data, err := os.ReadFile(fullPath)
-			if err != nil {
-				return rep, fmt.Errorf("read snapshot mirror %q: %w", fullPath, err)
-			}
-			var snap fileSnapshotDisk
-			if err := json.Unmarshal(data, &snap); err != nil || snap.ProposalID == "" {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped malformed snapshot mirror %q", fullPath))
-				continue
-			}
-			parsedSnaps = append(parsedSnaps, parsedSnapItem{name: sf.Name(), snap: snap})
 		}
-	} else if !os.IsNotExist(rerr) {
-		return rep, fmt.Errorf("read snapshots dir %q: %w", snapDir, rerr)
+		data, err := os.ReadFile(st.path)
+		if err != nil {
+			return rep, fmt.Errorf("read snapshot mirror %q: %w", st.path, err)
+		}
+		var snap fileSnapshotDisk
+		if err := json.Unmarshal(data, &snap); err != nil || snap.ProposalID == "" {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("skipped malformed snapshot mirror %q", st.path))
+			continue
+		}
+		parsedSnaps = append(parsedSnaps, parsedSnapItem{name: st.name, stat: st, snap: snap})
 	}
 
 	// -----------------------------------------------------------------------
@@ -1491,6 +2013,18 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			continue
 		}
 		rep.SyncedProposals++
+		if !merged.NeedsWriteBack && len(merged.Warnings) == 0 && len(byPropID[p.ProposalID]) == 1 {
+			if _, hasMal := p.Payload["_malformed_source"]; !hasMal {
+				newPropCache[item.path] = proposalSyncFileFingerprint{
+					MtimeUnixNano: item.stat.mtime,
+					Size:          item.stat.size,
+					Inode:         item.stat.inode,
+					ProposalID:    p.ProposalID,
+					PatchRev:      p.PatchRev,
+					Status:        p.Status,
+				}
+			}
+		}
 	}
 
 	// #23 & #26: Quarantine open DB rows whose source Markdown failed to parse
@@ -1593,6 +2127,13 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			snap.SnapshotID, snap.ProposalID, snap.RootID, snap.RelPath, existedInt,
 			snap.PreSHA, snap.PostSHA, preBytes, snap.CreatedAt,
 		)
+		newSnapCache[item.stat.path] = proposalSyncFileFingerprint{
+			MtimeUnixNano: item.stat.mtime,
+			Size:          item.stat.size,
+			Inode:         item.stat.inode,
+			ProposalID:    snap.ProposalID,
+			SnapshotID:    snap.SnapshotID,
+		}
 		if propStatus != "applied" && propStatus != "reverted" {
 			continue
 		}
@@ -1717,6 +2258,16 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		_, _ = tx.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(pm, "{}"), pid)
 	}
 
+	if propDirScanned && len(malformedProposalFiles) == 0 && len(quarantinedIDs) == 0 && len(rep.NeedsWriteBack) == 0 {
+		if cacheBytes, cerr := json.Marshal(proposalSyncCache{
+			ContextSig: ctxSig,
+			PropFiles:  newPropCache,
+			SnapFiles:  newSnapCache,
+		}); cerr == nil {
+			_, _ = tx.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, proposalSyncCacheMetaKey(propDir), string(cacheBytes))
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return rep, err
 	}
@@ -1826,6 +2377,9 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 	}
 	_, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
+		return err
+	}
+	if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
 		return err
 	}
 

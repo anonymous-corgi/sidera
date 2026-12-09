@@ -26,6 +26,11 @@ type CoreEngine struct {
 
 	ulidMu      sync.Mutex
 	ulidEntropy *ulid.MonotonicEntropy
+
+	// testHookAfterAdoptionFlushIO is an optional package-internal test hook
+	// invoked after flushPendingRootAdoptions finishes disk I/O and before it
+	// acknowledges completed transition IDs in SQLite (Arch P2 #2 concurrency test).
+	testHookAfterAdoptionFlushIO func()
 }
 
 var _ memory.Engine = (*CoreEngine)(nil)
