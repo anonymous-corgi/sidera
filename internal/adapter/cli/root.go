@@ -7,9 +7,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
+	"github.com/anonymous-corgi/sidera/basekit"
 	"github.com/anonymous-corgi/sidera/internal/adapter/httpapi"
 	mcpadapter "github.com/anonymous-corgi/sidera/internal/adapter/mcp"
 	"github.com/anonymous-corgi/sidera/internal/config"
@@ -18,7 +20,29 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "0.3.0"
+const Version = "0.4.0"
+
+// Commit may be injected via -ldflags "-X github.com/anonymous-corgi/sidera/internal/adapter/cli.Commit=<sha>".
+// When unset, BuildCommit() falls back automatically to Go's embedded VCS revision.
+var Commit = ""
+
+// BuildCommit returns the short git commit hash embedded in the binary.
+func BuildCommit() string {
+	if c := strings.TrimSpace(Commit); c != "" {
+		return c
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi != nil {
+		for _, s := range bi.Settings {
+			if s.Key == "vcs.revision" && len(s.Value) >= 7 {
+				if len(s.Value) > 12 {
+					return s.Value[:12]
+				}
+				return s.Value
+			}
+		}
+	}
+	return "dev"
+}
 
 // NewRootCmd constructs the Sidera Cobra CLI tree (thin wrappers over pkg/memory.Engine).
 func NewRootCmd() *cobra.Command {
@@ -83,7 +107,7 @@ func NewRootCmd() *cobra.Command {
 	rootCmd = &cobra.Command{
 		Use:           "sidera",
 		Short:         "Sidera — Host-agnostic, federated agent memory & knowledge atlas",
-		Version:       Version,
+		Version:       fmt.Sprintf("%s (%s)", Version, BuildCommit()),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -1099,6 +1123,61 @@ func NewRootCmd() *cobra.Command {
 	watchCmd.Flags().IntVar(&watchPollMs, "poll-ms", 1000, "Internal store poll interval in ms (default 1000, min 50)")
 	watchCmd.Flags().IntVar(&watchLimit, "limit", 50, "Max events per wake-up batch")
 	rootCmd.AddCommand(watchCmd)
+
+	// -----------------------------------------------------------------------
+	// install-base — render embedded base rules, skills, policy, and wiring (#214)
+	// -----------------------------------------------------------------------
+	var ibOut, ibRootDir, ibRootID, ibSideraBin, ibConfigFile, ibPolicyFile, ibWorkerActor, ibMaintActor, ibHumanActor, ibHashesFile string
+	var ibDryRun bool
+	installBaseCmd := &cobra.Command{
+		Use:   "install-base",
+		Short: "Install Sidera's versioned base rules, worker/maintenance skills, policy template, and CLI/MCP wiring",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			bin := strings.TrimSpace(ibSideraBin)
+			if bin == "" {
+				if exe, err := os.Executable(); err == nil && exe != "" {
+					bin = exe
+				} else {
+					bin = "sidera"
+				}
+			}
+			cfgFile := strings.TrimSpace(ibConfigFile)
+			if cfgFile == "" {
+				cfgFile = strings.TrimSpace(cfgPath)
+			}
+			res, err := basekit.Install(basekit.InstallParams{
+				OutDir:           ibOut,
+				RootDir:          ibRootDir,
+				RootID:           ibRootID,
+				SideraBin:        bin,
+				ConfigFile:       cfgFile,
+				PolicyFile:       ibPolicyFile,
+				WorkerActor:      ibWorkerActor,
+				MaintenanceActor: ibMaintActor,
+				HumanActor:       ibHumanActor,
+				HashesFile:       ibHashesFile,
+				Version:          Version,
+				Commit:           BuildCommit(),
+				DryRun:           ibDryRun,
+			})
+			if err != nil {
+				return fmt.Errorf("%w: %v", memory.ErrInvalidInput, err)
+			}
+			return printJSON(cmd, res)
+		},
+	}
+	installBaseCmd.Flags().StringVar(&ibOut, "out", "", "Destination directory for base rules, skills, policy template, and wiring (required)")
+	installBaseCmd.Flags().StringVar(&ibRootDir, "root-dir", "", "Shared knowledge root directory path (required)")
+	installBaseCmd.Flags().StringVar(&ibRootID, "root-id", "kb", "Root ID for --root-dir")
+	installBaseCmd.Flags().StringVar(&ibSideraBin, "sidera-bin", "", "Path to sidera binary (defaults to current executable)")
+	installBaseCmd.Flags().StringVar(&ibConfigFile, "config-file", "", "Path to memory.yaml (defaults to --config)")
+	installBaseCmd.Flags().StringVar(&ibPolicyFile, "policy-file", "", "Path to root policy file (defaults to <root-dir>/policy.yaml)")
+	installBaseCmd.Flags().StringVar(&ibWorkerActor, "worker-actor", "worker-1", "Default worker actor placeholder")
+	installBaseCmd.Flags().StringVar(&ibMaintActor, "maintenance-actor", "guardian-agent", "Maintenance session actor placeholder")
+	installBaseCmd.Flags().StringVar(&ibHumanActor, "human-actor", "human-admin", "Configured human operator actor placeholder")
+	installBaseCmd.Flags().StringVar(&ibHashesFile, "hashes-file", "", "Path to SHA-256 checksums file (defaults to <out>/sidera.sha256)")
+	installBaseCmd.Flags().BoolVar(&ibDryRun, "dry-run", false, "List files that would be rendered without writing to disk")
+	rootCmd.AddCommand(installBaseCmd)
 
 	// -----------------------------------------------------------------------
 	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))

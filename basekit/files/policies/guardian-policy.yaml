@@ -1,0 +1,40 @@
+# Sidera Simplified Guardian Policy (Blocklist-First)
+# Strictest matching rule wins across path_rules, risk_classes, and change_kind_floors.
+# Unmatched paths under the knowledge root default to direct apply within line caps;
+# oversized edits or lint failures automatically fall back to Guardian review.
+# Control-plane files (policy_file, memory.yaml, DB, store, curation.yaml) and symlinks are always refused.
+# All deletes require human approval unless allow_guardian_delete: true is explicitly set.
+
+max_diff_lines_default: 200
+max_removed_lines_default: 60
+
+risk_classes:
+  rule:
+    human_only: true
+  review:
+    require_review: true
+    max_added_lines: 150
+    allow_declared_reasons: [human_approved, high_confidence]
+  delete:
+    human_only: true
+    max_diff_lines: 5000
+
+change_kind_floors:
+  delete: delete
+
+path_rules:
+  # Completely denied paths (refused before recording anything).
+  - glob: "secrets/**"
+    deny: true
+
+  # Protected paths (always route to human approval; never direct-applied).
+  - glob: "rules/**"
+    protected: true
+    risk_class: rule
+
+  # Optional: Uncomment to require pre-review on specific directories (with optional
+  # allow_actors or allow_declared_reasons overrides).
+  # - glob: "skills/**"
+  #   require_review: true
+  #   risk_class: review
+  #   allow_actors: ["skill-*"]

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "sidera": {
+      "command": "{{SIDERA_BIN}}",
+      "args": [
+        "mcp",
+        "--config",
+        "{{CONFIG_FILE}}",
+        "--actor",
+        "{{WORKER_ACTOR}}"
+      ]
+    }
+  }
+}

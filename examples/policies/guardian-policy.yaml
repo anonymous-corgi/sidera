@@ -1,39 +1,38 @@
-# Declarative Guardian Policy File (Default-Deny)
-# On promotion_policy: guardian roots, any path not matching a path_rule below
-# is refused by default, and ALL delete proposals are hard-blocked as human_only in code.
+# Sidera Simplified Guardian Policy (Blocklist-First)
+# Strictest matching rule wins across path_rules, risk_classes, and change_kind_floors.
+# Unmatched paths default to direct apply within line caps; oversized edits or
+# content lint failures automatically fall back to Guardian review.
+# Control-plane files (policy_file, memory.yaml, DB, store, curation.yaml) and
+# symlinks are always refused. Deletes require human approval.
+
+max_diff_lines_default: 200
+max_removed_lines_default: 60
 
 risk_classes:
-  tier1_doc:
-    max_diff_lines: 120
-    max_added_lines: 100
-    max_removed_lines: 40
-  tier1_skill:
-    max_diff_lines: 150
-    max_added_lines: 120
-    max_removed_lines: 50
-  tier2_protected:
+  rule:
     human_only: true
-    max_diff_lines: 200
+  review:
+    require_review: true
+    max_added_lines: 150
+    allow_declared_reasons: [human_approved, high_confidence]
+  delete:
+    human_only: true
+    max_diff_lines: 5000
+
+change_kind_floors:
+  delete: delete
 
 path_rules:
-  # Tier 2: Hard-blocked for guardian agents even if --allow-protected is passed.
+  - glob: "secrets/**"
+    deny: true
   - glob: "rules/**"
     protected: true
-    risk_class: tier2_protected
+    risk_class: rule
   - glob: "standards/**"
     protected: true
-    risk_class: tier2_protected
-  - glob: "**/space-charter.md"
-    protected: true
-    risk_class: tier2_protected
-  - glob: "INDEX.md"
-    protected: true
-    risk_class: tier2_protected
-
-  # Tier 1: Autonomous Guardian review + apply (when lifecycle.guardian_live_apply: true).
-  - glob: "skills/**"
-    risk_class: tier1_skill
-  - glob: "domains/**"
-    risk_class: tier1_doc
-  - glob: "docs/**"
-    risk_class: tier1_doc
+    risk_class: rule
+  # Optional: gate specific directories behind Guardian pre-review.
+  # - glob: "skills/**"
+  #   require_review: true
+  #   risk_class: review
+  #   allow_actors: ["skill-*"]
