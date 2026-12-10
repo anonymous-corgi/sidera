@@ -156,57 +156,65 @@ func (e *CoreEngine) recordRecallTelemetryBestEffort(
 		}
 	}
 
-	// #119: Run all telemetry writes in ONE short transaction with a 200ms timeout
-	// so Recall never stalls behind a slow writer (drops silently on busy/timeout).
-	tctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
-
-	tx, err := e.handles.RW.BeginTx(tctx, nil)
-	if err != nil {
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	logID := e.newID("qlog")
-	if _, err := tx.ExecContext(tctx, `
-		INSERT INTO recall_logs (
-			log_id, query, query_hash, scope, layers_json,
-			memory_hits, target_hits, source_hits,
-			top_target_keys, top_memory_ids, top_score, actor, day_utc, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		logID, strings.TrimSpace(req.Query), qHash, req.Scope, marshalJSONString(layers, "[]"),
-		len(resp.Memories), len(resp.Targets), len(resp.Sources),
-		marshalJSONString(topTargetKeys, "[]"), marshalJSONString(topMemIDs, "[]"),
-		topScore, actor, dayUTC, nowStr,
-	); err != nil {
+	// #228: Guard nil RW handle when engine is opened with OpenReadOnly.
+	if e.handles == nil || e.handles.RW == nil {
 		return
 	}
 
-	// Dedupe target impressions per (target_key, actor, query_hash, day_utc).
-	for _, tk := range topTargetKeys {
-		res, err := tx.ExecContext(tctx, `
-			INSERT OR IGNORE INTO recall_impressions (target_key, actor, query_hash, day_utc)
-			VALUES (?, ?, ?, ?)`,
-			tk, actor, qHash, dayUTC,
-		)
+	// #119 + #223: Run local telemetry writes in ONE short transaction with a
+	// 200ms timeout so Recall never stalls behind a slow writer. A busy/timed-out
+	// recall_logs write MUST NOT suppress zero-hit cross-machine signal emission!
+	func() {
+		tctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+
+		tx, err := e.handles.RW.BeginTx(tctx, nil)
 		if err != nil {
-			continue
+			return
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			_, _ = tx.ExecContext(tctx, `
-				INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
-				VALUES (?, 1, 0, 0, ?)
-				ON CONFLICT(target_key) DO UPDATE SET
-					impression_count = target_stats.impression_count + 1,
-					last_recalled_at = excluded.last_recalled_at`,
-				tk, nowStr,
-			)
-		}
-	}
-	_ = tx.Commit()
+		defer func() { _ = tx.Rollback() }()
 
-	// #212: Propagate zero-hit queries across machines via <proposal_store>/signals/
-	// (best-effort; buffers locally in sidera_meta when the store is unavailable).
+		logID := e.newID("qlog")
+		if _, err := tx.ExecContext(tctx, `
+			INSERT INTO recall_logs (
+				log_id, query, query_hash, scope, layers_json,
+				memory_hits, target_hits, source_hits,
+				top_target_keys, top_memory_ids, top_score, actor, day_utc, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			logID, strings.TrimSpace(req.Query), qHash, req.Scope, marshalJSONString(layers, "[]"),
+			len(resp.Memories), len(resp.Targets), len(resp.Sources),
+			marshalJSONString(topTargetKeys, "[]"), marshalJSONString(topMemIDs, "[]"),
+			topScore, actor, dayUTC, nowStr,
+		); err != nil {
+			return
+		}
+
+		// Dedupe target impressions per (target_key, actor, query_hash, day_utc).
+		for _, tk := range topTargetKeys {
+			res, err := tx.ExecContext(tctx, `
+				INSERT OR IGNORE INTO recall_impressions (target_key, actor, query_hash, day_utc)
+				VALUES (?, ?, ?, ?)`,
+				tk, actor, qHash, dayUTC,
+			)
+			if err != nil {
+				continue
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				_, _ = tx.ExecContext(tctx, `
+					INSERT INTO target_stats (target_key, impression_count, adoption_count, negative_count, last_recalled_at)
+					VALUES (?, 1, 0, 0, ?)
+					ON CONFLICT(target_key) DO UPDATE SET
+						impression_count = target_stats.impression_count + 1,
+						last_recalled_at = excluded.last_recalled_at`,
+					tk, nowStr,
+				)
+			}
+		}
+		_ = tx.Commit()
+	}()
+
+	// #212 + #223: Propagate zero-hit queries across machines via <proposal_store>/signals/.
+	// Buffers durably in local SQLite first, then performs a bounded fast flush.
 	if len(resp.Memories) == 0 && len(resp.Targets) == 0 && len(resp.Sources) == 0 {
 		e.emitUsageSignalBestEffort(ctx, memory.UsageSignal{
 			Kind:      "zero_hit_query",

@@ -66,6 +66,8 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		return e.discoverRemoveCuration(ctx, req)
 	case "rename_curation":
 		return e.discoverRenameCuration(ctx, req)
+	case "restore_curation":
+		return e.discoverRestoreCuration(ctx, req)
 	case "recompute_ranks":
 		edges, err := e.recomputeLinksAndFamilies(ctx)
 		if err != nil {
@@ -135,6 +137,8 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 			SyncedProposals: rep.SyncedProposals,
 			Meta:            meta,
 		}, nil
+	case "repair_store_marker":
+		return e.discoverRepairStoreMarker(ctx, req)
 	case "register_source":
 		return e.discoverRegisterSource(ctx, req)
 	case "update_source":
@@ -501,6 +505,10 @@ func (e *CoreEngine) adoptRootID(
 			`UPDATE proposals SET target_ref = ? || SUBSTR(target_ref, ?) WHERE SUBSTR(target_ref, 1, ?) = ?`,
 			[]any{newPrefix, oldPrefLen + 1, oldPrefLen, oldPrefix},
 		},
+		{
+			`UPDATE sidera_meta SET key = ? WHERE key = ?`,
+			[]any{rootFullScannedMetaPrefix + newID, rootFullScannedMetaPrefix + oldID},
+		},
 	}
 	for _, st := range rewriteStmts {
 		if _, err := tx.ExecContext(ctx, st.sql, st.args...); err != nil {
@@ -694,6 +702,7 @@ func (e *CoreEngine) discoverRetireRoot(ctx context.Context, req memory.Discover
 	}
 	res, _ := e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE root_id = ? AND status = 'active'`, nowStr, rid)
 	affected, _ := res.RowsAffected()
+	e.clearRootFullScanned(ctx, rid)
 	_ = e.logAudit(ctx, e.handles.RW, "root.retire", "root", rid, defaultActor(req.Actor),
 		map[string]any{"status": root.Status, "origin": root.Origin},
 		map[string]any{"status": "disabled", "targets_marked_missing": affected},
@@ -844,12 +853,10 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		seenRelPaths := make(map[string]bool)
 		walkHadErr := false
 
-		// #211 point 4: A fresh DB / empty root takes disk as its initial baseline.
-		// Once a root already has baseline rows, only human or privileged guardian/
-		// curation actors (and NEVER unprivileged worker MCP) accept out-of-band edits.
-		var existingRootTargets int
-		_ = e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&existingRootTargets)
-		acceptBaseline := existingRootTargets == 0 || e.canAcceptDriftBaseline(req.Actor, req)
+		// #211 point 4 + #224 point 3: A root that this DB has never full-scanned
+		// takes disk as its initial baseline (even if an earlier write inserted a
+		// single row). Once full-scanned, only privileged actors accept out-of-band edits.
+		acceptBaseline := !e.isRootFullScanned(ctx, root.RootID) || e.canAcceptDriftBaseline(req.Actor, req)
 
 		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -953,33 +960,48 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		if pt.subPrefix == "" && len(req.IgnoreGlobs) == 0 && !walkHadErr {
 			nowStr := e.nowRFC3339()
 			if activeRows, qerr := e.handles.RO.QueryContext(ctx,
-				`SELECT target_id, rel_path FROM knowledge_targets WHERE root_id = ? AND status = 'active'`,
+				`SELECT target_id, rel_path, content_hash FROM knowledge_targets WHERE root_id = ? AND status = 'active'`,
 				root.RootID); qerr == nil {
-				type staleRow struct{ id, rel string }
+				type staleRow struct{ id, rel, hash string }
 				var toMarkExcluded []staleRow
+				var toDeleteUnaccepted []staleRow
 				var toMark []staleRow
 				prevWithinDepth := 0
 				for activeRows.Next() {
-					var id, rp string
-					if activeRows.Scan(&id, &rp) == nil {
+					var id, rp, ch string
+					if activeRows.Scan(&id, &rp, &ch) == nil {
 						cRel := cleanRelPath(rp)
 						fullAbs := filepath.Join(root.AbsPath, filepath.FromSlash(cRel))
 						if isPathExcluded(fullAbs, cRel, false, exclPatterns, skipAbs) {
-							toMarkExcluded = append(toMarkExcluded, staleRow{id: id, rel: cRel})
+							toMarkExcluded = append(toMarkExcluded, staleRow{id: id, rel: cRel, hash: ch})
 							continue
 						}
 						// #140a: Never mark rows deeper than current maxDepth missing!
 						if strings.Count(cRel, "/")+1 > maxDepth {
 							continue
 						}
-						prevWithinDepth++
 						if !seenRelPaths[cRel] {
-							toMark = append(toMark, staleRow{id: id, rel: cRel})
+							if ch == "" {
+								// #224 pt 2(c): An unaccepted new file that was deleted from
+								// disk was never part of the accepted baseline — drop its row
+								// cleanly so it leaves recall and index immediately.
+								toDeleteUnaccepted = append(toDeleteUnaccepted, staleRow{id: id, rel: cRel, hash: ch})
+								continue
+							}
+							prevWithinDepth++
+							toMark = append(toMark, staleRow{id: id, rel: cRel, hash: ch})
+							continue
+						}
+						if ch != "" {
+							prevWithinDepth++
 						}
 					}
 				}
 				activeRows.Close()
 
+				for _, sr := range toDeleteUnaccepted {
+					e.deleteRemovedTarget(ctx, root.RootID, sr.rel)
+				}
 				for _, sr := range toMarkExcluded {
 					if _, uerr := e.handles.RW.ExecContext(ctx,
 						`UPDATE knowledge_targets SET status = 'missing', updated_at = ? WHERE target_id = ?`,
@@ -1007,6 +1029,8 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 					}
 				}
 			}
+			// #224 pt 3: Record full-scan completion for this root in sidera_meta.
+			e.markRootFullScanned(ctx, root.RootID)
 		}
 	}
 
@@ -1054,6 +1078,9 @@ func (e *CoreEngine) pruneRecallTelemetry(ctx context.Context) (logsDeleted, imp
 }
 
 func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
+	if strings.TrimSpace(req.RestoreChangeID) != "" {
+		return e.discoverRestoreCuration(ctx, req)
+	}
 	if req.RemoveCuration {
 		return e.discoverRemoveCuration(ctx, req)
 	}
@@ -1065,8 +1092,14 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	}
 
 	hasCuration := HasCurationFields(req)
-	if hasCuration && !e.isCurationAuthorized(req.Actor) {
-		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation metadata writes require guardian/admin/human actor (got %q); submit a proposal or feedback instead", memory.ErrForbidden, req.Actor)
+	// #236 (Decision 9): Any named session can curate document metadata with
+	// cross-machine history tracking; only unattributed/default actors are refused.
+	// Changing target promotion_policy remains a privileged governance action.
+	if strings.TrimSpace(req.PromotionPolicy) != "" && !e.isCurationAuthorized(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: mutating target promotion_policy requires a configured human or guardian/maintenance actor", memory.ErrForbidden)
+	}
+	if hasCuration && isAdapterDefaultActor(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation metadata writes require an explicit non-default actor (got %q)", memory.ErrForbidden, req.Actor)
 	}
 
 	if req.KnowledgeKind != "" && !validKnowledgeKinds[strings.ToLower(strings.TrimSpace(req.KnowledgeKind))] {
@@ -1120,6 +1153,8 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	curPath := e.CurationFilePath()
 
 	var overlayEntry CurationEntry
+	var beforeEntry CurationEntry
+	var curationChangeID string
 	if hasCuration {
 		unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
 		if lerr != nil {
@@ -1131,6 +1166,13 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 			return memory.DiscoverResponse{}, oerr
 		}
 		cur := ov.Targets[targetKey]
+		beforeEntry = cur
+		if len(cur.Aliases) > 0 {
+			beforeEntry.Aliases = append([]string(nil), cur.Aliases...)
+		}
+		if len(cur.Tags) > 0 {
+			beforeEntry.Tags = append([]string(nil), cur.Tags...)
+		}
 		if req.ClearRole {
 			cur.Role = ""
 		} else if req.Role != "" {
@@ -1199,6 +1241,9 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		} else if len(req.Aliases) > 0 {
 			cur.Aliases = req.Aliases
 		}
+		if len(req.AddAliases) > 0 {
+			cur.Aliases = unionFoldedStrings(cur.Aliases, req.AddAliases)
+		}
 		if req.ClearTags {
 			cur.Tags = nil
 		} else if len(req.Tags) > 0 {
@@ -1213,7 +1258,7 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		// #114a: Stamp enriched_hash ONLY when THIS call explicitly enriches
 		// (mark_enriched, enriched_summary, or aliases) — never as a side effect
 		// of unrelated curation fields or previously stored summaries.
-		if req.MarkEnriched || strings.TrimSpace(req.EnrichedSummary) != "" || len(req.Aliases) > 0 {
+		if req.MarkEnriched || strings.TrimSpace(req.EnrichedSummary) != "" || len(req.Aliases) > 0 || len(req.AddAliases) > 0 {
 			cur.EnrichedHash = hashHex
 		} else if req.ClearEnrichedSummary && len(cur.Aliases) == 0 {
 			cur.EnrichedHash = ""
@@ -1227,6 +1272,7 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		}
 		_ = unlock()
 		overlayEntry = cur
+		curationChangeID = e.recordCurationChange(ctx, "upsert", targetKey, "", req.Actor, &beforeEntry, &overlayEntry, nil)
 	} else {
 		ov, oerr := e.loadCurationOverlay()
 		if oerr == nil {
@@ -1234,7 +1280,24 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		}
 	}
 
-	rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, overlayEntry, &req)
+	// #224 pt 1: Only drift-baseline-authorized actors (maintenance/human) may
+	// accept an out-of-band file edit or new file into the drift baseline via
+	// upsert_target (except direct non-MCP initialization of a brand-new empty root).
+	isMCPUnpriv, _ := req.Options["mcp_unprivileged"].(bool)
+	var existingRootTargets int
+	_ = e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&existingRootTargets)
+	acceptBaseline := e.canAcceptDriftBaseline(req.Actor, req) || (!isMCPUnpriv && existingRootTargets == 0 && !e.isRootFullScanned(ctx, root.RootID))
+	effectiveHash := hashHex
+	if !acceptBaseline {
+		var prevHash string
+		if e.handles.RO.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(&prevHash) == nil {
+			effectiveHash = prevHash
+		} else {
+			effectiveHash = ""
+		}
+	}
+
+	rowInput := mergeTargetPrecedence(root, relSlash, meta, effectiveHash, overlayEntry, &req)
 	// When curation.yaml is active (or a curation write just occurred), write the
 	// exact resolved values without carrying forward stale cleared SQLite columns (#110).
 	preserveCurated := curPath == "" && !hasCuration
@@ -1267,6 +1330,9 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	if curPath != "" {
 		respMeta["curation_file"] = curPath
 	}
+	if curationChangeID != "" {
+		respMeta["change_id"] = curationChangeID
+	}
 	// #144: Warn when --superseded-by names no active live target.
 	if hasCuration && strings.TrimSpace(req.SupersededBy) != "" {
 		sb := strings.TrimSpace(req.SupersededBy)
@@ -1288,8 +1354,8 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 // the target file to still exist on disk (#111). If the file still exists, it is
 // re-indexed cleanly without the overlay; otherwise any DB row is marked missing.
 func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
-	if !e.isCurationAuthorized(req.Actor) {
-		return memory.DiscoverResponse{}, fmt.Errorf("%w: remove_curation requires guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
+	if isAdapterDefaultActor(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: remove_curation requires an explicit non-default actor (got %q)", memory.ErrForbidden, req.Actor)
 	}
 	if strings.TrimSpace(req.RootID) == "" || strings.TrimSpace(req.RelPath) == "" {
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: root_id and rel_path are required for remove_curation", memory.ErrInvalidInput)
@@ -1307,7 +1373,7 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 		_ = unlock()
 		return memory.DiscoverResponse{}, oerr
 	}
-	_, existedInOverlay := ov.Targets[targetKey]
+	beforeEntry, existedInOverlay := ov.Targets[targetKey]
 	if existedInOverlay {
 		delete(ov.Targets, targetKey)
 		if serr := e.saveCurationOverlay(ov); serr != nil {
@@ -1316,13 +1382,27 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 		}
 	}
 	_ = unlock()
+	changeID := ""
+	if existedInOverlay {
+		changeID = e.recordCurationChange(ctx, "remove", targetKey, "", req.Actor, &beforeEntry, nil, nil)
+	}
 
-	// Refresh DB row if target exists on disk; otherwise mark missing cleanly.
+	// Refresh DB row if target exists on disk (preserving drift baseline for
+	// unprivileged workers — #224); otherwise mark missing cleanly.
 	var targets []memory.TargetSummary
 	if root, rerr := e.getRootByID(ctx, strings.TrimSpace(req.RootID)); rerr == nil {
 		if confined, cerr := confinedPath(root.AbsPath, relSlash, false); cerr == nil {
 			if meta, hashHex, merr := extractFileMetadata(confined, relSlash, root); merr == nil {
-				rowInput := mergeTargetPrecedence(root, relSlash, meta, hashHex, CurationEntry{}, nil)
+				effHash := hashHex
+				if !e.canAcceptDriftBaseline(req.Actor, req) {
+					var prevHash string
+					if e.handles.RO.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_targets WHERE target_key = ?`, targetKey).Scan(&prevHash) == nil {
+						effHash = prevHash
+					} else {
+						effHash = ""
+					}
+				}
+				rowInput := mergeTargetPrecedence(root, relSlash, meta, effHash, CurationEntry{}, nil)
 				if t, uerr := e.upsertTargetRowWithOpts(ctx, root, rowInput, false); uerr == nil {
 					_ = e.recomputeSingleTargetAndFamily(ctx, root, targetKey, relSlash)
 					if refreshed, gerr := e.getTargetByKey(ctx, targetKey); gerr == nil {
@@ -1339,25 +1419,29 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 	}
 
 	_ = e.logAudit(ctx, e.handles.RW, "target.curation_remove", "target", targetKey, defaultActor(req.Actor),
-		map[string]any{"existed_in_overlay": existedInOverlay},
-		map[string]any{"removed": existedInOverlay, "curation_file": curPath},
+		map[string]any{"existed_in_overlay": existedInOverlay, "before": beforeEntry},
+		map[string]any{"removed": existedInOverlay, "curation_file": curPath, "change_id": changeID},
 	)
+	metaOut := map[string]any{
+		"removed_key":        targetKey,
+		"existed_in_overlay": existedInOverlay,
+		"curation_file":      curPath,
+	}
+	if changeID != "" {
+		metaOut["change_id"] = changeID
+	}
 	return memory.DiscoverResponse{
 		Status:  "ok",
 		Targets: targets,
-		Meta: map[string]any{
-			"removed_key":        targetKey,
-			"existed_in_overlay": existedInOverlay,
-			"curation_file":      curPath,
-		},
+		Meta:    metaOut,
 	}, nil
 }
 
 // discoverRenameCuration migrates a curation.yaml entry from an old (possibly
 // deleted) path to a new target_key (and rewrites superseded_by pointers, #111).
 func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
-	if !e.isCurationAuthorized(req.Actor) {
-		return memory.DiscoverResponse{}, fmt.Errorf("%w: rename_curation requires guardian/admin/human actor (got %q)", memory.ErrForbidden, req.Actor)
+	if isAdapterDefaultActor(req.Actor) {
+		return memory.DiscoverResponse{}, fmt.Errorf("%w: rename_curation requires an explicit non-default actor (got %q)", memory.ErrForbidden, req.Actor)
 	}
 	if strings.TrimSpace(req.RootID) == "" || strings.TrimSpace(req.RelPath) == "" || strings.TrimSpace(req.RenameTo) == "" {
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: root_id, rel_path, and rename_to are required for rename_curation", memory.ErrInvalidInput)
@@ -1387,13 +1471,19 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		_ = unlock()
 		return memory.DiscoverResponse{}, oerr
 	}
-	entry, ok := ov.Targets[oldKey]
+	origEntry, ok := ov.Targets[oldKey]
 	if !ok {
 		_ = unlock()
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation entry %q not found in curation.yaml", memory.ErrNotFound, oldKey)
 	}
+	entry := origEntry
 	// #142: Refuse silently overwriting an existing curated destination unless --merge or --force is given.
 	destEntry, destExists := ov.Targets[newKey]
+	var destBeforePtr *CurationEntry
+	if destExists {
+		dc := destEntry
+		destBeforePtr = &dc
+	}
 	merged := false
 	overwritten := false
 	if destExists {
@@ -1434,6 +1524,7 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		return memory.DiscoverResponse{}, serr
 	}
 	_ = unlock()
+	changeID := e.recordCurationChange(ctx, "rename", oldKey, newKey, req.Actor, &origEntry, &entry, destBeforePtr)
 
 	// Mark old DB row missing if old file is gone, rewrite DB superseded_by, and re-index new file if present.
 	_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE superseded_by = ?`, newKey, nowStr, oldKey)
@@ -1446,7 +1537,16 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 	if newRoot, rerr := e.getRootByID(ctx, newRootID); rerr == nil {
 		if confined, cerr := confinedPath(newRoot.AbsPath, newRel, false); cerr == nil {
 			if meta, hashHex, merr := extractFileMetadata(confined, newRel, newRoot); merr == nil {
-				rowInput := mergeTargetPrecedence(newRoot, newRel, meta, hashHex, entry, nil)
+				effHash := hashHex
+				if !e.canAcceptDriftBaseline(req.Actor, req) {
+					var prevHash string
+					if e.handles.RO.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_targets WHERE target_key = ?`, newKey).Scan(&prevHash) == nil {
+						effHash = prevHash
+					} else {
+						effHash = ""
+					}
+				}
+				rowInput := mergeTargetPrecedence(newRoot, newRel, meta, effHash, entry, nil)
 				if t, uerr := e.upsertTargetRowWithOpts(ctx, newRoot, rowInput, false); uerr == nil {
 					_ = e.recomputeSingleTargetAndFamily(ctx, newRoot, newKey, newRel)
 					if refreshed, gerr := e.getTargetByKey(ctx, newKey); gerr == nil {
@@ -1459,8 +1559,8 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 	}
 
 	_ = e.logAudit(ctx, e.handles.RW, "target.curation_rename", "target", newKey, defaultActor(req.Actor),
-		map[string]any{"old_key": oldKey},
-		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "merged": merged, "overwritten": overwritten, "curation_file": curPath, "curation_entry": entry},
+		map[string]any{"old_key": oldKey, "before": origEntry},
+		map[string]any{"new_key": newKey, "rewritten_superseded_by": rewrittenRefs, "merged": merged, "overwritten": overwritten, "curation_file": curPath, "curation_entry": entry, "change_id": changeID},
 	)
 	for _, rw := range rewrittenList {
 		_ = e.logAudit(ctx, e.handles.RW, "target.curation_update", "target", rw.key, defaultActor(req.Actor),
@@ -1473,6 +1573,7 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		IndexedCount: len(targets),
 		Targets:      targets,
 		Meta: map[string]any{
+			"change_id": changeID,
 			"old_key":                 oldKey,
 			"new_key":                 newKey,
 			"rewritten_superseded_by": rewrittenRefs,
@@ -1839,8 +1940,11 @@ func mergeTargetPrecedence(
 	if overlay.EnrichedSummary != "" {
 		enrichedSummary = overlay.EnrichedSummary
 	}
+	// #231: Always merge curated aliases WITH live frontmatter aliases so adding
+	// or curating aliases never hides frontmatter aliases, and frontmatter edits
+	// keep taking effect without copying frontmatter values into curation.yaml.
 	if len(overlay.Aliases) > 0 {
-		aliases = overlay.Aliases
+		aliases = unionFoldedStrings(aliases, overlay.Aliases)
 	}
 	if len(overlay.Tags) > 0 {
 		tags = overlay.Tags
@@ -1967,9 +2071,37 @@ func (e *CoreEngine) rootHasIndexableFile(root memory.RootEntry) bool {
 	return found
 }
 
+const rootFullScannedMetaPrefix = "root_full_scanned:"
+
+func (e *CoreEngine) isRootFullScanned(ctx context.Context, rootID string) bool {
+	if e.handles == nil || e.handles.RO == nil || strings.TrimSpace(rootID) == "" {
+		return false
+	}
+	var val string
+	return e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rootID).Scan(&val) == nil && strings.TrimSpace(val) != ""
+}
+
+func (e *CoreEngine) markRootFullScanned(ctx context.Context, rootID string) {
+	if e.handles == nil || e.handles.RW == nil || strings.TrimSpace(rootID) == "" {
+		return
+	}
+	_, _ = e.handles.RW.ExecContext(ctx, `
+		INSERT INTO sidera_meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		rootFullScannedMetaPrefix+rootID, e.nowRFC3339(),
+	)
+}
+
+func (e *CoreEngine) clearRootFullScanned(ctx context.Context, rootID string) {
+	if e.handles == nil || e.handles.RW == nil || strings.TrimSpace(rootID) == "" {
+		return
+	}
+	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rootID)
+}
+
 // ensureRootsIndexedForRecall guarantees that recall never silently answers 0
-// results with exit 0 on a machine whose active root has 0 indexed targets
-// while indexable files exist on disk (#211 point 1).
+// results with exit 0 on a machine whose active root has never been scanned in
+// full while indexable files exist on disk (#211 point 1, #224 point 3).
 func (e *CoreEngine) ensureRootsIndexedForRecall(ctx context.Context) error {
 	scanRoots, writeRoots, err := e.listRoots(ctx, false)
 	if err != nil {
@@ -1977,15 +2109,16 @@ func (e *CoreEngine) ensureRootsIndexedForRecall(ctx context.Context) error {
 	}
 	allRoots := append(scanRoots, writeRoots...)
 	for _, root := range allRoots {
-		var cnt int
-		if err := e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&cnt); err != nil || cnt > 0 {
+		if e.isRootFullScanned(ctx, root.RootID) {
 			continue
 		}
 		if !e.rootHasIndexableFile(root) {
 			continue
 		}
 		if e.handles.RW == nil {
-			return fmt.Errorf("%w: active root %q (%s) has 0 indexed targets while indexable files exist on disk; run 'sidera discover --sync-proposals' or 'sidera discover' first", memory.ErrConflict, root.RootID, root.AbsPath)
+			var cnt int
+			_ = e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&cnt)
+			return fmt.Errorf("%w: active root %q (%s) has not been scanned in full (%d indexed target(s)) while indexable files exist on disk; run 'sidera discover --sync-proposals' or 'sidera discover' first", memory.ErrConflict, root.RootID, root.AbsPath, cnt)
 		}
 		if _, perr := e.discoverPresaturate(ctx, memory.DiscoverRequest{
 			Mode:      "presaturate",
@@ -1998,7 +2131,7 @@ func (e *CoreEngine) ensureRootsIndexedForRecall(ctx context.Context) error {
 }
 
 // reconcileTargetsAfterProposalSync runs after syncProposalsFromMarkdown to:
-//  1. Bootstrap any active root that has 0 indexed targets while indexable files exist (#211 pt 1).
+//  1. Bootstrap any active root that has never been scanned in full while indexable files exist (#211 pt 1, #224 pt 3).
 //  2. Incrementally re-index or remove targets changed, added, deleted, or reverted
 //     by Sidera on other machines (O(changed targets), #211 pt 2 & #216).
 func (e *CoreEngine) reconcileTargetsAfterProposalSync(ctx context.Context) (bootstrapped, synced, removed int, warnings []string) {
@@ -2006,12 +2139,11 @@ func (e *CoreEngine) reconcileTargetsAfterProposalSync(ctx context.Context) (boo
 		return 0, 0, 0, nil
 	}
 
-	// 1. Bootstrap any empty active root with indexable files on disk.
+	// 1. Bootstrap any active root not yet scanned in full with indexable files on disk.
 	scanRoots, writeRoots, err := e.listRoots(ctx, false)
 	if err == nil {
 		for _, root := range append(scanRoots, writeRoots...) {
-			var cnt int
-			if e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ?`, root.RootID).Scan(&cnt) != nil || cnt > 0 {
+			if e.isRootFullScanned(ctx, root.RootID) {
 				continue
 			}
 			if !e.rootHasIndexableFile(root) {
@@ -2029,15 +2161,17 @@ func (e *CoreEngine) reconcileTargetsAfterProposalSync(ctx context.Context) (boo
 	}
 
 	// 2. Reconcile targets touched by applied/reverted file proposals against disk.
+	//    #222: Order operations by exact nanosecond resolved/applied/reverted
+	//    timestamp + monotonic op_id so stacks of applies & reverts and same-second
+	//    writes always converge to the true latest operation on every machine.
 	rows, qerr := e.handles.RO.QueryContext(ctx, `
-		SELECT p.proposal_id, p.status, p.change_kind, fs.root_id, fs.rel_path,
-		       fs.existed, fs.pre_sha, fs.post_sha, fs.pre_content
+		SELECT p.proposal_id, p.status, p.change_kind, COALESCE(p.resolved_at, ''), p.payload_json,
+		       fs.root_id, fs.rel_path, fs.existed, fs.pre_sha, fs.post_sha, fs.pre_content, fs.created_at
 		FROM file_snapshots fs
 		JOIN proposals p ON p.proposal_id = fs.proposal_id
 		WHERE p.status IN ('applied', 'reverted')
 		  AND p.kind IN ('file_patch', 'promote_to_target')
-		  AND (p.snapshot_id = '' OR fs.snapshot_id = p.snapshot_id)
-		ORDER BY COALESCE(NULLIF(p.resolved_at, ''), fs.created_at) DESC, fs.created_at DESC`)
+		  AND (p.snapshot_id = '' OR fs.snapshot_id = p.snapshot_id)`)
 	if qerr != nil {
 		return bootstrapped, synced, removed, warnings
 	}
@@ -2051,25 +2185,37 @@ func (e *CoreEngine) reconcileTargetsAfterProposalSync(ctx context.Context) (boo
 		preSHA     string
 		postSHA    string
 		preContent []byte
+		orderNS    int64
+		opID       string
 	}
-	seenTarget := make(map[string]bool)
-	var ops []latestOp
+	latestByTarget := make(map[string]latestOp)
+	var targetKeys []string
 	for rows.Next() {
 		var op latestOp
+		var resolvedAt, payloadJSON, snapCreated string
 		var existedInt int
-		if rows.Scan(&op.propID, &op.status, &op.changeKind, &op.rootID, &op.relPath, &existedInt, &op.preSHA, &op.postSHA, &op.preContent) != nil {
+		if rows.Scan(&op.propID, &op.status, &op.changeKind, &resolvedAt, &payloadJSON, &op.rootID, &op.relPath, &existedInt, &op.preSHA, &op.postSHA, &op.preContent, &snapCreated) != nil {
 			continue
 		}
 		op.relPath = cleanRelPath(op.relPath)
 		op.existed = existedInt == 1
+		pm := unmarshalMap(payloadJSON)
+		op.orderNS, op.opID, _ = proposalOpOrderKey(op.status, resolvedAt, snapCreated, pm, op.propID)
 		key := makeTargetKey(op.rootID, op.relPath)
-		if seenTarget[key] {
-			continue
+		cur, exists := latestByTarget[key]
+		if !exists {
+			latestByTarget[key] = op
+			targetKeys = append(targetKeys, key)
+		} else if opOrderAfter(op.orderNS, op.opID, op.propID, cur.orderNS, cur.opID, cur.propID) {
+			latestByTarget[key] = op
 		}
-		seenTarget[key] = true
-		ops = append(ops, op)
 	}
 	rows.Close()
+	sort.Strings(targetKeys)
+	ops := make([]latestOp, 0, len(targetKeys))
+	for _, k := range targetKeys {
+		ops = append(ops, latestByTarget[k])
+	}
 
 	rootCache := make(map[string]*memory.RootEntry)
 	for _, op := range ops {
@@ -2210,7 +2356,9 @@ func (e *CoreEngine) upsertTargetRowWithBaseline(
 		contentChangedAt = in.FileModTime
 	}
 	if preserveCurated && hasExisting {
-		fileChanged := prevHash != "" && prevHash != diskHash
+		// #224 pt 2(b): An unaccepted row (prevHash == "") must NEVER pin its first
+		// title, summary, or tags across subsequent file edits or acceptance.
+		fileChanged := prevHash == "" || prevHash != diskHash
 		if in.EnrichedSummary == "" && prevEnrichedSummary != "" {
 			in.EnrichedSummary = prevEnrichedSummary
 		}
@@ -2305,9 +2453,10 @@ func (e *CoreEngine) upsertTargetRowWithBaseline(
 		return memory.TargetSummary{}, false, fmt.Errorf("upsert knowledge_target: %w", err)
 	}
 
-	// #120: When target file content actually changes and is accepted into the
-	// baseline, auto-clear prior misleading feedback tied to the previous content_hash.
-	if acceptBaseline && hasExisting && prevHash != "" && prevHash != diskHash {
+	// #120 + #224 pt 2(d): When target file content changes (including accepting
+	// a previously unaccepted file whose prevHash == "") and is accepted into the
+	// baseline, auto-clear prior misleading feedback tied to the previous version.
+	if acceptBaseline && hasExisting && prevHash != diskHash {
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE target_stats SET negative_count = 0 WHERE target_key = ?`, targetKey)
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE target_feedback_events SET cleared_at = ? WHERE target_key = ? AND signal = 'misleading' AND cleared_at = ''`, nowStr, targetKey)
 	}
@@ -2384,6 +2533,11 @@ func (e *CoreEngine) discoverCheckDrift(ctx context.Context, req memory.Discover
 		exp, err := config.ExpandPath(manifestOut)
 		if err != nil {
 			return memory.DiscoverResponse{}, fmt.Errorf("expand manifest_path: %w", err)
+		}
+		// #228: If manifest.json lies inside proposal_store.dir, verify store
+		// availability before writing so an outage never recreates the store dir.
+		if serr := e.checkPathUnderStoreAvailable(ctx, exp); serr != nil {
+			return memory.DiscoverResponse{}, serr
 		}
 		sort.Slice(entries, func(i, j int) bool {
 			if entries[i].RootID != entries[j].RootID {
@@ -2649,10 +2803,21 @@ func (e *CoreEngine) computeDriftDetailed(
 			rows.Close()
 			return nil, nil, err
 		}
-		// #211 point 4: Rows with empty content_hash were indexed for recall by an
-		// unprivileged worker discover without being accepted into the drift baseline;
-		// leave them out of trackedSet so check_drift --untracked still reports them!
+		// #211 point 4 + #224 point 2(c): Rows with empty content_hash were indexed
+		// for recall by an unprivileged worker discover without being accepted into
+		// the drift baseline. Leave them out of trackedSet so check_drift --untracked
+		// still reports them while on disk; if the file is already gone from disk
+		// and markMissing is true, delete the orphan row so it leaves recall & index!
 		if r.hash == "" {
+			if markMissing && e.handles.RW != nil {
+				if confined, cerr := confinedPath(r.rootAbs, r.relPath, false); cerr != nil {
+					if errors.Is(cerr, os.ErrNotExist) {
+						e.deleteRemovedTarget(ctx, r.rootID, r.relPath)
+					}
+				} else if _, serr := os.Stat(confined); errors.Is(serr, os.ErrNotExist) {
+					e.deleteRemovedTarget(ctx, r.rootID, r.relPath)
+				}
+			}
 			continue
 		}
 		trackedSet[r.rootID+"::"+filepath.ToSlash(r.relPath)] = true

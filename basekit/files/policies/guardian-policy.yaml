@@ -1,9 +1,23 @@
-# Sidera Simplified Guardian Policy (Blocklist-First)
-# Strictest matching rule wins across path_rules, risk_classes, and change_kind_floors.
-# Unmatched paths under the knowledge root default to direct apply within line caps;
-# oversized edits or lint failures automatically fall back to Guardian review.
-# Control-plane files (policy_file, memory.yaml, DB, store, curation.yaml) and symlinks are always refused.
-# All deletes require human approval unless allow_guardian_delete: true is explicitly set.
+# Sidera Simplified Guardian Policy (Blocklist-First, Decision 9)
+#
+# How rules evaluate:
+# - Unmatched paths under a guardian root default to direct apply (add, modify,
+#   and delete via `sidera write` / `sidera write --delete`), with pre-write
+#   snapshots and one-step revert.
+# - Strictest matching rule wins across path_rules, risk_classes, and
+#   change_kind_floors: deny > protected/human_only > require_review > open.
+# - Size caps (max_diff_lines_default, max_removed_lines_default, and per-rule
+#   caps) and content lint (secrets/PII/prompt injection) emit advisory_notes
+#   for the maintenance session; they NEVER gate writes or approvals.
+# - Control-plane files (policy_file, memory.yaml, DB, store, curation.yaml)
+#   and symlinks are always refused.
+#
+# Combining allow_actors / allow_declared_reasons across overlapping rules:
+# - When multiple matching rules set require_review: true, an actor or declared
+#   reason must satisfy EVERY matching review-requiring rule (glob intersection).
+# - NEVER combine a require_review path_rule with a require_review risk_class
+#   unless both list compatible allow_actors / allow_declared_reasons.
+# - Run `sidera doctor` to catch cancelled or unused allow lists automatically.
 
 max_diff_lines_default: 200
 max_removed_lines_default: 60
@@ -11,16 +25,13 @@ max_removed_lines_default: 60
 risk_classes:
   rule:
     human_only: true
-  review:
-    require_review: true
-    max_added_lines: 150
-    allow_declared_reasons: [human_approved, high_confidence]
-  delete:
-    human_only: true
-    max_diff_lines: 5000
+  # Optional: Uncomment below + change_kind_floors.delete to require human
+  # approval for all deletes on this root.
+  # delete:
+  #   human_only: true
 
-change_kind_floors:
-  delete: delete
+# change_kind_floors:
+#   delete: delete
 
 path_rules:
   # Completely denied paths (refused before recording anything).
@@ -31,10 +42,26 @@ path_rules:
   - glob: "rules/**"
     protected: true
     risk_class: rule
+  - glob: "standards/**"
+    protected: true
+    risk_class: rule
 
-  # Optional: Uncomment to require pre-review on specific directories (with optional
-  # allow_actors or allow_declared_reasons overrides).
+  # Optional Layout A (per-directory ownership without a general rule):
+  # Each listed directory requires review except for its owner or declared reasons;
+  # unlisted directories stay open.
   # - glob: "skills/**"
   #   require_review: true
-  #   risk_class: review
   #   allow_actors: ["skill-*"]
+  #   allow_declared_reasons: [human_approved, high_confidence]
+
+  # Optional Layout B (general pattern rule + narrower per-directory owner rule):
+  # Both rules list compatible patterns (glob intersection lets team-alpha
+  # through on roles/alpha/** while requiring review for other actors).
+  # - glob: "roles/**"
+  #   require_review: true
+  #   allow_actors: ["team-*"]
+  #   allow_declared_reasons: [human_approved, high_confidence]
+  # - glob: "roles/alpha/**"
+  #   require_review: true
+  #   allow_actors: ["team-alpha"]
+  #   allow_declared_reasons: [human_approved, high_confidence]

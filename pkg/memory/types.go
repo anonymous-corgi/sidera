@@ -210,6 +210,42 @@ type AuditEvent struct {
 // 1. Catalog — L0 Atlas & Metadata Views (Read-Only)
 // ---------------------------------------------------------------------------
 
+// TargetCurationState captures a point-in-time snapshot of a document's curation
+// overlay entry so curation history can be inspected and restored across machines (#236).
+type TargetCurationState struct {
+	Role            string   `json:"role,omitempty"`
+	Scope           string   `json:"scope,omitempty"`
+	Title           string   `json:"title,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+	Aliases         []string `json:"aliases,omitempty"`
+	EnrichedSummary string   `json:"enriched_summary,omitempty"`
+	KnowledgeKind   string   `json:"knowledge_kind,omitempty"`
+	Volatility      string   `json:"volatility,omitempty"`
+	CanonicalStatus string   `json:"canonical_status,omitempty"`
+	SupersededBy    string   `json:"superseded_by,omitempty"`
+	AuthorityWeight *float64 `json:"authority_weight,omitempty"`
+	VerifiedAt      string   `json:"verified_at,omitempty"`
+	EnrichedHash    string   `json:"enriched_hash,omitempty"`
+	UpdatedAt       string   `json:"updated_at,omitempty"`
+	UpdatedBy       string   `json:"updated_by,omitempty"`
+}
+
+// CurationChangeRecord records one curation mutation with before/after values
+// so maintenance sessions on any machine can review and restore earlier values (#236).
+type CurationChangeRecord struct {
+	ChangeID     string               `json:"change_id"`
+	Op           string               `json:"op"` // upsert | rename | remove | restore
+	TargetKey    string               `json:"target_key"`
+	NewTargetKey string               `json:"new_target_key,omitempty"`
+	Actor        string               `json:"actor"`
+	MachineID    string               `json:"machine_id,omitempty"`
+	CreatedAt    string               `json:"created_at"`
+	Before       *TargetCurationState `json:"before,omitempty"`
+	After        *TargetCurationState `json:"after,omitempty"`
+	DestBefore   *TargetCurationState `json:"dest_before,omitempty"`
+}
+
 // IndexEntry is a compact one-line-per-document catalog entry (#213).
 type IndexEntry struct {
 	RootID    string `json:"root_id"`
@@ -219,10 +255,10 @@ type IndexEntry struct {
 }
 
 type CatalogRequest struct {
-	View           string         `json:"view,omitempty" jsonschema:"View mode: l0 (default), index, roots, targets, sources, proposals, or audit"`
+	View           string         `json:"view,omitempty" jsonschema:"View mode: l0 (default), index, roots, targets, sources, proposals, audit, or curation_history"`
 	ScopePrefix    string         `json:"scope_prefix,omitempty" jsonschema:"Optional scope prefix filter (e.g. domain:finance)"`
 	Status         string         `json:"status,omitempty" jsonschema:"Optional status filter for proposals/sources/targets"`
-	EntityID       string         `json:"entity_id,omitempty" jsonschema:"Optional entity_id filter for audit view"`
+	EntityID       string         `json:"entity_id,omitempty" jsonschema:"Optional entity_id (or target_key) filter for audit or curation_history view"`
 	IncludeDormant bool           `json:"include_dormant,omitempty" jsonschema:"Include dormant sources or non-active roots"`
 	MaxTokens      int            `json:"max_tokens,omitempty" jsonschema:"Soft token budget for view=l0 or view=index"`
 	Limit          int            `json:"limit,omitempty" jsonschema:"Maximum items for list views"`
@@ -230,23 +266,24 @@ type CatalogRequest struct {
 }
 
 type CatalogResponse struct {
-	View               string          `json:"view"`
-	Scopes             []ScopeSummary  `json:"scopes,omitempty"`
-	ScanRoots          []RootEntry     `json:"scan_roots,omitempty"`
-	WriteRoots         []RootEntry     `json:"write_roots,omitempty"`
-	Targets            []TargetSummary `json:"targets,omitempty"`
-	IndexEntries       []IndexEntry    `json:"index_entries,omitempty"`
-	Sources            []SourceEntry   `json:"sources,omitempty"`
-	Proposals          []Proposal      `json:"proposals,omitempty"`
-	AuditEvents        []AuditEvent    `json:"audit_events,omitempty"`
-	PendingProposals   int             `json:"pending_proposals"`
-	ProposalsTotal     int             `json:"proposals_total,omitempty"`
-	ProposalsTruncated bool            `json:"proposals_truncated,omitempty"`
-	TargetsTotal       int             `json:"targets_total,omitempty"`
-	TargetsTruncated   bool            `json:"targets_truncated,omitempty"`
-	EstimatedTokens    int             `json:"estimated_tokens,omitempty"`
-	Truncated          bool            `json:"truncated,omitempty"`
-	Meta               map[string]any  `json:"meta,omitempty"`
+	View               string                 `json:"view"`
+	Scopes             []ScopeSummary         `json:"scopes,omitempty"`
+	ScanRoots          []RootEntry            `json:"scan_roots,omitempty"`
+	WriteRoots         []RootEntry            `json:"write_roots,omitempty"`
+	Targets            []TargetSummary        `json:"targets,omitempty"`
+	IndexEntries       []IndexEntry           `json:"index_entries,omitempty"`
+	Sources            []SourceEntry          `json:"sources,omitempty"`
+	Proposals          []Proposal             `json:"proposals,omitempty"`
+	AuditEvents        []AuditEvent           `json:"audit_events,omitempty"`
+	CurationHistory    []CurationChangeRecord `json:"curation_history,omitempty"`
+	PendingProposals   int                    `json:"pending_proposals"`
+	ProposalsTotal     int                    `json:"proposals_total,omitempty"`
+	ProposalsTruncated bool                   `json:"proposals_truncated,omitempty"`
+	TargetsTotal       int                    `json:"targets_total,omitempty"`
+	TargetsTruncated   bool                   `json:"targets_truncated,omitempty"`
+	EstimatedTokens    int                    `json:"estimated_tokens,omitempty"`
+	Truncated          bool                   `json:"truncated,omitempty"`
+	Meta               map[string]any         `json:"meta,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +425,7 @@ type DriftItem struct {
 }
 
 type DiscoverRequest struct {
-	Mode                 string         `json:"mode" jsonschema:"register_root, retire_root, presaturate, upsert_target, remove_curation, rename_curation, recompute_ranks, prune_telemetry, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
+	Mode                 string         `json:"mode" jsonschema:"register_root, retire_root, presaturate, upsert_target, remove_curation, rename_curation, restore_curation, recompute_ranks, prune_telemetry, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
 	Root                 *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
 	RootPaths            []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
 	AccessMode           string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
@@ -407,7 +444,8 @@ type DiscoverRequest struct {
 	SupersededBy         string         `json:"superseded_by,omitempty" jsonschema:"Curation: natural key root_id:rel_path of superseding target"`
 	AuthorityWeight      *float64       `json:"authority_weight,omitempty" jsonschema:"Curation: authority multiplier clamped to [0.5, 2.0]"`
 	EnrichedSummary      string         `json:"enriched_summary,omitempty" jsonschema:"Curation: LLM-curated high-signal summary"`
-	Aliases              []string       `json:"aliases,omitempty" jsonschema:"Curation: bilingual search aliases/synonyms"`
+	Aliases              []string       `json:"aliases,omitempty" jsonschema:"Curation: replace curated aliases with this list (frontmatter aliases are merged at search time)"`
+	AddAliases           []string       `json:"add_aliases,omitempty" jsonschema:"Curation: incrementally add search aliases without replacing existing curated or frontmatter aliases (#231)"`
 	VerifiedAt           string         `json:"verified_at,omitempty" jsonschema:"Curation: RFC3339 timestamp of last accuracy verification"`
 	MarkEnriched         bool           `json:"mark_enriched,omitempty" jsonschema:"Curation: stamp enriched_hash = current content_hash"`
 	ClearAliases         bool           `json:"clear_aliases,omitempty" jsonschema:"Curation: explicitly clear curated aliases"`
@@ -423,6 +461,7 @@ type DiscoverRequest struct {
 	RemoveCuration       bool           `json:"remove_curation,omitempty" jsonschema:"Curation: remove target's entry from curation.yaml (works even if file is deleted)"`
 	RenameTo             string         `json:"rename_to,omitempty" jsonschema:"Curation: move target's curation.yaml entry to new rel_path or root_id:rel_path"`
 	MergeCuration        bool           `json:"merge_curation,omitempty" jsonschema:"Curation: merge into an existing destination entry on rename_curation instead of failing with conflict"`
+	RestoreChangeID      string         `json:"restore_change_id,omitempty" jsonschema:"Curation: change_id from catalog view=curation_history to restore earlier values (#236)"`
 	Source           *SourceSpec    `json:"source,omitempty" jsonschema:"External/self-managed table definition for register_source/update_source"`
 	SourceID         string         `json:"source_id,omitempty" jsonschema:"Source ID for mark_source_dormant or retire_source"`
 	Force            bool           `json:"force,omitempty" jsonschema:"Bypass reuse-first duplicate guard on register_source"`
@@ -568,20 +607,22 @@ type DismissInput struct {
 // DirectApplyEntry summarizes a direct-applied update recorded in the shared
 // proposal_store for post-hoc maintenance audit and LIFO revert (#210).
 type DirectApplyEntry struct {
-	ProposalID     string `json:"proposal_id"`
-	Actor          string `json:"actor"`
-	Case           string `json:"case"` // direct | actor_allowed | human_approved | high_confidence
-	TargetRef      string `json:"target_ref"`
-	RelPath        string `json:"rel_path"`
-	ChangeKind     string `json:"change_kind"` // add | modify
-	Summary        string `json:"summary"`
-	AddedLines     int    `json:"added_lines"`
-	RemovedLines   int    `json:"removed_lines"`
-	DiffLines      int    `json:"diff_lines"`
-	AppliedAt      string `json:"applied_at"`
-	Status         string `json:"status"` // applied | reverted
-	SnapshotID     string `json:"snapshot_id,omitempty"`
-	HasLaterUpdate bool   `json:"has_later_update"`
+	ProposalID     string   `json:"proposal_id"`
+	Actor          string   `json:"actor"`
+	Unattributed   bool     `json:"unattributed,omitempty"`
+	Case           string   `json:"case"` // direct | actor_allowed | maintenance | human | human_approved | high_confidence
+	TargetRef      string   `json:"target_ref"`
+	RelPath        string   `json:"rel_path"`
+	ChangeKind     string   `json:"change_kind"` // add | modify | delete
+	Summary        string   `json:"summary"`
+	AddedLines     int      `json:"added_lines"`
+	RemovedLines   int      `json:"removed_lines"`
+	DiffLines      int      `json:"diff_lines"`
+	AppliedAt      string   `json:"applied_at"`
+	Status         string   `json:"status"` // applied | reverted
+	SnapshotID     string   `json:"snapshot_id,omitempty"`
+	HasLaterUpdate bool     `json:"has_later_update"`
+	AdvisoryNotes  []string `json:"advisory_notes,omitempty"`
 }
 
 // UsageSignal is a cross-machine zero-hit query or target feedback event
@@ -673,28 +714,31 @@ type WriteRequest struct {
 	Actor      string         `json:"actor,omitempty" jsonschema:"Caller identity (in MCP must match session --actor)"`
 	RootID     string         `json:"root_id,omitempty" jsonschema:"Optional target root_id (omitted when target_path uses 'root_id:rel_path' or only one writable root exists)"`
 	TargetPath string         `json:"target_path" jsonschema:"Target path relative to root (or 'root_id:rel_path')"`
-	Content    string         `json:"content" jsonschema:"Full new document content (non-empty; deletes are not allowed via write)"`
+	Content    string         `json:"content,omitempty" jsonschema:"Full new document content (required unless delete=true)"`
+	Delete     bool           `json:"delete,omitempty" jsonschema:"Delete the target document (snapshot preserves full content for revert; requires base_sha)"`
 	Summary    string         `json:"summary" jsonschema:"One-line summary of the change"`
 	Rationale  string         `json:"rationale,omitempty" jsonschema:"Optional longer rationale"`
-	BaseSHA    string         `json:"base_sha,omitempty" jsonschema:"SHA-256 of existing file bytes read before editing (required if file exists; must be omitted if file is new)"`
+	BaseSHA    string         `json:"base_sha,omitempty" jsonschema:"SHA-256 of existing file bytes read before editing/deleting (required if file exists; must be omitted if file is new)"`
 	Reason     string         `json:"reason,omitempty" jsonschema:"Optional declared bypass reason for review-gated paths: human_approved or high_confidence"`
-	DryRun     bool           `json:"dry_run,omitempty" jsonschema:"Evaluate policy, lint, and base check without writing disk, store, or SQLite"`
+	DryRun     bool           `json:"dry_run,omitempty" jsonschema:"Evaluate policy, advisory checks, and base check without writing disk, store, or SQLite"`
 	Options    map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`
 }
 
 type WriteResponse struct {
 	Outcome          string         `json:"outcome"` // refused | applied | waits_for_approval | waits_for_human
-	Case             string         `json:"case,omitempty"` // direct | actor_allowed | human_approved | high_confidence
+	Case             string         `json:"case,omitempty"` // direct | actor_allowed | maintenance | human | human_approved | high_confidence
+	Unattributed     bool           `json:"unattributed,omitempty"`
 	ProposalID       string         `json:"proposal_id,omitempty"`
 	SnapshotID       string         `json:"snapshot_id,omitempty"`
 	RootID           string         `json:"root_id,omitempty"`
 	RelPath          string         `json:"rel_path,omitempty"`
-	ChangeKind       string         `json:"change_kind,omitempty"` // add | modify
+	ChangeKind       string         `json:"change_kind,omitempty"` // add | modify | delete
 	BaseSHA          string         `json:"base_sha,omitempty"`
 	PostSHA          string         `json:"post_sha,omitempty"`
 	DiffLines        int            `json:"diff_lines,omitempty"`
 	AddedLines       int            `json:"added_lines,omitempty"`
 	RemovedLines     int            `json:"removed_lines,omitempty"`
+	AdvisoryNotes    []string       `json:"advisory_notes,omitempty"`
 	Reason           string         `json:"reason,omitempty"`
 	IgnoredReason    string         `json:"ignored_reason,omitempty"`
 	WriteBackPending bool           `json:"writeback_pending,omitempty"`
@@ -708,14 +752,16 @@ type WriteResponse struct {
 
 // WatchEvent represents one store-level change that wakes a blocked maintenance session.
 type WatchEvent struct {
-	EventID    string `json:"event_id"`
-	Kind       string `json:"kind"` // direct_apply | proposal_pending | proposal_updated | proposal_reverted | signal_misleading | signal_zero_hit
-	ProposalID string `json:"proposal_id,omitempty"`
-	TargetRef  string `json:"target_ref,omitempty"`
-	Actor      string `json:"actor,omitempty"`
-	Case       string `json:"case,omitempty"`
-	Summary    string `json:"summary,omitempty"`
-	CreatedAt  string `json:"created_at"`
+	EventID       string   `json:"event_id"`
+	Kind          string   `json:"kind"` // direct_apply | proposal_pending | proposal_updated | proposal_reverted | curation_updated | signal_misleading | signal_zero_hit
+	ProposalID    string   `json:"proposal_id,omitempty"`
+	TargetRef     string   `json:"target_ref,omitempty"`
+	ChangeKind    string   `json:"change_kind,omitempty"` // add | modify | delete
+	Actor         string   `json:"actor,omitempty"`
+	Case          string   `json:"case,omitempty"`
+	Summary       string   `json:"summary,omitempty"`
+	AdvisoryNotes []string `json:"advisory_notes,omitempty"`
+	CreatedAt     string   `json:"created_at"`
 }
 
 type WatchRequest struct {
@@ -752,6 +798,7 @@ type ResolveRequest struct {
 	Force            bool           `json:"force,omitempty" jsonschema:"For decision=revert (human only on guardian roots): bypass status=applied and post_sha divergence checks"`
 	AllowProtected   bool           `json:"allow_protected,omitempty" jsonschema:"For decision=approve by configured human actor: explicitly authorize modifying protected or human_only paths"`
 	ApplyWrite       bool           `json:"apply_write,omitempty" jsonschema:"For single approve on promote_to_target/file_patch: write directly into confined write_root file"`
+	DeclaredReason   string         `json:"declared_reason,omitempty" jsonschema:"For decision=revert on require_review paths: optional declared bypass reason (human_approved or high_confidence)"`
 	Reason           string         `json:"reason,omitempty" jsonschema:"Optional resolution or revert note"`
 	Actor            string         `json:"actor,omitempty" jsonschema:"Resolver identity (required on guardian roots; only governance.human_actors count as human)"`
 	Options          map[string]any `json:"options,omitempty" jsonschema:"Forward-compatible extension options"`

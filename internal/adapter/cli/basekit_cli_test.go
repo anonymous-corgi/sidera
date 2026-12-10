@@ -2,15 +2,20 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/anonymous-corgi/sidera/basekit"
+	mcpadapter "github.com/anonymous-corgi/sidera/internal/adapter/mcp"
+	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/engine"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // splitShellTokens performs simple shell-style tokenization supporting double
@@ -43,16 +48,19 @@ func splitShellTokens(line string) []string {
 	return tokens
 }
 
-// TestBasekitAllCLICommandsAndFlagsValid (#214 packaging point 2) parses EVERY
-// {{SIDERA_BIN}} command written in the embedded base rules, skills, and wiring
-// files and verifies that the current CLI accepts every subcommand and flag.
+// TestBasekitAllCLICommandsAndFlagsValid (#214, #227, #229) strictly validates:
+//   - Every fenced AND inline {{SIDERA_BIN}} / sidera command across all basekit files
+//     (subcommand resolution, flag parsing, positional arg validation, mutually exclusive
+//     flags, and required enum values for --view, --task, --signal, --reason).
+//   - wiring/mcp-worker.json command args parsed against Cobra's `mcp` subcommand.
+//   - Every MCP tool name and argument name cited in basekit docs against live MCP schemas.
 func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 	dummy := strings.NewReplacer(
 		"{{SIDERA_BIN}}", "sidera",
 		"{{CONFIG_FILE}}", "/tmp/memory.yaml",
 		"{{ROOT_DIR}}", "/tmp/kb",
 		"{{ROOT_ID}}", "kb",
-		"{{POLICY_FILE}}", "/tmp/kb/policy.yaml",
+		"{{POLICY_FILE}}", "/tmp/out/policies/guardian-policy.yaml",
 		"{{WORKER_ACTOR}}", "worker-1",
 		"{{MAINTENANCE_ACTOR}}", "guardian-agent",
 		"{{HUMAN_ACTOR}}", "alice-op",
@@ -61,10 +69,14 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 		"<file>", "/tmp/content.md",
 		"<diff_file>", "/tmp/patch.diff",
 		"<sha256>", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"<SHA256>", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"<SHA>", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"<preview_post_sha>", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"<N>", "1",
 		"<id>", "P-123",
+		"<change_id>", "cchg_01TEST",
 		"<cursor>", "0",
+		"<next_cursor>", "0",
 		"<RFC3339>", "2026-12-08T00:00:00Z",
 		"<query>", "sample query",
 		"<one line>", "sample summary",
@@ -74,11 +86,188 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 		"<evidence>", "sample evidence",
 		"<alias>", "sample-alias",
 		"<fix>", "fixed doc",
+		"<checked>", "verified current",
+		"<fixed>", "updated doc",
 		"<what you verified>", "verified on disk",
 	)
 
+	validViews := map[string]bool{
+		"l0": true, "index": true, "roots": true, "targets": true,
+		"sources": true, "proposals": true, "curation_history": true, "audit": true,
+	}
+	validTasks := map[string]bool{
+		"stale": true, "duplicates": true, "suspects": true, "promotions": true,
+		"dormant_sources": true, "drift": true, "pending_proposals": true,
+		"unenriched_targets": true, "version_conflicts": true, "stale_stateful": true,
+		"search_telemetry": true, "curation_anomalies": true,
+		"direct_applies": true, "shared_signals": true,
+	}
+	validSignals := map[string]bool{
+		"adopted": true, "verified": true, "misleading": true, "clear_misleading": true,
+	}
+	validReasons := map[string]bool{
+		"human_approved": true, "high_confidence": true,
+	}
+
+	validateCLICmd := func(source string, toks []string, fullInvocation bool) {
+		t.Helper()
+		if len(toks) < 2 || toks[0] != "sidera" {
+			t.Fatalf("%s: unexpected command tokens %v", source, toks)
+		}
+		args := toks[1:]
+		root := NewRootCmd()
+		var movedFlags, rest []string
+		for i := 0; i < len(args); i++ {
+			if (args[i] == "--config" || args[i] == "-c") && i+1 < len(args) {
+				movedFlags = append(movedFlags, args[i], args[i+1])
+				i++
+				continue
+			}
+			rest = append(rest, args[i])
+		}
+		sub, subArgs, ferr := root.Find(rest)
+		if ferr != nil || sub == nil || sub == root {
+			t.Fatalf("%s: subcommand not found in CLI: %v -> %v", source, toks, ferr)
+		}
+		// Reject unresolved subcommand tokens that accidentally became positional args
+		// on a parent command that expects subcommands (e.g., removed reflect subcommand).
+		if sub.Name() == "reflect" && len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
+			t.Fatalf("%s: unknown reflect subcommand %q in %v", source, subArgs[0], toks)
+		}
+		allSubArgs := append(append([]string(nil), subArgs...), movedFlags...)
+		if err := sub.ParseFlags(allSubArgs); err != nil {
+			t.Fatalf("%s: CLI rejected flags in %v: %v", source, toks, err)
+		}
+		posArgs := sub.Flags().Args()
+		if fullInvocation && sub.Args != nil {
+			if err := sub.Args(sub, posArgs); err != nil {
+				t.Fatalf("%s: invalid positional args in %v (pos=%v): %v", source, toks, posArgs, err)
+			}
+		}
+
+		// Validate enum flags and command-specific required/mutually-exclusive flags (#229).
+		if v, err := sub.Flags().GetString("view"); err == nil && sub.Flags().Changed("view") {
+			if !validViews[strings.ToLower(strings.TrimSpace(v))] {
+				t.Fatalf("%s: invalid --view %q in %v", source, v, toks)
+			}
+		}
+		if tasks, err := sub.Flags().GetStringSlice("task"); err == nil && sub.Flags().Changed("task") {
+			for _, tk := range tasks {
+				if !validTasks[strings.ToLower(strings.TrimSpace(tk))] {
+					t.Fatalf("%s: invalid --task %q in %v", source, tk, toks)
+				}
+			}
+		}
+		if sig, err := sub.Flags().GetString("signal"); err == nil && sub.Flags().Changed("signal") {
+			if !validSignals[strings.ToLower(strings.TrimSpace(sig))] {
+				t.Fatalf("%s: invalid --signal %q in %v", source, sig, toks)
+			}
+		}
+		if fullInvocation {
+			switch sub.CommandPath() {
+			case "sidera write":
+				tgt, _ := sub.Flags().GetString("target")
+				sum, _ := sub.Flags().GetString("summary")
+				del, _ := sub.Flags().GetBool("delete")
+				cf, _ := sub.Flags().GetString("content-file")
+				ct, _ := sub.Flags().GetString("content")
+				rsn, _ := sub.Flags().GetString("reason")
+				if strings.TrimSpace(tgt) == "" || strings.TrimSpace(sum) == "" {
+					t.Fatalf("%s: write missing required --target or --summary in %v", source, toks)
+				}
+				if del && (cf != "" || ct != "") {
+					t.Fatalf("%s: write combines mutually exclusive --delete and --content/--content-file in %v", source, toks)
+				}
+				if !del && cf == "" && ct == "" {
+					t.Fatalf("%s: write requires --delete or --content/--content-file in %v", source, toks)
+				}
+				if rsn != "" && !validReasons[strings.ToLower(strings.TrimSpace(rsn))] {
+					t.Fatalf("%s: write invalid --reason %q in %v", source, rsn, toks)
+				}
+			case "sidera resolve":
+				app, _ := sub.Flags().GetBool("approve")
+				rej, _ := sub.Flags().GetBool("reject")
+				rev, _ := sub.Flags().GetBool("revert")
+				cnt := 0
+				if app {
+					cnt++
+				}
+				if rej {
+					cnt++
+				}
+				if rev {
+					cnt++
+				}
+				if cnt != 1 {
+					t.Fatalf("%s: resolve requires exactly one of --approve/--reject/--revert in %v", source, toks)
+				}
+			case "sidera discover curate":
+				restoreID, _ := sub.Flags().GetString("restore")
+				rid, _ := sub.Flags().GetString("root-id")
+				rp, _ := sub.Flags().GetString("rel-path")
+				if restoreID == "" && (rid == "" || rp == "") {
+					t.Fatalf("%s: discover curate requires --restore or (--root-id and --rel-path) in %v", source, toks)
+				}
+			case "sidera reflect feedback":
+				tk, _ := sub.Flags().GetString("target-key")
+				sig, _ := sub.Flags().GetString("signal")
+				if tk == "" || sig == "" {
+					t.Fatalf("%s: reflect feedback missing required --target-key or --signal in %v", source, toks)
+				}
+			}
+		}
+	}
+
+	// Build live MCP schema map (9 tools with EnableResolve=true) so every MCP tool
+	// and argument cited in basekit docs is verified against the actual server (#229).
+	ctx := context.Background()
+	tmpCfg := config.Default()
+	tmpCfg.Database.Path = filepath.Join(t.TempDir(), "kit-schema.db")
+	eng, err := engine.Open(ctx, tmpCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	mcpSrv := mcpadapter.NewServer(eng, mcpadapter.Options{EnableResolve: true})
+	sT, cT := mcp.NewInMemoryTransports()
+	ss, err := mcpSrv.Connect(ctx, sT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "kit-validator", Version: "0.4.0"}, nil).Connect(ctx, cT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	listed, err := cs.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpToolProps := make(map[string]map[string]bool)
+	for _, tool := range listed.Tools {
+		props := make(map[string]bool)
+		if b, merr := json.Marshal(tool.InputSchema); merr == nil {
+			var sch struct {
+				Properties map[string]any `json:"properties"`
+			}
+			if json.Unmarshal(b, &sch) == nil {
+				for k := range sch.Properties {
+					props[k] = true
+				}
+			}
+		}
+		mcpToolProps[tool.Name] = props
+	}
+
+	inlineCmdRe := regexp.MustCompile("`((?:\\{\\{SIDERA_BIN\\}\\}|sidera) [^`]+)`")
+	mcpToolNameRe := regexp.MustCompile(`\bsidera_[a-z_]+\b`)
+	mcpCallArgsRe := regexp.MustCompile("`(sidera_[a-z_]+)`\\s*\\(([^)]+)\\)")
+	identRe := regexp.MustCompile(`\b([a-z][a-z0-9_]*)\b`)
+
 	checked := 0
-	err := fs.WalkDir(basekit.Files, "files", func(path string, d fs.DirEntry, walkErr error) error {
+	mcpRefsChecked := 0
+	err = fs.WalkDir(basekit.Files, "files", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
 			return walkErr
 		}
@@ -86,58 +275,116 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		for lineNum, rawLine := range strings.Split(string(raw), "\n") {
+		text := string(raw)
+
+		// Validate wiring/mcp-worker.json args against Cobra `mcp` command (#229).
+		if strings.HasSuffix(path, "mcp-worker.json") {
+			rendered := basekit.Render(strings.TrimPrefix(path, "files/"), raw, basekit.InstallParams{
+				OutDir: "/tmp/out", RootDir: "/tmp/kb", ConfigFile: "/tmp/memory.yaml", SideraBin: "sidera", WorkerActor: "worker-1",
+			})
+			var cfgObj struct {
+				MCPServers map[string]struct {
+					Command string   `json:"command"`
+					Args    []string `json:"args"`
+				} `json:"mcpServers"`
+			}
+			if uerr := json.Unmarshal(rendered, &cfgObj); uerr != nil {
+				t.Fatalf("%s: invalid JSON: %v", path, uerr)
+			}
+			s, ok := cfgObj.MCPServers["sidera"]
+			if !ok || len(s.Args) == 0 {
+				t.Fatalf("%s: missing mcpServers.sidera.args", path)
+			}
+			validateCLICmd(path, append([]string{"sidera"}, s.Args...), true)
+			checked++
+			return nil
+		}
+
+		// Validate fenced lines, inline backtick commands, and MCP tool/arg mentions.
+		inFence := false
+		for lineNum, rawLine := range strings.Split(text, "\n") {
 			trimmed := strings.TrimSpace(rawLine)
-			// Match either bare `{{SIDERA_BIN}} ...` or quoted `"{{SIDERA_BIN}}" ...`
-			if !strings.HasPrefix(trimmed, "{{SIDERA_BIN}}") && !strings.HasPrefix(trimmed, "\"{{SIDERA_BIN}}\"") {
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = !inFence
 				continue
 			}
-			rendered := dummy.Replace(trimmed)
-			toks := splitShellTokens(rendered)
-			if len(toks) < 2 || toks[0] != "sidera" {
-				t.Fatalf("%s:%d: unexpected command tokens %v", path, lineNum+1, toks)
-			}
-			args := toks[1:]
-
-			root := NewRootCmd()
-			// Strip leading persistent flags before Find() so Cobra locates the leaf subcommand cleanly.
-			// Cobra's TraverseChildren / Find handles flags interleaved if we parse root flags or pass directly.
-			sub, subArgs, ferr := root.Find(args)
-			if ferr != nil {
-				// Retry with persistent flags (--config <val>) moved after subcommand for Find().
-				var movedFlags, rest []string
-				for i := 0; i < len(args); i++ {
-					if (args[i] == "--config" || args[i] == "-c") && i+1 < len(args) {
-						movedFlags = append(movedFlags, args[i], args[i+1])
-						i++
+			if strings.HasPrefix(trimmed, "{{SIDERA_BIN}}") || strings.HasPrefix(trimmed, "\"{{SIDERA_BIN}}\"") {
+				rendered := dummy.Replace(trimmed)
+				toks := splitShellTokens(rendered)
+				validateCLICmd(path+":"+string(rune('0'+lineNum%10)), toks, true)
+				checked++
+			} else if !inFence {
+				for _, m := range inlineCmdRe.FindAllStringSubmatch(rawLine, -1) {
+					cmdStr := strings.TrimSpace(dummy.Replace(m[1]))
+					if strings.Contains(cmdStr, "...") || strings.Contains(cmdStr, "|") {
 						continue
 					}
-					rest = append(rest, args[i])
+					toks := splitShellTokens(cmdStr)
+					if len(toks) <= 2 {
+						root := NewRootCmd()
+						if sub, _, ferr := root.Find(toks[1:]); ferr != nil || sub == nil || sub == root {
+							t.Fatalf("%s:%d: unknown inline command %q", path, lineNum+1, m[1])
+						}
+						continue
+					}
+					validateCLICmd(path, toks, false)
+					checked++
 				}
-				sub, subArgs, ferr = root.Find(rest)
-				if ferr != nil {
-					t.Fatalf("%s:%d: command not found in CLI: %q -> %v", path, lineNum+1, trimmed, ferr)
+			}
+
+			// Validate every `sidera_*` tool name mentioned anywhere in Markdown files.
+			if strings.HasSuffix(path, ".md") {
+				for _, toolName := range mcpToolNameRe.FindAllString(rawLine, -1) {
+					if toolName == "sidera_base" || toolName == "sidera_version" || toolName == "sidera_commit" {
+						continue
+					}
+					if _, exists := mcpToolProps[toolName]; !exists {
+						t.Fatalf("%s:%d: unknown MCP tool %q referenced in basekit doc", path, lineNum+1, toolName)
+					}
+					mcpRefsChecked++
 				}
-				subArgs = append(subArgs, movedFlags...)
+				// Validate argument names in `sidera_<tool>` (`arg1`, `arg2`, ...) snippets.
+				for _, m := range mcpCallArgsRe.FindAllStringSubmatch(rawLine, -1) {
+					toolName := m[1]
+					argSpec := m[2]
+					props := mcpToolProps[toolName]
+					// Extract backticked arg names like `proposal_id` or `mode="sync_proposals"`.
+					for _, bt := range regexp.MustCompile("`([^`]+)`").FindAllStringSubmatch(argSpec, -1) {
+						frag := strings.TrimSpace(bt[1])
+						if idx := strings.IndexByte(frag, '='); idx > 0 {
+							frag = strings.TrimSpace(frag[:idx])
+						}
+						if frag == "" || strings.Contains(frag, " ") || strings.Contains(frag, "-") {
+							continue
+						}
+						if idm := identRe.FindString(frag); idm == frag {
+							if !props[idm] {
+								t.Fatalf("%s:%d: unknown MCP argument %q for tool %q", path, lineNum+1, idm, toolName)
+							}
+						}
+					}
+				}
 			}
-			if err := sub.ParseFlags(subArgs); err != nil {
-				t.Fatalf("%s:%d: CLI rejected flags in %q: %v", path, lineNum+1, trimmed, err)
-			}
-			checked++
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if checked < 15 {
-		t.Fatalf("expected >= 15 CLI commands validated across basekit files, only checked %d", checked)
+	if checked < 18 {
+		t.Fatalf("expected >= 18 CLI commands validated across basekit files, only checked %d", checked)
+	}
+	if mcpRefsChecked < 10 {
+		t.Fatalf("expected >= 10 MCP tool references validated across basekit files, only checked %d", mcpRefsChecked)
 	}
 }
 
-// TestInstallBaseCommandEndToEnd verifies #214 packaging points 1, 3, 4, 5:
-// single command renders all files, fills placeholders, stamps version+commit,
-// produces valid JSON & loadable policy YAML, and leaves zero {{...}} tokens.
+// TestInstallBaseCommandEndToEnd verifies #214 & #227 packaging guarantees:
+//   - Renders all 7 files, stamps version+commit, leaves zero {{...}} tokens.
+//   - Installed guardian-policy.yaml loads cleanly with zero PolicyWarnings.
+//   - Refuses --out inside --root-dir.
+//   - Refuses overwriting modified files without --force; succeeds with --force.
+//   - Properly JSON-escapes quotes/backslashes in mcp-worker.json.
 func TestInstallBaseCommandEndToEnd(t *testing.T) {
 	tmp := t.TempDir()
 	outDir := filepath.Join(tmp, "installed")
@@ -145,28 +392,35 @@ func TestInstallBaseCommandEndToEnd(t *testing.T) {
 	_ = os.MkdirAll(rootDir, 0o755)
 	cfgFile := filepath.Join(tmp, "memory.yaml")
 
-	cmd := NewRootCmd()
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{
-		"install-base",
-		"--out", outDir,
-		"--root-dir", rootDir,
-		"--root-id", "team-kb",
-		"--config-file", cfgFile,
-		"--sidera-bin", "/usr/local/bin/sidera",
-		"--worker-actor", "worker-alpha",
-		"--maintenance-actor", "guardian-agent",
-		"--human-actor", "alice-op",
-	})
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("install-base failed: %v\noutput:\n%s", err, buf.String())
+	runInstall := func(extra ...string) (string, error) {
+		cmd := NewRootCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		args := append([]string{
+			"install-base",
+			"--out", outDir,
+			"--root-dir", rootDir,
+			"--root-id", "team-kb",
+			"--config-file", cfgFile,
+			"--sidera-bin", "/usr/local/bin/sidera",
+			"--worker-actor", "worker-alpha",
+			"--maintenance-actor", "guardian-agent",
+			"--human-actor", "alice-op",
+		}, extra...)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return buf.String(), err
+	}
+
+	outStr, err := runInstall()
+	if err != nil {
+		t.Fatalf("install-base failed: %v\noutput:\n%s", err, outStr)
 	}
 
 	var res basekit.InstallResult
-	if err := json.Unmarshal(buf.Bytes(), &res); err != nil {
-		t.Fatalf("parse install-base JSON: %v\nraw: %s", err, buf.String())
+	if err := json.Unmarshal([]byte(outStr), &res); err != nil {
+		t.Fatalf("parse install-base JSON: %v\nraw: %s", err, outStr)
 	}
 	if len(res.Files) != 7 {
 		t.Fatalf("expected 7 installed base files, got %d: %v", len(res.Files), res.Files)
@@ -181,10 +435,8 @@ func TestInstallBaseCommandEndToEnd(t *testing.T) {
 		if strings.Contains(text, "{{") || strings.Contains(text, "}}") {
 			t.Fatalf("installed file %q still contains unresolved placeholder:\n%s", f, text)
 		}
-		if !strings.HasSuffix(f, ".json") {
-			if !strings.Contains(text, Version) {
-				t.Fatalf("installed file %q missing version stamp %q", f, Version)
-			}
+		if !strings.HasSuffix(f, ".json") && !strings.Contains(text, Version) {
+			t.Fatalf("installed file %q missing version stamp %q", f, Version)
 		}
 	}
 
@@ -198,9 +450,49 @@ func TestInstallBaseCommandEndToEnd(t *testing.T) {
 		t.Fatalf("installed mcp-worker.json is not valid JSON: %v\n%s", err, string(mcpRaw))
 	}
 
-	// Verify policies/guardian-policy.yaml loads strictly with engine.LoadPolicy!
+	// Verify policies/guardian-policy.yaml loads strictly with ZERO policy warnings (#227/#230).
 	polPath := filepath.Join(outDir, "policies", "guardian-policy.yaml")
-	if _, err := engine.LoadPolicy(rootDir, polPath); err != nil {
+	pol, err := engine.LoadPolicy(rootDir, polPath)
+	if err != nil {
 		t.Fatalf("installed guardian-policy.yaml failed strict LoadPolicy: %v", err)
+	}
+	if warns := engine.PolicyWarnings(pol); len(warns) > 0 {
+		t.Fatalf("installed guardian-policy.yaml emitted unexpected PolicyWarnings: %v", warns)
+	}
+
+	// #227: Modify an installed file -> second install without --force MUST refuse!
+	ruleFile := filepath.Join(outDir, "rules", "sidera.md")
+	_ = os.WriteFile(ruleFile, []byte("# Custom edited rule\n"), 0o644)
+	if _, err := runInstall(); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("#227: expected install-base to refuse overwriting modified file without --force, got %v", err)
+	}
+	// With --force, overwrite succeeds!
+	if _, err := runInstall("--force"); err != nil {
+		t.Fatalf("#227: expected install-base --force to succeed, got %v", err)
+	}
+
+	// #227: --out inside --root-dir MUST be refused!
+	insideOut := filepath.Join(rootDir, "kit-inside")
+	if _, err := basekit.Install(basekit.InstallParams{
+		OutDir: insideOut, RootDir: rootDir, ConfigFile: cfgFile,
+	}); err == nil || !strings.Contains(err.Error(), "--root-dir") {
+		t.Fatalf("#227: expected install-base to refuse --out inside --root-dir, got %v", err)
+	}
+
+	// #227: Quotes & backslashes in worker actor / paths produce strictly valid JSON in mcp-worker.json!
+	quotedOut := filepath.Join(tmp, "quoted-out")
+	if _, err := basekit.Install(basekit.InstallParams{
+		OutDir: quotedOut, RootDir: rootDir, ConfigFile: filepath.Join(tmp, `mem"cfg.yaml`),
+		SideraBin: `/bin/sidera"bin`, WorkerActor: `worker"quote\1`,
+	}); err != nil {
+		t.Fatalf("#227: install with quoted actor/path failed: %v", err)
+	}
+	qRaw, err := os.ReadFile(filepath.Join(quotedOut, "wiring", "mcp-worker.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var qObj map[string]any
+	if err := json.Unmarshal(qRaw, &qObj); err != nil {
+		t.Fatalf("#227: mcp-worker.json with quoted actor/path is invalid JSON: %v\n%s", err, string(qRaw))
 	}
 }

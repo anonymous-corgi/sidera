@@ -27,9 +27,13 @@ const (
 	watchCursorV2Prefix     = "v2:"
 )
 
-// eventFileRotateBytes is a var so package-internal tests can exercise shard
-// rotation deterministically without writing 512 KiB per test.
-var eventFileRotateBytes int64 = 512 * 1024
+// eventFileRotateBytes and eventRetentionDuration are vars so package-internal
+// tests can exercise shard rotation and retention pruning deterministically.
+var (
+	eventFileRotateBytes   int64 = 512 * 1024
+	eventRetentionDuration       = 7 * 24 * time.Hour
+	maxSummaryEntries            = 500
+)
 
 // machineID returns a stable, non-PII machine identifier persisted in local
 // SQLite sidera_meta so each machine writes its own signal/event shard files.
@@ -84,9 +88,16 @@ func (e *CoreEngine) resolveEventsDir() (base, propDir, evDir string, enabled bo
 
 // appendJSONLToCappedMachineShard appends one or more JSONL lines to
 // <dir>/<machineID>--<slot>.jsonl under a per-machine atomic mkdir lock,
-// keeping the total number of files for machineID <= maxFiles (appending to
-// the highest slot once the cap is reached so nothing is ever dropped).
+// repairing any torn partial trailing line left by a crashed prior writer (#225 pt 5).
+// When pruneOldestOnRotate is false (signals), reaching maxFiles appends to the
+// latest slot without dropping data until compaction. When pruneOldestOnRotate
+// is true (events), rotating past maxFiles creates slot+1 and prunes the oldest
+// slot so event storage stays strictly bounded (#225 pt 2).
 func appendJSONLToCappedMachineShard(ctx context.Context, lockDir, dir, machID string, maxFiles int, rotateBytes int64, lines [][]byte) error {
+	return appendJSONLToMachineShard(ctx, lockDir, dir, machID, maxFiles, rotateBytes, false, lines)
+}
+
+func appendJSONLToMachineShard(ctx context.Context, lockDir, dir, machID string, maxFiles int, rotateBytes int64, pruneOldestOnRotate bool, lines [][]byte) error {
 	if len(lines) == 0 {
 		return nil
 	}
@@ -132,41 +143,101 @@ func appendJSONLToCappedMachineShard(ctx context.Context, lockDir, dir, machID s
 	sort.Slice(slots, func(i, j int) bool { return slots[i].slot < slots[j].slot })
 
 	var targetPath string
+	var toPrune []string
 	if len(slots) == 0 {
 		targetPath = filepath.Join(dir, fmt.Sprintf("%s%04d.jsonl", prefix, 1))
 	} else {
 		last := slots[len(slots)-1]
-		if last.size >= rotateBytes && len(slots) < maxFiles {
-			targetPath = filepath.Join(dir, fmt.Sprintf("%s%04d.jsonl", prefix, last.slot+1))
+		if last.size >= rotateBytes {
+			if len(slots) < maxFiles {
+				targetPath = filepath.Join(dir, fmt.Sprintf("%s%04d.jsonl", prefix, last.slot+1))
+			} else if pruneOldestOnRotate {
+				targetPath = filepath.Join(dir, fmt.Sprintf("%s%04d.jsonl", prefix, last.slot+1))
+				excess := len(slots) - maxFiles + 1
+				for i := 0; i < excess && i < len(slots); i++ {
+					toPrune = append(toPrune, slots[i].path)
+				}
+			} else {
+				// Signal files never drop uncompacted lines (#212 pt 3).
+				targetPath = last.path
+			}
 		} else {
-			// Either still under size threshold, or already at configured file cap:
-			// append to the latest slot and drop nothing (#212 pt 3).
 			targetPath = last.path
 		}
 	}
 
-	f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	// #225 pt 5: Open O_RDWR so we can check whether a crashed prior writer left
+	// a torn line without a trailing '\n'; if so, prepend '\n' so the next JSON
+	// line is always parsed cleanly!
+	f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+
+	needLeadingNL := false
+	if fi, serr := f.Stat(); serr == nil && fi.Size() > 0 {
+		var lastByte [1]byte
+		if _, rerr := f.ReadAt(lastByte[:], fi.Size()-1); rerr == nil && lastByte[0] != '\n' {
+			needLeadingNL = true
+		}
+	}
+	if _, serr := f.Seek(0, io.SeekEnd); serr != nil {
+		return serr
+	}
+	if needLeadingNL {
+		if _, werr := f.Write([]byte{'\n'}); werr != nil {
+			return werr
+		}
+	}
 	for _, line := range lines {
 		if _, err := f.Write(append(line, '\n')); err != nil {
 			return err
 		}
 	}
-	return f.Sync()
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	for _, oldPath := range toPrune {
+		_ = os.Remove(oldPath)
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
 // #212: Cross-Machine Usage Signals (Zero-Hit Queries & Target Feedback)
 // ---------------------------------------------------------------------------
 
-// emitUsageSignalBestEffort publishes sig to <proposal_store>/signals/ (and
-// emits a watch event for misleading/zero_hit signals). If the store is
-// unavailable or write fails, buffers sig in local SQLite sidera_meta to be
-// flushed automatically on the next sync_proposals — NEVER fails the caller!
+// signalImmediateFlushTimeout bounds how long recall/feedback wait on a slow or
+// locked shared store before returning with the signal durably buffered in local
+// SQLite (flushed automatically on the next sync_proposals — #223).
+const signalImmediateFlushTimeout = 200 * time.Millisecond
+
+const maxSummarySeenIDs = 5000
+
+// acquireSignalBufferLock serializes reads/writes/flushes of local SQLite's
+// pending_usage_signals across goroutines and processes on the same machine (#223).
+func (e *CoreEngine) acquireSignalBufferLock(ctx context.Context) (func() error, error) {
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		return fsutil.AcquireFileLock(ctx, e.handles.Path+".sigflush.lock")
+	}
+	e.sigFlushMu.Lock()
+	return func() error {
+		e.sigFlushMu.Unlock()
+		return nil
+	}, nil
+}
+
+// emitUsageSignalBestEffort durably records sig into local SQLite FIRST (never
+// reusing an expired store timeout), then attempts a strictly bounded fast flush
+// (<= 200ms) to <proposal_store>/signals/ + watch events (#223). If the store is
+// offline, slow, or locked, the signal stays durably buffered locally and is
+// flushed exactly once on the next discover --sync-proposals.
 func (e *CoreEngine) emitUsageSignalBestEffort(ctx context.Context, sig memory.UsageSignal) {
+	_, _, _, _, enabled, err := e.resolveSignalsDir()
+	if err != nil || !enabled {
+		return
+	}
 	if sig.SignalID == "" {
 		sig.SignalID = e.newID("sig")
 	}
@@ -174,33 +245,51 @@ func (e *CoreEngine) emitUsageSignalBestEffort(ctx context.Context, sig memory.U
 		sig.MachineID = e.machineID(ctx)
 	}
 	if sig.CreatedAt == "" {
-		sig.CreatedAt = e.nowRFC3339()
+		sig.CreatedAt = e.nowRFC3339Nano()
 	}
 
-	wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	// Step 1: Durably buffer locally first using a fresh local context (independent
+	// of any store latency or caller cancellation).
+	localCtx, localCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	buffered := e.bufferPendingUsageSignal(localCtx, sig)
+	localCancel()
 
-	if err := e.writeUsageSignalsToStore(wctx, []memory.UsageSignal{sig}); err != nil {
-		e.bufferPendingUsageSignal(wctx, sig)
+	// Step 2: Best-effort fast flush strictly bounded to signalImmediateFlushTimeout.
+	// If the local buffer failed (e.g. read-only handle), still try a direct bounded write.
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), signalImmediateFlushTimeout)
+	defer flushCancel()
+	if buffered {
+		_ = e.flushPendingUsageSignalsBounded(flushCtx)
 		return
 	}
-	// Wake any blocked maintenance watcher on actionable signals.
-	switch {
-	case sig.Kind == "target_feedback" && sig.Signal == "misleading":
-		e.emitWatchEventBestEffort(wctx, memory.WatchEvent{
-			Kind:      "signal_misleading",
-			TargetRef: sig.TargetKey,
-			Actor:     sig.Actor,
-			Summary:   sig.Note,
-			CreatedAt: sig.CreatedAt,
-		})
-	case sig.Kind == "zero_hit_query":
-		e.emitWatchEventBestEffort(wctx, memory.WatchEvent{
-			Kind:      "signal_zero_hit",
-			Actor:     sig.Actor,
-			Summary:   sig.Query,
-			CreatedAt: sig.CreatedAt,
-		})
+	if err := e.writeUsageSignalsToStore(flushCtx, []memory.UsageSignal{sig}); err == nil {
+		e.emitWatchEventsForSignals(flushCtx, []memory.UsageSignal{sig})
+	}
+}
+
+func (e *CoreEngine) emitWatchEventsForSignals(ctx context.Context, sigs []memory.UsageSignal) {
+	var events []memory.WatchEvent
+	for _, sig := range sigs {
+		switch {
+		case sig.Kind == "target_feedback" && sig.Signal == "misleading":
+			events = append(events, memory.WatchEvent{
+				Kind:      "signal_misleading",
+				TargetRef: sig.TargetKey,
+				Actor:     sig.Actor,
+				Summary:   sig.Note,
+				CreatedAt: sig.CreatedAt,
+			})
+		case sig.Kind == "zero_hit_query":
+			events = append(events, memory.WatchEvent{
+				Kind:      "signal_zero_hit",
+				Actor:     sig.Actor,
+				Summary:   sig.Query,
+				CreatedAt: sig.CreatedAt,
+			})
+		}
+	}
+	if len(events) > 0 {
+		e.emitWatchEventsBatchBestEffort(ctx, events)
 	}
 }
 
@@ -228,13 +317,38 @@ func (e *CoreEngine) writeUsageSignalsToStore(ctx context.Context, sigs []memory
 	return appendJSONLToCappedMachineShard(ctx, lockDir, sigDir, machID, maxFiles, signalFileRotateBytes, lines)
 }
 
-func (e *CoreEngine) bufferPendingUsageSignal(ctx context.Context, sig memory.UsageSignal) {
+func (e *CoreEngine) bufferPendingUsageSignal(ctx context.Context, sig memory.UsageSignal) bool {
 	if e.handles == nil || e.handles.RW == nil {
-		return
+		return false
 	}
+	unlock, err := e.acquireSignalBufferLock(ctx)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unlock() }()
+
+	// Retry briefly on transient SQLite SQLITE_BUSY so a momentarily busy local
+	// DB never drops a usage signal (#223 pt 2).
+	for attempt := 0; attempt < 5; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		if e.appendPendingUsageSignalOnce(ctx, sig) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Duration(10*(attempt+1)) * time.Millisecond):
+		}
+	}
+	return false
+}
+
+func (e *CoreEngine) appendPendingUsageSignalOnce(ctx context.Context, sig memory.UsageSignal) bool {
 	tx, err := e.handles.RW.BeginTx(ctx, nil)
 	if err != nil {
-		return
+		return false
 	}
 	defer func() { _ = tx.Rollback() }()
 	var buf []memory.UsageSignal
@@ -242,11 +356,20 @@ func (e *CoreEngine) bufferPendingUsageSignal(ctx context.Context, sig memory.Us
 	if tx.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &buf)
 	}
-	buf = append(buf, sig)
-	if data, merr := json.Marshal(buf); merr == nil {
-		_, _ = tx.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingUsageSignalsKey, string(data))
-		_ = tx.Commit()
+	for _, existing := range buf {
+		if sig.SignalID != "" && existing.SignalID == sig.SignalID {
+			return true
+		}
 	}
+	buf = append(buf, sig)
+	data, merr := json.Marshal(buf)
+	if merr != nil {
+		return false
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingUsageSignalsKey, string(data)); err != nil {
+		return false
+	}
+	return tx.Commit() == nil
 }
 
 func (e *CoreEngine) listPendingUsageSignals(ctx context.Context) []memory.UsageSignal {
@@ -263,11 +386,22 @@ func (e *CoreEngine) listPendingUsageSignals(ctx context.Context) []memory.Usage
 }
 
 // flushPendingUsageSignals sends any locally-buffered offline signals to the
-// shared store during sync_proposals and atomically removes only flushed IDs.
+// shared store during sync_proposals, serialized across processes so each
+// buffered signal is written once and wakes any watcher (#223 pts 4–5).
 func (e *CoreEngine) flushPendingUsageSignals(ctx context.Context) (flushed int) {
+	return e.flushPendingUsageSignalsBounded(ctx)
+}
+
+func (e *CoreEngine) flushPendingUsageSignalsBounded(ctx context.Context) (flushed int) {
 	if e.handles == nil || e.handles.RW == nil {
 		return 0
 	}
+	unlock, err := e.acquireSignalBufferLock(ctx)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = unlock() }()
+
 	pending := e.listPendingUsageSignals(ctx)
 	if len(pending) == 0 {
 		return 0
@@ -275,34 +409,38 @@ func (e *CoreEngine) flushPendingUsageSignals(ctx context.Context) (flushed int)
 	if err := e.writeUsageSignalsToStore(ctx, pending); err != nil {
 		return 0
 	}
+
+	// Clear flushed IDs using a fresh local context so a store timeout right at
+	// the boundary never leaves already-written signals stuck in the local buffer.
 	flushedIDs := make(map[string]bool, len(pending))
 	for _, s := range pending {
 		flushedIDs[s.SignalID] = true
 	}
-	tx, err := e.handles.RW.BeginTx(ctx, nil)
-	if err != nil {
-		return 0
-	}
-	defer func() { _ = tx.Rollback() }()
-	var cur []memory.UsageSignal
-	var raw string
-	if tx.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
-		_ = json.Unmarshal([]byte(raw), &cur)
-	}
-	var rem []memory.UsageSignal
-	for _, s := range cur {
-		if !flushedIDs[s.SignalID] {
-			rem = append(rem, s)
+	clearCtx, clearCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer clearCancel()
+	if tx, terr := e.handles.RW.BeginTx(clearCtx, nil); terr == nil {
+		defer func() { _ = tx.Rollback() }()
+		var cur []memory.UsageSignal
+		var raw string
+		if tx.QueryRowContext(clearCtx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
+			_ = json.Unmarshal([]byte(raw), &cur)
 		}
+		var rem []memory.UsageSignal
+		for _, s := range cur {
+			if !flushedIDs[s.SignalID] {
+				rem = append(rem, s)
+			}
+		}
+		if len(rem) == 0 {
+			_, _ = tx.ExecContext(clearCtx, `DELETE FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey)
+		} else if data, merr := json.Marshal(rem); merr == nil {
+			_, _ = tx.ExecContext(clearCtx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingUsageSignalsKey, string(data))
+		}
+		_ = tx.Commit()
 	}
-	if len(rem) == 0 {
-		_, _ = tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey)
-	} else if data, merr := json.Marshal(rem); merr == nil {
-		_, _ = tx.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingUsageSignalsKey, string(data))
-	}
-	if err := tx.Commit(); err != nil {
-		return 0
-	}
+
+	// Wake any blocked maintenance watcher for flushed actionable signals (#223 pt 5).
+	e.emitWatchEventsForSignals(ctx, pending)
 	return len(pending)
 }
 
@@ -310,6 +448,7 @@ type signalsSummaryDisk struct {
 	UpdatedAt string                     `json:"updated_at"`
 	Queries   []memory.FoldedQueryCount  `json:"queries,omitempty"`
 	Targets   []memory.FoldedTargetCount `json:"targets,omitempty"`
+	SeenIDs   []string                   `json:"seen_ids,omitempty"`
 }
 
 func readJSONLSignals(path string) []memory.UsageSignal {
@@ -355,8 +494,16 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 	rep := &memory.SharedSignalsReport{}
 	var allRaw []memory.UsageSignal
 
-	_, _, sigDir, _, enabled, err := e.resolveSignalsDir()
-	if err == nil && enabled {
+	_, propDir, sigDir, _, enabled, err := e.resolveSignalsDir()
+	if err != nil {
+		return nil, err
+	}
+	if enabled {
+		// #228: Refuse with store-availability/marker error when the shared store
+		// is away or malformed instead of silently returning empty signals.
+		if serr := e.checkProposalStoreAvailable(ctx, propDir); serr != nil {
+			return nil, serr
+		}
 		if entries, rerr := os.ReadDir(sigDir); rerr == nil {
 			for _, ent := range entries {
 				if ent.IsDir() {
@@ -485,6 +632,15 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 		tMap[k] = &tc
 	}
 
+	seenIDs := make(map[string]bool, len(sum.SeenIDs))
+	seenOrder := make([]string, 0, len(sum.SeenIDs))
+	for _, id := range sum.SeenIDs {
+		if id != "" && !seenIDs[id] {
+			seenIDs[id] = true
+			seenOrder = append(seenOrder, id)
+		}
+	}
+
 	entries, rerr := os.ReadDir(sigDir)
 	if rerr != nil {
 		if errors.Is(rerr, os.ErrNotExist) {
@@ -497,16 +653,39 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 		return memory.ReflectResponse{}, rerr
 	}
 
-	var filesToRemove []string
-	foldedSignals := 0
+	// #223 pt 1: Group signal files by producer prefix and acquire each producer's
+	// per-machine signal lock (sig-<producer>.lockdir) while reading, updating
+	// summary.json, and removing that producer's files so concurrent appenders
+	// NEVER lose a line between read and unlink!
+	producerSet := make(map[string]bool)
+	var ungroupedFiles []string
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".jsonl") {
 			continue
 		}
-		full := filepath.Join(sigDir, ent.Name())
-		sigs := readJSONLSignals(full)
+		if prod, _, ok := parseWatchShardName(ent.Name()); ok {
+			producerSet[prod] = true
+		} else {
+			ungroupedFiles = append(ungroupedFiles, filepath.Join(sigDir, ent.Name()))
+		}
+	}
+	producers := make([]string, 0, len(producerSet))
+	for p := range producerSet {
+		producers = append(producers, p)
+	}
+	sort.Strings(producers)
+
+	foldSignals := func(sigs []memory.UsageSignal) int {
+		added := 0
 		for _, s := range sigs {
-			foldedSignals++
+			if s.SignalID != "" {
+				if seenIDs[s.SignalID] {
+					continue
+				}
+				seenIDs[s.SignalID] = true
+				seenOrder = append(seenOrder, s.SignalID)
+			}
+			added++
 			switch s.Kind {
 			case "zero_hit_query":
 				k := strings.ToLower(strings.TrimSpace(s.Query))
@@ -543,10 +722,10 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 				}
 			}
 		}
-		filesToRemove = append(filesToRemove, full)
+		return added
 	}
 
-	if len(filesToRemove) > 0 {
+	writeSummary := func() error {
 		outQ := make([]memory.FoldedQueryCount, 0, len(qMap))
 		for _, v := range qMap {
 			outQ = append(outQ, *v)
@@ -557,6 +736,9 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 			}
 			return outQ[i].Query < outQ[j].Query
 		})
+		if maxSummaryEntries > 0 && len(outQ) > maxSummaryEntries {
+			outQ = outQ[:maxSummaryEntries]
+		}
 		outT := make([]memory.FoldedTargetCount, 0, len(tMap))
 		for _, v := range tMap {
 			outT = append(outT, *v)
@@ -567,30 +749,120 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 			}
 			return outT[i].TargetKey < outT[j].TargetKey
 		})
-
+		if maxSummaryEntries > 0 && len(outT) > maxSummaryEntries {
+			outT = outT[:maxSummaryEntries]
+		}
+		if len(seenOrder) > maxSummarySeenIDs {
+			seenOrder = seenOrder[len(seenOrder)-maxSummarySeenIDs:]
+		}
 		sum.UpdatedAt = e.nowRFC3339()
 		sum.Queries = outQ
 		sum.Targets = outT
+		sum.SeenIDs = seenOrder
 		data, merr := json.MarshalIndent(sum, "", "  ")
 		if merr != nil {
-			return memory.ReflectResponse{}, merr
+			return merr
 		}
-		if err := atomicWriteFile(sumPath, data, 0o644); err != nil {
-			return memory.ReflectResponse{}, err
+		return atomicWriteFile(sumPath, data, 0o644)
+	}
+
+	foldedFiles := 0
+	foldedSignals := 0
+	for _, prod := range producers {
+		prodLockDir := filepath.Join(base, ".locks", "sig-"+prod+".lockdir")
+		pUnlock, lerr := fsutil.AcquireDirLock(ctx, prodLockDir, actor, 30*time.Second)
+		if lerr != nil {
+			return memory.ReflectResponse{}, lerr
 		}
-		for _, f := range filesToRemove {
+		// Re-list while holding the producer's signal lock so rotated slots are included.
+		curEntries, derr := os.ReadDir(sigDir)
+		if derr != nil {
+			_ = pUnlock()
+			return memory.ReflectResponse{}, derr
+		}
+		var prodFiles []string
+		for _, ent := range curEntries {
+			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".jsonl") {
+				continue
+			}
+			if p, _, ok := parseWatchShardName(ent.Name()); ok && p == prod {
+				prodFiles = append(prodFiles, filepath.Join(sigDir, ent.Name()))
+			}
+		}
+		sort.Strings(prodFiles)
+		if len(prodFiles) > 0 {
+			for _, f := range prodFiles {
+				foldedSignals += foldSignals(readJSONLSignals(f))
+			}
+			if werr := writeSummary(); werr != nil {
+				_ = pUnlock()
+				return memory.ReflectResponse{}, werr
+			}
+			for _, f := range prodFiles {
+				_ = os.Remove(f)
+			}
+			foldedFiles += len(prodFiles)
+		}
+		_ = pUnlock()
+	}
+
+	if len(ungroupedFiles) > 0 {
+		for _, f := range ungroupedFiles {
+			foldedSignals += foldSignals(readJSONLSignals(f))
+		}
+		if werr := writeSummary(); werr != nil {
+			return memory.ReflectResponse{}, werr
+		}
+		for _, f := range ungroupedFiles {
 			_ = os.Remove(f)
 		}
+		foldedFiles += len(ungroupedFiles)
 	}
+
+	// #225 pt 2: Prune expired event shards older than eventRetentionDuration
+	// so ephemeral/rebuilt producer DBs never accumulate unbounded event files.
+	prunedEventFiles := e.pruneExpiredEventShards(ctx)
 
 	return memory.ReflectResponse{
 		Mode:   "compact_signals",
 		Status: "ok",
 		Meta: e.attachConfigMeta(map[string]any{
-			"folded_files":   len(filesToRemove),
-			"folded_signals": foldedSignals,
+			"folded_files":       foldedFiles,
+			"folded_signals":     foldedSignals,
+			"pruned_event_files": prunedEventFiles,
 		}),
 	}, nil
+}
+
+func (e *CoreEngine) pruneExpiredEventShards(ctx context.Context) int {
+	if eventRetentionDuration <= 0 {
+		return 0
+	}
+	_, _, evDir, enabled, err := e.resolveEventsDir()
+	if err != nil || !enabled {
+		return 0
+	}
+	entries, err := os.ReadDir(evDir)
+	if err != nil {
+		return 0
+	}
+	cutoff := e.now().Add(-eventRetentionDuration)
+	pruned := 0
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".jsonl") {
+			continue
+		}
+		fi, ierr := ent.Info()
+		if ierr != nil {
+			continue
+		}
+		if fi.ModTime().Before(cutoff) {
+			if os.Remove(filepath.Join(evDir, ent.Name())) == nil {
+				pruned++
+			}
+		}
+	}
+	return pruned
 }
 
 // ---------------------------------------------------------------------------
@@ -601,34 +873,56 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 // ULID EventID to <proposal_store>/events/<machine_id>--<slot>.jsonl so any
 // blocked maintenance session wakes up within one poll interval.
 func (e *CoreEngine) emitWatchEventBestEffort(ctx context.Context, ev memory.WatchEvent) {
-	if ev.EventID == "" {
-		ev.EventID = e.newID("ev")
-	}
-	if ev.CreatedAt == "" {
-		ev.CreatedAt = e.nowRFC3339()
+	e.emitWatchEventsBatchBestEffort(ctx, []memory.WatchEvent{ev})
+}
+
+// emitWatchEventsBatchBestEffort appends one or more watch events in a single
+// shard write, honoring the caller's deadline when present (or defaulting to 2s).
+func (e *CoreEngine) emitWatchEventsBatchBestEffort(ctx context.Context, events []memory.WatchEvent) {
+	if len(events) == 0 {
+		return
 	}
 	base, propDir, evDir, enabled, err := e.resolveEventsDir()
 	if err != nil || !enabled {
 		return
 	}
-	wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	wctx := ctx
+	var cancel context.CancelFunc
+	if wctx == nil {
+		wctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	} else if _, hasDeadline := wctx.Deadline(); !hasDeadline {
+		wctx, cancel = context.WithTimeout(wctx, 2*time.Second)
+	}
+	if cancel != nil {
+		defer cancel()
+	}
 	if e.checkProposalStoreAvailable(wctx, propDir) != nil {
 		return
 	}
-	b, merr := json.Marshal(ev)
-	if merr != nil {
+	lines := make([][]byte, 0, len(events))
+	for _, ev := range events {
+		if ev.EventID == "" {
+			ev.EventID = e.newID("ev")
+		}
+		if ev.CreatedAt == "" {
+			ev.CreatedAt = e.nowRFC3339Nano()
+		}
+		if b, merr := json.Marshal(ev); merr == nil {
+			lines = append(lines, b)
+		}
+	}
+	if len(lines) == 0 {
 		return
 	}
 	machID := e.machineID(wctx)
 	lockDir := filepath.Join(base, ".locks", "ev-"+sanitizeFilePart(machID)+".lockdir")
-	_ = appendJSONLToCappedMachineShard(wctx, lockDir, evDir, machID, maxEventFilesPerMachine, eventFileRotateBytes, [][]byte{b})
+	_ = appendJSONLToMachineShard(wctx, lockDir, evDir, machID, maxEventFilesPerMachine, eventFileRotateBytes, true, lines)
 }
 
 // producerCursor tracks a durable per-producer publication position within
-// <proposal_store>/events/<producer>--<slot>.jsonl (Arch P2 #2). Because each
-// producer serializes its own shard appends, tracking (slot, byte_offset) per
-// producer makes Watch immune to cross-machine clock skew and delayed flush.
+// <proposal_store>/events/<producer>--<slot>.jsonl (Arch P2 #2, #225). Because
+// each producer serializes its own shard appends, tracking (slot, byte_offset)
+// per producer makes Watch immune to cross-machine clock skew and delayed flush.
 type producerCursor struct {
 	Slot   int   `json:"s"`
 	Offset int64 `json:"o"`
@@ -636,18 +930,20 @@ type producerCursor struct {
 
 type watchVectorCursor struct {
 	V         int                       `json:"v"`
+	StoreID   string                    `json:"sid,omitempty"`
 	Producers map[string]producerCursor `json:"p"`
 }
 
-func newWatchVectorCursor() watchVectorCursor {
+func newWatchVectorCursor(storeID string) watchVectorCursor {
 	return watchVectorCursor{
 		V:         2,
+		StoreID:   strings.TrimSpace(storeID),
 		Producers: make(map[string]producerCursor),
 	}
 }
 
 func cloneWatchVectorCursor(c watchVectorCursor) watchVectorCursor {
-	out := newWatchVectorCursor()
+	out := newWatchVectorCursor(c.StoreID)
 	for k, v := range c.Producers {
 		out.Producers[k] = v
 	}
@@ -671,7 +967,7 @@ func encodeWatchCursor(c watchVectorCursor) string {
 func decodeWatchCursor(raw string) (watchVectorCursor, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "0" {
-		return newWatchVectorCursor(), nil
+		return newWatchVectorCursor(""), nil
 	}
 	if !strings.HasPrefix(s, watchCursorV2Prefix) {
 		return watchVectorCursor{}, fmt.Errorf("%w: invalid watch cursor %q (expected empty, \"0\", or %q token from a prior watch call)", memory.ErrInvalidInput, raw, watchCursorV2Prefix)
@@ -750,30 +1046,52 @@ func listWatchShardsByProducer(evDir string) (map[string][]watchShardFile, []str
 }
 
 // completeLinesEndOffset returns the byte offset immediately after the last
-// complete '\n'-terminated line in path so snapshotting never skips a line
-// that is mid-write.
-func completeLinesEndOffset(path string) int64 {
+// complete '\n'-terminated line in path in O(1) I/O by inspecting the tail of
+// the file rather than scanning from byte 0 (#225 pt 3).
+func completeLinesEndOffset(path string, knownSize int64) int64 {
+	if knownSize <= 0 {
+		return 0
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return 0
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(f, 64*1024)
-	var off int64
-	for {
-		line, rerr := r.ReadBytes('\n')
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			off += int64(len(line))
+
+	// Fast path: 1-byte check at EOF. Complete JSONL files almost always end in '\n'.
+	var last [1]byte
+	if _, rerr := f.ReadAt(last[:], knownSize-1); rerr == nil && last[0] == '\n' {
+		return knownSize
+	}
+
+	// Trailing line is mid-write (no '\n' yet): scan backwards in chunks to find
+	// the last '\n' without reading the entire file from offset 0.
+	const chunkSize int64 = 4096
+	pos := knownSize
+	buf := make([]byte, chunkSize)
+	for pos > 0 {
+		readStart := pos - chunkSize
+		if readStart < 0 {
+			readStart = 0
 		}
-		if rerr != nil {
+		n, rerr := f.ReadAt(buf[:pos-readStart], readStart)
+		if n > 0 {
+			for i := n - 1; i >= 0; i-- {
+				if buf[i] == '\n' {
+					return readStart + int64(i) + 1
+				}
+			}
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
 			break
 		}
+		pos = readStart
 	}
-	return off
+	return 0
 }
 
-func snapshotCurrentWatchCursor(evDir string) watchVectorCursor {
-	cur := newWatchVectorCursor()
+func snapshotCurrentWatchCursor(evDir, storeID string) watchVectorCursor {
+	cur := newWatchVectorCursor(storeID)
 	byProd, producers := listWatchShardsByProducer(evDir)
 	for _, prod := range producers {
 		shards := byProd[prod]
@@ -783,7 +1101,7 @@ func snapshotCurrentWatchCursor(evDir string) watchVectorCursor {
 		last := shards[len(shards)-1]
 		cur.Producers[prod] = producerCursor{
 			Slot:   last.slot,
-			Offset: completeLinesEndOffset(last.path),
+			Offset: completeLinesEndOffset(last.path, last.size),
 		}
 	}
 	return cur
@@ -848,20 +1166,76 @@ func readWatchShardFromOffset(shard watchShardFile, startOffset int64, kindFilte
 	return records, off
 }
 
+// detectProducerGap checks every cursor-vs-shard inconsistency (#225 pt 1):
+//   - oldest surviving slot > cursor slot (rotated past retention window)
+//   - cursor slot > newest slot on disk (events cleared & restarted at slot 1)
+//   - missing middle slot between cursor slot and newest slot
+//   - cursor slot file shrunk below cursor offset (truncated / replaced)
+func detectProducerGap(shards []watchShardFile, prev producerCursor) bool {
+	if len(shards) == 0 {
+		return false
+	}
+	firstSlot := shards[0].slot
+	lastSlot := shards[len(shards)-1].slot
+	if firstSlot > prev.Slot || prev.Slot > lastSlot {
+		return true
+	}
+	expectedSlot := prev.Slot
+	foundPrev := false
+	for _, sh := range shards {
+		if sh.slot < prev.Slot {
+			continue
+		}
+		if sh.slot != expectedSlot {
+			// Missing middle slot (or missing prev.Slot itself)!
+			return true
+		}
+		if sh.slot == prev.Slot {
+			foundPrev = true
+			if sh.size < prev.Offset {
+				return true
+			}
+		}
+		expectedSlot++
+	}
+	return !foundPrev
+}
+
 // scanWatchEventsVector scans all per-producer event shards starting strictly
 // after cur, preserving per-producer publication order via a k-way merge up to
-// limit, detecting retention-window gaps when rotated/truncated shards cause
-// cursor loss, and returning the exact next cursor covering only consumed items.
+// limit, detecting all retention/store gaps, keeping idle polls at 1 ReadDir
+// (zero file opens for unchanged producers), and dropping gone producers from
+// the returned cursor (#225).
 func (e *CoreEngine) scanWatchEventsVector(
-	evDir string,
+	evDir, currentStoreID string,
 	cur watchVectorCursor,
 	kindFilter map[string]bool,
 	limit int,
 ) (events []memory.WatchEvent, nextCur watchVectorCursor, retentionGaps []string) {
+	storeMismatch := cur.StoreID != "" && currentStoreID != "" && cur.StoreID != currentStoreID
+	if storeMismatch {
+		retentionGaps = append(retentionGaps, "store_mismatch")
+		cur = newWatchVectorCursor(currentStoreID)
+	}
 	nextCur = cloneWatchVectorCursor(cur)
+	if currentStoreID != "" {
+		nextCur.StoreID = currentStoreID
+	}
+
 	byProd, producers := listWatchShardsByProducer(evDir)
+	activeSet := make(map[string]bool, len(producers))
+	for _, p := range producers {
+		activeSet[p] = true
+	}
+	// #225 pt 3: Prune producers whose event shards are completely gone from disk
+	// so the cursor never grows without bound across ephemeral DBs.
+	for prod := range nextCur.Producers {
+		if !activeSet[prod] {
+			delete(nextCur.Producers, prod)
+		}
+	}
 	if len(producers) == 0 {
-		return nil, nextCur, nil
+		return nil, nextCur, retentionGaps
 	}
 
 	type producerStream struct {
@@ -881,19 +1255,18 @@ func (e *CoreEngine) scanWatchEventsVector(
 		prev, known := cur.Producers[prod]
 		gap := false
 		if known {
-			if shards[0].slot > prev.Slot {
-				gap = true
+			gap = detectProducerGap(shards, prev)
+			if gap {
+				retentionGaps = append(retentionGaps, prod)
 			} else {
-				for _, sh := range shards {
-					if sh.slot == prev.Slot && sh.size < prev.Offset {
-						gap = true
-						break
-					}
+				// #225 pt 3: Idle poll fast path — when no new slot appeared and
+				// the current slot's byte size matches prev.Offset, skip opening
+				// the file completely (1 ReadDir total across all idle producers).
+				last := shards[len(shards)-1]
+				if last.slot == prev.Slot && last.size == prev.Offset {
+					continue
 				}
 			}
-		}
-		if gap {
-			retentionGaps = append(retentionGaps, prod)
 		}
 
 		ps := &producerStream{producer: prod}
@@ -923,8 +1296,6 @@ func (e *CoreEngine) scanWatchEventsVector(
 			ps.hasTail = true
 		}
 		if len(ps.matches) == 0 {
-			// No matching events left in this producer: advance past any
-			// filtered-out lines or retention-gap reset immediately.
 			if ps.hasTail {
 				nextCur.Producers[prod] = ps.tailPos
 			}
@@ -979,16 +1350,26 @@ func (e *CoreEngine) scanWatchEventsVector(
 
 // Watch implements memory.Engine.Watch: blocks until new store events arrive
 // after req.Cursor (or until req.TimeoutSeconds elapses or ctx is cancelled).
-// Uses per-producer (slot, byte_offset) vector cursors and lightweight stat-and-
-// read polling so it is immune to cross-machine clock skew / delayed flush and
-// works identically across local disks and NFS/SMB/FUSE network mounts.
+// Uses per-producer (slot, byte_offset) vector cursors bound to store_id and
+// 1-ReadDir idle polling so it is immune to cross-machine clock skew / delayed
+// flush and works identically across local disks and NFS/SMB/FUSE network mounts.
 func (e *CoreEngine) Watch(ctx context.Context, req memory.WatchRequest) (memory.WatchResponse, error) {
-	_, _, evDir, enabled, err := e.resolveEventsDir()
+	base, propDir, evDir, enabled, err := e.resolveEventsDir()
 	if err != nil {
 		return memory.WatchResponse{}, err
 	}
 	if !enabled {
 		return memory.WatchResponse{}, fmt.Errorf("%w: watch requires proposal_store.dir to be configured in memory.yaml", memory.ErrInvalidInput)
+	}
+	if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
+		return memory.WatchResponse{}, err
+	}
+
+	currentStoreID := ""
+	if m, ok, merr := readProposalStoreMarker(base); merr != nil {
+		return memory.WatchResponse{}, fmt.Errorf("%w: proposal_store unavailable: %v", memory.ErrConflict, merr)
+	} else if ok {
+		currentStoreID = m.StoreID
 	}
 
 	kindFilter := make(map[string]bool, len(req.Kinds))
@@ -1015,12 +1396,15 @@ func (e *CoreEngine) Watch(ctx context.Context, req memory.WatchRequest) (memory
 		// First call without cursor: snapshot current end offsets of every
 		// existing producer shard so we block waiting for genuinely new events
 		// from both existing and brand-new producers.
-		cur = snapshotCurrentWatchCursor(evDir)
+		cur = snapshotCurrentWatchCursor(evDir, currentStoreID)
 	} else {
 		var derr error
 		cur, derr = decodeWatchCursor(rawCur)
 		if derr != nil {
 			return memory.WatchResponse{}, derr
+		}
+		if rawCur == "0" && currentStoreID != "" {
+			cur.StoreID = currentStoreID
 		}
 	}
 
@@ -1031,7 +1415,16 @@ func (e *CoreEngine) Watch(ctx context.Context, req memory.WatchRequest) (memory
 	}
 
 	for {
-		events, nextCur, retentionGaps := e.scanWatchEventsVector(evDir, cur, kindFilter, limit)
+		if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
+			return memory.WatchResponse{}, err
+		}
+		if m, ok, merr := readProposalStoreMarker(base); merr != nil {
+			return memory.WatchResponse{}, fmt.Errorf("%w: proposal_store unavailable: %v", memory.ErrConflict, merr)
+		} else if ok {
+			currentStoreID = m.StoreID
+		}
+
+		events, nextCur, retentionGaps := e.scanWatchEventsVector(evDir, currentStoreID, cur, kindFilter, limit)
 		if len(events) > 0 || len(retentionGaps) > 0 {
 			status := "events"
 			if len(events) == 0 {

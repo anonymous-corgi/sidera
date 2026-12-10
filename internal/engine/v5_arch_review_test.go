@@ -1689,11 +1689,16 @@ path_rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: "P-MAX-ADDED", Decision: "approve", ApplyWrite: true,
+	// #219 (Decision 9): max_added_lines emits advisory_notes on dry-run approve without refusing!
+	bigDry, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: "P-MAX-ADDED", Decision: "approve", ApplyWrite: true, DryRun: true,
 		ExpectedPatchRev: 1, ExpectedPatchSHA: pBig.Proposal.PatchSHA, Actor: "guardian-agent",
-	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "max_added_lines") {
-		t.Fatalf("#179: expected max_added_lines refusal, got %v", err)
+	})
+	if err != nil {
+		t.Fatalf("#219: expected max_added_lines dry-run approve to succeed with advisory_notes, got %v", err)
+	}
+	if notes, _ := bigDry.Meta["advisory_notes"].([]string); len(notes) == 0 || !strings.Contains(strings.ToLower(strings.Join(notes, ";")), "max_added_lines") {
+		t.Fatalf("#219: expected max_added_lines in advisory_notes, got meta=%+v", bigDry.Meta)
 	}
 
 	// 5. approved pin invalidation on body edit (#179/#188):

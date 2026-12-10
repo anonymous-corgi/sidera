@@ -115,13 +115,14 @@ path_rules:
 		}
 	}
 
-	// #97c: Curation refuses "cli" and worker actors.
-	for _, bad := range []string{"", "cli", "mcp", "worker-1"} {
+	// #97c + #236 (Decision 9): Curation still refuses empty / adapter-default actors ("cli", "mcp"),
+	// while named worker actors are permitted (tracked in curation_history).
+	for _, bad := range []string{"", "cli", "mcp"} {
 		if _, err := eng.Discover(ctx, memory.DiscoverRequest{
 			Mode: "upsert_target", RootID: "ws", RelPath: "skills/demo/SKILL.md",
 			CanonicalStatus: "archived", Actor: bad,
 		}); err == nil {
-			t.Fatalf("#97c: expected curate to refuse actor %q", bad)
+			t.Fatalf("#97c: expected curate to refuse default actor %q", bad)
 		}
 	}
 
@@ -204,7 +205,8 @@ path_rules:
 		t.Fatalf("#102: expected invalid base_sha format rejected at propose time")
 	}
 
-	// #98c: Empty / adapter-default author ("cli") refused for guardian approval.
+	// #233 (Decision 9): Adapter-default author ("cli") proposals CAN be approved
+	// by maintenance/guardian without blocking (previewed cleanly via dry-run).
 	pDefaultAuthor, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose", Actor: "cli",
 		Proposal: &memory.ProposalDraft{
@@ -216,12 +218,12 @@ path_rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: pDefaultAuthor.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+	if dryDef, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pDefaultAuthor.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, DryRun: true,
 		ExpectedPatchRev: pDefaultAuthor.Proposal.PatchRev, ExpectedPatchSHA: pDefaultAuthor.Proposal.PatchSHA,
 		Actor: "guardian-agent",
-	}); err == nil || !strings.Contains(err.Error(), "adapter-default") {
-		t.Fatalf("#98c: expected guardian refused on adapter-default author 'cli', got %v", err)
+	}); err != nil || dryDef.Status != "dry_run" {
+		t.Fatalf("#233: expected guardian dry-run approve on default author 'cli' to succeed, got err=%v res=%+v", err, dryDef)
 	}
 
 	// #98b: Guardian revises worker's patch with SUPERSEDE -> cannot approve its own revision!
@@ -332,7 +334,9 @@ path_rules:
 		t.Fatalf("#99c: expected reject from approved to succeed, got err=%v res=%+v", err, rejRes)
 	}
 
-	// #103: Delete on guardian root is human-only in code even when policy defines no "delete" risk_class!
+	// #238 (Decision 9): Delete on an open guardian path without an explicit
+	// delete: human_only policy rule is permitted for guardian (dry-run succeeds),
+	// whereas delete on a protected path (rules/core.md) remains human-only!
 	pDel, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode: "propose", Actor: "worker-3",
 		Proposal: &memory.ProposalDraft{
@@ -344,12 +348,30 @@ path_rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-		ProposalID: pDel.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+	if dryDel, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pDel.Proposal.ProposalID, Decision: "approve", ApplyWrite: true, DryRun: true,
 		ExpectedPatchRev: pDel.Proposal.PatchRev, ExpectedPatchSHA: pDel.Proposal.PatchSHA,
 		Actor: "guardian-agent",
+	}); err != nil || dryDel.Status != "dry_run" {
+		t.Fatalf("#238: expected guardian dry-run delete on non-protected path without delete:human_only to succeed, got err=%v res=%+v", err, dryDel)
+	}
+	pDelProt, err := eng.Reflect(ctx, memory.ReflectRequest{
+		Mode: "propose", Actor: "worker-3",
+		Proposal: &memory.ProposalDraft{
+			Mode: "force", Kind: "file_patch", ChangeKind: "delete", TargetRef: "ws:rules/core.md",
+			BaseSHA: testSHA256(origRule), Summary: "delete protected rule", Rationale: "r",
+			Patch: "--- a/rules/core.md\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-# Rule\n-line1\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: pDelProt.Proposal.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: pDelProt.Proposal.PatchRev, ExpectedPatchSHA: pDelProt.Proposal.PatchSHA,
+		Actor: "guardian-agent",
 	}); err == nil {
-		t.Fatalf("#103: expected guardian delete to be hard-blocked even without delete risk_class in policy")
+		t.Fatalf("#238: expected guardian delete on protected path rules/core.md to remain hard-blocked")
 	}
 
 	// #100: Human approves & applies Tier-2 rule change -> guardian MUST NOT be able to revert it!

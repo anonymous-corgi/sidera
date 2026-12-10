@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+// ErrLockLost indicates the holder no longer owns the cross-machine directory
+// lock (e.g., its lease expired and another process reclaimed the lock).
+var ErrLockLost = errors.New("cross-machine lock ownership lost")
+
+// DefaultDirLockWait bounds how long AcquireDirLockHandle waits when the caller
+// passes a context with no deadline, preventing CLI calls from hanging forever
+// behind a stalled holder or damaged lock directory (#220).
+var DefaultDirLockWait = 30 * time.Second
+
 var dirProcessLocks sync.Map // cleanLockDir -> *sync.Mutex
 
 func getDirProcessMutex(path string) *sync.Mutex {
@@ -27,6 +36,7 @@ type dirLockOwner struct {
 	Actor      string `json:"actor,omitempty"`
 	AcquiredAt string `json:"acquired_at"`
 	ExpiresAt  string `json:"expires_at"`
+	LeaseMs    int64  `json:"lease_ms,omitempty"`
 }
 
 func randomLockToken() string {
@@ -35,34 +45,271 @@ func randomLockToken() string {
 	return hex.EncodeToString(b[:])
 }
 
-// AcquireDirLock acquires a cross-machine exclusive lock using POSIX atomic
-// os.Mkdir on lockDir (safe across local disks, NFS, SMB, and FUSE mounts where
-// flock is unreliable), paired with an in-process mutex and stale-lease recovery.
-func AcquireDirLock(ctx context.Context, lockDir, actor string, leaseTTL time.Duration) (func() error, error) {
+// DirLock represents an acquired cross-machine exclusive directory lock with
+// background lease renewal and strict token-verified ownership checks.
+type DirLock struct {
+	clean     string
+	ownerPath string
+	token     string
+	host      string
+	actor     string
+	leaseTTL  time.Duration
+	mu        *sync.Mutex
+
+	stopCh chan struct{}
+	doneCh chan struct{}
+	once   sync.Once
+}
+
+// Path returns the cleaned lock directory path.
+func (l *DirLock) Path() string {
+	if l == nil {
+		return ""
+	}
+	return l.clean
+}
+
+// VerifyOwnership confirms that this DirLock still owns the on-disk lock
+// directory by verifying owner.json matches our unique token (#220).
+func (l *DirLock) VerifyOwnership() error {
+	if l == nil {
+		return nil
+	}
+	raw, err := os.ReadFile(l.ownerPath)
+	if err != nil {
+		return fmt.Errorf("%w (%s): %v", ErrLockLost, l.clean, err)
+	}
+	var cur dirLockOwner
+	if err := json.Unmarshal(raw, &cur); err != nil || cur.Token == "" {
+		return fmt.Errorf("%w (%s): unreadable owner metadata", ErrLockLost, l.clean)
+	}
+	if cur.Token != l.token {
+		return fmt.Errorf("%w (%s): lock now owned by actor=%q host=%q pid=%d", ErrLockLost, l.clean, cur.Actor, cur.Host, cur.PID)
+	}
+	return nil
+}
+
+// Unlock stops background lease renewal and removes the lock directory ONLY if
+// owner.json still proves this holder owns it, preventing a slow holder from
+// ever deleting a successor's newly acquired lock (#220).
+func (l *DirLock) Unlock() error {
+	if l == nil {
+		return nil
+	}
+	var uerr error
+	l.once.Do(func() {
+		if l.stopCh != nil {
+			close(l.stopCh)
+			<-l.doneCh
+		}
+		defer l.mu.Unlock()
+
+		// Strict ownership check: if owner.json is missing (e.g. a successor
+		// just called Mkdir) or carries a different token, do NOT remove clean!
+		if err := l.VerifyOwnership(); err != nil {
+			return
+		}
+		_ = os.Remove(l.ownerPath)
+		if rerr := os.Remove(l.clean); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			uerr = rerr
+		}
+	})
+	return uerr
+}
+
+func writeOwnerAtomically(lockDir, ownerPath string, meta dirLockOwner) error {
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(lockDir, ".owner-"+meta.Token+"-"+randomLockToken()+".tmp")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, werr := f.Write(data); werr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return werr
+	}
+	if serr := f.Sync(); serr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return serr
+	}
+	if cerr := f.Close(); cerr != nil {
+		_ = os.Remove(tmpPath)
+		return cerr
+	}
+	if rerr := os.Rename(tmpPath, ownerPath); rerr != nil {
+		_ = os.Remove(tmpPath)
+		return rerr
+	}
+	return nil
+}
+
+// probeFilesystemNow measures the current time according to the filesystem
+// hosting parentDir by creating and stat'ing a tiny temporary probe file.
+// Comparing lock mtimes against probeFilesystemNow makes lease expiry immune
+// to cross-machine client clock skew on shared NFS/SMB/FUSE mounts (#220).
+func probeFilesystemNow(parentDir string) time.Time {
+	probePath := filepath.Join(parentDir, ".clock-"+randomLockToken()+".tmp")
+	f, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return time.Now()
+	}
+	st, serr := f.Stat()
+	_ = f.Close()
+	_ = os.Remove(probePath)
+	if serr != nil {
+		return time.Now()
+	}
+	return st.ModTime()
+}
+
+type lockInspection struct {
+	exists      bool
+	stale       bool
+	fingerprint string
+	summary     string
+}
+
+func inspectDirLock(lockDir, ownerPath string, defaultLease time.Duration, fsNow time.Time) lockInspection {
+	dirSt, derr := os.Stat(lockDir)
+	if derr != nil {
+		if errors.Is(derr, os.ErrNotExist) {
+			return lockInspection{exists: false}
+		}
+		return lockInspection{exists: true, summary: fmt.Sprintf("stat lock dir: %v", derr)}
+	}
+	if !dirSt.IsDir() {
+		return lockInspection{exists: true, summary: "lock path is not a directory"}
+	}
+
+	raw, rerr := os.ReadFile(ownerPath)
+	if rerr == nil {
+		var existing dirLockOwner
+		if json.Unmarshal(raw, &existing) == nil && existing.Token != "" {
+			effLease := defaultLease
+			if existing.LeaseMs > 0 {
+				effLease = time.Duration(existing.LeaseMs) * time.Millisecond
+			}
+			ownerSt, oerr := os.Stat(ownerPath)
+			age := fsNow.Sub(dirSt.ModTime())
+			if oerr == nil {
+				age = fsNow.Sub(ownerSt.ModTime())
+			}
+			summary := fmt.Sprintf("actor=%q host=%q pid=%d acquired_at=%q expires_at=%q",
+				existing.Actor, existing.Host, existing.PID, existing.AcquiredAt, existing.ExpiresAt)
+			return lockInspection{
+				exists:      true,
+				stale:       age > effLease,
+				fingerprint: "tok:" + existing.Token,
+				summary:     summary,
+			}
+		}
+		// Empty, truncated, or malformed owner.json (#220 pt 2): expire by
+		// directory mtime just like a lock without an owner file so callers
+		// never wait forever behind a crashed writer.
+		age := fsNow.Sub(dirSt.ModTime())
+		return lockInspection{
+			exists:      true,
+			stale:       age > defaultLease,
+			fingerprint: fmt.Sprintf("corrupt:%d", dirSt.ModTime().UnixNano()),
+			summary:     fmt.Sprintf("corrupt/unreadable owner.json (%d bytes)", len(raw)),
+		}
+	}
+	if errors.Is(rerr, os.ErrNotExist) {
+		age := fsNow.Sub(dirSt.ModTime())
+		return lockInspection{
+			exists:      true,
+			stale:       age > defaultLease,
+			fingerprint: fmt.Sprintf("missing:%d", dirSt.ModTime().UnixNano()),
+			summary:     "missing owner.json",
+		}
+	}
+	age := fsNow.Sub(dirSt.ModTime())
+	return lockInspection{
+		exists:      true,
+		stale:       age > defaultLease,
+		fingerprint: fmt.Sprintf("err:%d", dirSt.ModTime().UnixNano()),
+		summary:     fmt.Sprintf("read owner.json: %v", rerr),
+	}
+}
+
+// tryReclaimStaleDirLock serializes stale lock cleanup through a separate
+// atomic mkdir guard (<lockDir>.reclaim) and re-verifies that the lock is still
+// stale with the exact same fingerprint before removing it, so concurrent
+// waiters never delete a lock newly acquired by another winner (#220 pt 1).
+func tryReclaimStaleDirLock(lockDir, ownerPath string, leaseTTL time.Duration, expectedFingerprint string) bool {
+	parent := filepath.Dir(lockDir)
+	reclaimDir := lockDir + ".reclaim"
+	if err := os.Mkdir(reclaimDir, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if st, serr := os.Stat(reclaimDir); serr == nil {
+				reclaimTTL := max(leaseTTL, 10*time.Second)
+				if probeFilesystemNow(parent).Sub(st.ModTime()) > reclaimTTL {
+					_ = os.RemoveAll(reclaimDir)
+				}
+			}
+		}
+		return false
+	}
+	defer func() { _ = os.RemoveAll(reclaimDir) }()
+
+	fsNow := probeFilesystemNow(parent)
+	recheck := inspectDirLock(lockDir, ownerPath, leaseTTL, fsNow)
+	if !recheck.exists || !recheck.stale || recheck.fingerprint != expectedFingerprint {
+		return false
+	}
+	return os.RemoveAll(lockDir) == nil
+}
+
+// AcquireDirLockHandle acquires a cross-machine exclusive lock using POSIX
+// atomic os.Mkdir on lockDir (safe across local disks, NFS, SMB, and FUSE
+// mounts where flock is unreliable), paired with atomic owner.json writes,
+// filesystem-clock stale recovery, serialized reclaim, bounded wait, and
+// automatic background lease renewal (#220).
+func AcquireDirLockHandle(ctx context.Context, lockDir, actor string, leaseTTL time.Duration) (*DirLock, error) {
 	if leaseTTL <= 0 {
 		leaseTTL = 45 * time.Second
 	}
+	waitCtx := ctx
+	var cancelWait context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && DefaultDirLockWait > 0 {
+		waitCtx, cancelWait = context.WithTimeout(ctx, DefaultDirLockWait)
+		defer cancelWait()
+	}
+
 	clean := filepath.Clean(lockDir)
 	parent := filepath.Dir(clean)
 	if err := EnsureDir(parent, 0o755); err != nil {
 		return nil, fmt.Errorf("create lock parent dir %q: %w", parent, err)
 	}
 
+	ownerPath := filepath.Join(clean, "owner.json")
+	formatWaitErr := func(cause error) error {
+		fsNow := probeFilesystemNow(parent)
+		insp := inspectDirLock(clean, ownerPath, leaseTTL, fsNow)
+		if insp.exists && insp.summary != "" {
+			return fmt.Errorf("acquire cross-machine lock %q (held by %s): %w", clean, insp.summary, cause)
+		}
+		return fmt.Errorf("acquire cross-machine lock %q: %w", clean, cause)
+	}
+
 	mu := getDirProcessMutex(clean)
 	for !mu.TryLock() {
 		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("acquire lock %q: %w", clean, ctx.Err())
+		case <-waitCtx.Done():
+			return nil, formatWaitErr(waitCtx.Err())
 		case <-time.After(15 * time.Millisecond):
 		}
 	}
 
 	token := randomLockToken()
 	host, _ := os.Hostname()
-	ownerPath := filepath.Join(clean, "owner.json")
 
-	acquired := false
-	for !acquired {
+	for {
 		err := os.Mkdir(clean, 0o700)
 		if err == nil {
 			now := time.Now().UTC()
@@ -73,11 +320,13 @@ func AcquireDirLock(ctx context.Context, lockDir, actor string, leaseTTL time.Du
 				Actor:      actor,
 				AcquiredAt: now.Format(time.RFC3339Nano),
 				ExpiresAt:  now.Add(leaseTTL).Format(time.RFC3339Nano),
+				LeaseMs:    leaseTTL.Milliseconds(),
 			}
-			if data, merr := json.Marshal(meta); merr == nil {
-				_ = os.WriteFile(ownerPath, data, 0o600)
+			if werr := writeOwnerAtomically(clean, ownerPath, meta); werr != nil {
+				_ = os.RemoveAll(clean)
+				mu.Unlock()
+				return nil, fmt.Errorf("write lock owner %q: %w", ownerPath, werr)
 			}
-			acquired = true
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
@@ -85,56 +334,76 @@ func AcquireDirLock(ctx context.Context, lockDir, actor string, leaseTTL time.Du
 			return nil, fmt.Errorf("mkdir lock %q: %w", clean, err)
 		}
 
-		// Lock directory exists: check whether its lease has expired (e.g. crashed holder).
-		reclaimable := false
-		if raw, rerr := os.ReadFile(ownerPath); rerr == nil {
-			var existing dirLockOwner
-			if json.Unmarshal(raw, &existing) == nil && existing.ExpiresAt != "" {
-				if exp, perr := time.Parse(time.RFC3339Nano, existing.ExpiresAt); perr == nil && time.Now().UTC().After(exp) {
-					reclaimable = true
-				}
-			}
-		} else if errors.Is(rerr, os.ErrNotExist) {
-			// Tolerate brief window right after Mkdir before owner.json is written.
-			if st, serr := os.Stat(clean); serr == nil && time.Since(st.ModTime()) > leaseTTL {
-				reclaimable = true
-			}
-		}
-
-		if reclaimable {
-			staleDest := clean + ".stale-" + randomLockToken()
-			if rerr := os.Rename(clean, staleDest); rerr == nil {
-				_ = os.RemoveAll(staleDest)
+		fsNow := probeFilesystemNow(parent)
+		insp := inspectDirLock(clean, ownerPath, leaseTTL, fsNow)
+		if insp.exists && insp.stale {
+			if tryReclaimStaleDirLock(clean, ownerPath, leaseTTL, insp.fingerprint) {
 				continue
 			}
 		}
 
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			mu.Unlock()
-			return nil, fmt.Errorf("acquire cross-machine lock %q: %w", clean, ctx.Err())
+			return nil, formatWaitErr(waitCtx.Err())
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
 
-	var once sync.Once
-	unlock := func() error {
-		var uerr error
-		once.Do(func() {
-			defer mu.Unlock()
-			// Only remove the lock directory if we still own the token.
-			if raw, rerr := os.ReadFile(ownerPath); rerr == nil {
-				var cur dirLockOwner
-				if json.Unmarshal(raw, &cur) == nil && cur.Token != "" && cur.Token != token {
+	handle := &DirLock{
+		clean:     clean,
+		ownerPath: ownerPath,
+		token:     token,
+		host:      host,
+		actor:     actor,
+		leaseTTL:  leaseTTL,
+		mu:        mu,
+		stopCh:    make(chan struct{}),
+		doneCh:    make(chan struct{}),
+	}
+
+	// Renew lease periodically while held so long operations never lose
+	// ownership mid-flight (#220 pt 3).
+	renewInterval := leaseTTL / 3
+	if renewInterval < 50*time.Millisecond {
+		renewInterval = 50 * time.Millisecond
+	}
+	go func() {
+		defer close(handle.doneCh)
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-handle.stopCh:
+				return
+			case <-ticker.C:
+				if handle.VerifyOwnership() != nil {
 					return
 				}
+				now := time.Now().UTC()
+				meta := dirLockOwner{
+					Token:      handle.token,
+					Host:       handle.host,
+					PID:        os.Getpid(),
+					Actor:      handle.actor,
+					AcquiredAt: now.Format(time.RFC3339Nano),
+					ExpiresAt:  now.Add(handle.leaseTTL).Format(time.RFC3339Nano),
+					LeaseMs:    handle.leaseTTL.Milliseconds(),
+				}
+				_ = writeOwnerAtomically(handle.clean, handle.ownerPath, meta)
 			}
-			_ = os.Remove(ownerPath)
-			if rerr := os.Remove(clean); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				uerr = rerr
-			}
-		})
-		return uerr
+		}
+	}()
+
+	return handle, nil
+}
+
+// AcquireDirLock is a convenience wrapper around AcquireDirLockHandle returning
+// only an unlock callback.
+func AcquireDirLock(ctx context.Context, lockDir, actor string, leaseTTL time.Duration) (func() error, error) {
+	h, err := AcquireDirLockHandle(ctx, lockDir, actor, leaseTTL)
+	if err != nil {
+		return nil, err
 	}
-	return unlock, nil
+	return h.Unlock, nil
 }

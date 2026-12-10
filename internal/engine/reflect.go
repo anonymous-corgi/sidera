@@ -45,6 +45,25 @@ func (e *CoreEngine) Reflect(ctx context.Context, req memory.ReflectRequest) (me
 	}
 }
 
+// validDiagnoseTasks lists all 14 canonical task names accepted by reflect
+// diagnose (12 default tasks + direct_applies + shared_signals — #232).
+var validDiagnoseTasks = []string{
+	"stale",
+	"duplicates",
+	"suspects",
+	"promotions",
+	"dormant_sources",
+	"drift",
+	"pending_proposals",
+	"unenriched_targets",
+	"version_conflicts",
+	"stale_stateful",
+	"search_telemetry",
+	"curation_anomalies",
+	"direct_applies",
+	"shared_signals",
+}
+
 func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequest) (memory.ReflectResponse, error) {
 	tasks := req.Tasks
 	if len(tasks) == 0 {
@@ -53,6 +72,19 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 			"pending_proposals", "unenriched_targets", "version_conflicts",
 			"stale_stateful", "search_telemetry", "curation_anomalies",
 		}
+	} else {
+		// #232: Validate every requested task name strictly and refuse any
+		// unknown name with ErrInvalidInput listing all 14 valid task names.
+		normTasks := make([]string, 0, len(tasks))
+		for _, raw := range tasks {
+			t := strings.ToLower(strings.TrimSpace(raw))
+			if !slices.Contains(validDiagnoseTasks, t) {
+				return memory.ReflectResponse{}, fmt.Errorf("%w: unknown reflect task %q (valid tasks: %s)",
+					memory.ErrInvalidInput, raw, strings.Join(validDiagnoseTasks, ", "))
+			}
+			normTasks = append(normTasks, t)
+		}
+		tasks = normTasks
 	}
 	want := func(name string) bool {
 		return slices.Contains(tasks, name)
@@ -171,13 +203,16 @@ func (e *CoreEngine) reflectDiagnose(ctx context.Context, req memory.ReflectRequ
 	}
 
 	if want("direct_applies") {
-		directs, err := e.buildDirectAppliesReport(ctx, req.Scope, req.Since)
+		directs, daMeta, err := e.buildDirectAppliesReport(ctx, req.Scope, req.Since)
 		if err != nil {
 			recordSectionErr("direct_applies", err)
 		} else {
 			resp.DirectApplies = directs
 			ensureMeta()
 			resp.Meta["direct_applies_total"] = len(directs)
+			for k, v := range daMeta {
+				resp.Meta[k] = v
+			}
 		}
 	}
 
@@ -895,18 +930,13 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 		return
 	}
 
-	// Check guardian self-authorship / unattributed author (#98e).
+	// #233 (Decision 9): Default/unattributed proposals can be approved by
+	// maintenance like any other proposal; only flag guardian-authored proposals
+	// for anti-self-approval.
 	authors := collectProposalAuthors(*p)
-	if len(authors) == 0 {
-		p.AwaitingHuman = true
-		p.AwaitingHumanReason = "unattributed proposal author; human approval required" + noHumanNote
-		return
-	}
 	for _, auth := range authors {
 		if isAdapterDefaultActor(auth) {
-			p.AwaitingHuman = true
-			p.AwaitingHumanReason = fmt.Sprintf("adapter-default author %q; human approval required%s", auth, noHumanNote)
-			return
+			continue
 		}
 		if !e.isHumanActor(auth) && isGuardianActor(auth) {
 			p.AwaitingHuman = true
@@ -933,11 +963,14 @@ func (e *CoreEngine) classifyProposalAwaitingHuman(ctx context.Context, p *memor
 			}
 			var pd *ParsedDiff
 			actualPatchSHA := strings.TrimSpace(p.PatchSHA)
+			contentB64, _ := stringField(p.Payload, "content_b64")
 			if rawPatch, ok := stringField(p.Payload, "patch"); ok && strings.TrimSpace(rawPatch) != "" {
-				actualPatchSHA = canonicalPatchSHA(rawPatch)
+				actualPatchSHA = canonicalProposalPatchSHA(rawPatch, contentB64)
 				if parsed, perr := ParseUnifiedDiff(rawPatch); perr == nil {
 					pd = parsed
 				}
+			} else if strings.TrimSpace(contentB64) != "" {
+				actualPatchSHA = canonicalProposalPatchSHA("", contentB64)
 			}
 			if _, blockedReason, mirrorPath := e.evaluateSnapshotMirror(*p, actualPatchSHA, pd, effKind, existed, curSHA); blockedReason != "" {
 				p.AwaitingHuman = true
@@ -1038,8 +1071,9 @@ func (e *CoreEngine) findUnsyncedProposalWriteBacks(ctx context.Context) []strin
 }
 
 func (e *CoreEngine) findUnenrichedTargets(ctx context.Context, scopePrefix string) ([]memory.TargetSummary, int, bool, error) {
-	// #123: Push scope prefix filter into SQL BEFORE LIMIT 100 and return exact total/truncated.
-	whereSQL := `WHERE t.status = 'active' AND t.canonical_status != 'archived' AND t.enriched_hash != t.content_hash`
+	// #123 + #224 pt 2(e): Push scope prefix filter into SQL BEFORE LIMIT 100,
+	// and never treat an unaccepted row (content_hash = '') as already enriched.
+	whereSQL := `WHERE t.status = 'active' AND t.canonical_status != 'archived' AND (t.content_hash = '' OR t.enriched_hash != t.content_hash)`
 	var args []any
 	if strings.TrimSpace(scopePrefix) != "" {
 		sp := strings.TrimSpace(scopePrefix)
@@ -1435,10 +1469,9 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 	default:
 		return memory.ReflectResponse{}, fmt.Errorf("%w: invalid feedback signal %q (expected adopted, verified, misleading, or clear_misleading)", memory.ErrInvalidInput, fb.Signal)
 	}
-	// #114b + #120: verified (mutates verified_at + curation.yaml) and clear_misleading
-	// require a curation-authorized actor (guardian/admin/human); workers use adopted/misleading.
-	if (sig == "verified" || sig == "clear_misleading") && !e.isCurationAuthorized(req.Actor) {
-		return memory.ReflectResponse{}, fmt.Errorf("%w: feedback signal %q requires a guardian/admin/human actor (got %q)", memory.ErrForbidden, sig, req.Actor)
+	// #237 (Decision 9): Any named session can record verified and clear_misleading.
+	if (sig == "verified" || sig == "clear_misleading") && isAdapterDefaultActor(req.Actor) {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: feedback signal %q requires an explicit non-default actor (got %q)", memory.ErrForbidden, sig, req.Actor)
 	}
 
 	targetKey := strings.TrimSpace(fb.TargetKey)
@@ -1735,10 +1768,15 @@ func (e *CoreEngine) proposeAddInternal(ctx context.Context, d memory.ProposalDr
 	if strings.TrimSpace(d.Scope) == "" || strings.TrimSpace(d.TargetRef) == "" || strings.TrimSpace(d.Summary) == "" {
 		return memory.ReflectResponse{}, fmt.Errorf("%w: scope, target_ref, and summary are required for proposal", memory.ErrInvalidInput)
 	}
-	// #215: Refuse flag_suspect on document targets (<root_id>:<rel_path>) at propose
-	// time; documents report issues via cross-machine misleading feedback (#212).
-	if d.Kind == "flag_suspect" && strings.Contains(d.TargetRef, ":") {
-		return memory.ReflectResponse{}, fmt.Errorf("%w: flag_suspect applies to memories only; to report a wrong or outdated document (%q), run 'sidera reflect feedback --target-key %s --signal misleading --note \"<evidence>\"'", memory.ErrInvalidInput, d.TargetRef, d.TargetRef)
+	// #215 + #228: Refuse flag_suspect on document targets (<root_id>:<rel_path>
+	// OR --target-path on single/multi-root setups) at propose time; documents
+	// report issues via cross-machine misleading feedback (#212).
+	if d.Kind == "flag_suspect" && (strings.Contains(d.TargetRef, ":") || strings.TrimSpace(d.TargetPath) != "") {
+		docRef := strings.TrimSpace(d.TargetRef)
+		if docRef == "" {
+			docRef = strings.TrimSpace(d.TargetPath)
+		}
+		return memory.ReflectResponse{}, fmt.Errorf("%w: flag_suspect applies to memories only; to report a wrong or outdated document (%q), run 'sidera reflect feedback --target-key %s --signal misleading --note \"<evidence>\"'", memory.ErrInvalidInput, docRef, docRef)
 	}
 
 	if strings.TrimSpace(d.BaseSHA) != "" && !isValidSHA256Hex(d.BaseSHA) {
@@ -1819,7 +1857,8 @@ func (e *CoreEngine) proposeAddInternal(ctx context.Context, d memory.ProposalDr
 		}
 		formatted := FormatUnifiedDiff(pd)
 		payload["patch"] = formatted
-		patchSHA = canonicalPatchSHA(formatted)
+		contentB64, _ := stringField(payload, "content_b64")
+		patchSHA = canonicalProposalPatchSHA(formatted, contentB64)
 	}
 
 	// #58 & P0-a/b + symlink defense + #104a overlapping root defense.
@@ -1841,8 +1880,19 @@ func (e *CoreEngine) proposeAddInternal(ctx context.Context, d memory.ProposalDr
 				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", targetRoot.RootID, perr)
 			}
 			defaultDeny := targetRoot.PromotionPolicy == "guardian"
-			if _, rerr := pol.ResolveRuleForDualPaths(targetRelPath, resolvedRel, d.RiskClass, d.ChangeKind, defaultDeny); rerr != nil {
+			effRule, rerr := pol.ResolveRuleForDualPaths(targetRelPath, resolvedRel, d.RiskClass, d.ChangeKind, defaultDeny)
+			if rerr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, rerr)
+			}
+			// #219: Compute advisory notes for the current proposal revision (never gates).
+			if patchText, ok := stringField(payload, "patch"); ok && strings.TrimSpace(patchText) != "" {
+				if pd, perr := ParseUnifiedDiff(patchText); perr == nil {
+					if notes := LintPatchWithLimits(pd, patchText, effRule.MaxDiffLines, effRule.MaxAddedLines, effRule.MaxRemovedLines); len(notes) > 0 {
+						payload["advisory_notes"] = notes
+					} else {
+						delete(payload, "advisory_notes")
+					}
+				}
 			}
 		}
 	}
@@ -1941,11 +1991,13 @@ func (e *CoreEngine) proposeAddInternal(ctx context.Context, d memory.ProposalDr
 	}
 
 	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
-		Kind:       "proposal_pending",
-		ProposalID: prop.ProposalID,
-		TargetRef:  prop.TargetRef,
-		Actor:      actor,
-		Summary:    prop.Summary,
+		Kind:          "proposal_pending",
+		ProposalID:    prop.ProposalID,
+		TargetRef:     prop.TargetRef,
+		ChangeKind:    prop.ChangeKind,
+		Actor:         actor,
+		Summary:       prop.Summary,
+		AdvisoryNotes: stringSliceFromAny(prop.Payload["advisory_notes"]),
 	})
 
 	resp := memory.ReflectResponse{
@@ -2116,7 +2168,18 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 		}
 		formatted := FormatUnifiedDiff(pd)
 		payload["patch"] = formatted
-		patchSHA = canonicalPatchSHA(formatted)
+		// On SUPERSEDE with a new patch, clear any inherited content_b64 unless
+		// the incoming draft explicitly supplied one (#218).
+		incomingContentB64 := ""
+		if d.Payload != nil {
+			incomingContentB64, _ = stringField(d.Payload, "content_b64")
+		}
+		if strings.TrimSpace(incomingContentB64) == "" {
+			delete(payload, "content_b64")
+		} else {
+			payload["content_b64"] = strings.TrimSpace(incomingContentB64)
+		}
+		patchSHA = canonicalProposalPatchSHA(formatted, incomingContentB64)
 	}
 	if changeKind == "" {
 		changeKind = oldProp.ChangeKind
@@ -2177,8 +2240,21 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 				return memory.ReflectResponse{}, fmt.Errorf("load policy for root %q: %w", r.RootID, perr)
 			}
 			defaultDeny := r.PromotionPolicy == "guardian"
-			if _, rrErr := pol.ResolveRuleForDualPaths(rel, resolvedRel, riskClass, changeKind, defaultDeny); rrErr != nil {
+			effRule, rrErr := pol.ResolveRuleForDualPaths(rel, resolvedRel, riskClass, changeKind, defaultDeny)
+			if rrErr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, rrErr)
+			}
+			// #219 pt 2 & pt 4: Recompute advisory notes for the new revision.
+			if patchText, ok := stringField(payload, "patch"); ok && strings.TrimSpace(patchText) != "" {
+				if pd, perr := ParseUnifiedDiff(patchText); perr == nil {
+					if notes := LintPatchWithLimits(pd, patchText, effRule.MaxDiffLines, effRule.MaxAddedLines, effRule.MaxRemovedLines); len(notes) > 0 {
+						payload["advisory_notes"] = notes
+					} else {
+						delete(payload, "advisory_notes")
+					}
+				}
+			} else {
+				delete(payload, "advisory_notes")
 			}
 		}
 	}
@@ -2247,11 +2323,13 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 	}
 
 	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
-		Kind:       "proposal_updated",
-		ProposalID: updated.ProposalID,
-		TargetRef:  updated.TargetRef,
-		Actor:      actor,
-		Summary:    updated.Summary,
+		Kind:          "proposal_updated",
+		ProposalID:    updated.ProposalID,
+		TargetRef:     updated.TargetRef,
+		ChangeKind:    updated.ChangeKind,
+		Actor:         actor,
+		Summary:       updated.Summary,
+		AdvisoryNotes: stringSliceFromAny(updated.Payload["advisory_notes"]),
 	})
 
 	resp := memory.ReflectResponse{

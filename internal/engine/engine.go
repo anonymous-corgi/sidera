@@ -32,6 +32,10 @@ type CoreEngine struct {
 	// acknowledges completed transition IDs in SQLite (Arch P2 #2 concurrency test).
 	testHookAfterAdoptionFlushIO func()
 
+	// sigFlushMu serializes local signal buffer/flush operations for in-memory
+	// DBs where there is no filesystem lock path (#223).
+	sigFlushMu sync.Mutex
+
 	// testHookBeforeDirectApplyWrite is an optional package-internal test hook
 	// invoked after directApplyWrite writes the snapshot mirror and before the
 	// final pre-mutation destination/base-state revalidation (Arch P1 #1 test).
@@ -167,6 +171,10 @@ func (e *CoreEngine) nowRFC3339() string {
 	return e.now().Format(time.RFC3339)
 }
 
+func (e *CoreEngine) nowRFC3339Nano() string {
+	return e.now().Format(time.RFC3339Nano)
+}
+
 func (e *CoreEngine) attachConfigMeta(meta map[string]any) map[string]any {
 	if meta == nil {
 		meta = make(map[string]any)
@@ -208,6 +216,30 @@ func (e *CoreEngine) ValidateRootPolicies(ctx context.Context) []string {
 		}
 	}
 	return errs
+}
+
+// ValidateRootPolicyWarnings returns non-fatal policy lint warnings across all
+// active roots (such as allow_actors cancelled by overlapping require_review
+// rules or set on a rule without require_review — #230).
+func (e *CoreEngine) ValidateRootPolicyWarnings(ctx context.Context) []string {
+	var warns []string
+	sr, wr, err := e.listRoots(ctx, false)
+	if err != nil {
+		return nil
+	}
+	for _, r := range append(sr, wr...) {
+		if strings.TrimSpace(r.PolicyFile) == "" {
+			continue
+		}
+		pol, perr := LoadPolicy(r.AbsPath, r.PolicyFile)
+		if perr != nil {
+			continue
+		}
+		for _, w := range PolicyWarnings(pol) {
+			warns = append(warns, fmt.Sprintf("root %q (%s): %s", r.RootID, r.PolicyFile, w))
+		}
+	}
+	return warns
 }
 
 // ConfigWarnings returns actionable startup/diagnostic warnings about the

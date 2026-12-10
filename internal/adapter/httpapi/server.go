@@ -155,10 +155,6 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 			err := fmt.Errorf("%w: HTTP write per-call actor %q differs from authenticated credential principal %q", memory.ErrForbidden, reqActor, boundActor)
 			return memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
 		}
-		if strings.EqualFold(strings.TrimSpace(req.Reason), "human_approved") && !p.IsHuman {
-			err := fmt.Errorf("%w: declared reason %q over HTTP requires a separately authenticated human credential (or human approval via /v1/resolve)", memory.ErrForbidden, "human_approved")
-			return memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
-		}
 		req.Actor = boundActor
 		return eng.Write(ctx, req)
 	})

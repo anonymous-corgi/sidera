@@ -220,20 +220,16 @@ func isValidSHA256Hex(s string) bool {
 }
 
 // IsPrivilegedDiscoverRequest reports whether a DiscoverRequest mutates
-// privileged governance/curation state (curation overlay fields on upsert_target,
-// root registration/retirement, or destructive target removal). Shared by the
-// MCP and HTTP adapters so worker sessions/tokens cannot bypass guardian/admin
-// gates by self-declaring an actor name, while preserving worker read/crawl
-// filters such as check_drift(scope=...) and presaturate(role=...).
-// Note: presaturate with root_paths is checked dynamically via
-// PresaturateWouldRegisterNewRoot (#186) so crawling an existing active root
-// (or its subfolder) remains permitted for workers.
+// privileged root-lifecycle or destructive target state (register_root,
+// retire_root, mark_missing). Under Decision 9 (#236), document curation
+// (upsert_target curation fields, remove_curation, rename_curation,
+// restore_curation) is open to any named session with full history tracking.
 func IsPrivilegedDiscoverRequest(req memory.DiscoverRequest) bool {
 	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
-	case "remove_curation", "rename_curation", "mark_missing", "retire_root", "register_root":
+	case "mark_missing", "retire_root", "register_root", "repair_store_marker":
 		return true
 	case "upsert_target":
-		return HasCurationFields(req)
+		return strings.TrimSpace(req.PromotionPolicy) != ""
 	default:
 		return false
 	}
@@ -275,23 +271,15 @@ func (e *CoreEngine) PresaturateWouldRegisterNewRoot(ctx context.Context, rootPa
 }
 
 // IsPrivilegedReflectRequest reports whether a ReflectRequest mutates
-// guardian/admin diagnostic or curation state (dismissals, verified signals, or
-// clearing misleading flags). Read-only dismissal listing (dismiss.list=true)
-// remains permitted for worker callers.
+// maintenance-only worklist/housekeeping state (dismissals, compact_signals).
+// Under Decision 9 (#237), verified and clear_misleading feedback are open to
+// any named session; read-only dismiss listing remains open to all callers.
 func IsPrivilegedReflectRequest(req memory.ReflectRequest) bool {
 	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
 	case "dismiss":
 		return req.Dismiss == nil || !req.Dismiss.List
 	case "compact_signals":
 		return true
-	case "feedback":
-		if req.Feedback == nil {
-			return false
-		}
-		switch strings.ToLower(strings.TrimSpace(req.Feedback.Signal)) {
-		case "verified", "clear_misleading":
-			return true
-		}
 	}
 	return false
 }
@@ -312,6 +300,7 @@ func HasCurationFields(req memory.DiscoverRequest) bool {
 		req.AuthorityWeight != nil ||
 		strings.TrimSpace(req.EnrichedSummary) != "" ||
 		len(req.Aliases) > 0 ||
+		len(req.AddAliases) > 0 ||
 		strings.TrimSpace(req.VerifiedAt) != "" ||
 		req.MarkEnriched ||
 		req.ClearAliases ||
@@ -430,6 +419,29 @@ func sameFoldedStringSet(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func subtractFoldedStrings(all, exclude []string) []string {
+	if len(all) == 0 {
+		return nil
+	}
+	ex := make(map[string]struct{}, len(exclude))
+	for _, s := range exclude {
+		if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
+			ex[t] = struct{}{}
+		}
+	}
+	var out []string
+	for _, s := range all {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			continue
+		}
+		if _, skip := ex[strings.ToLower(t)]; !skip {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // replayCurationAudit replays target curation and root-adoption audit events
@@ -674,7 +686,13 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 				}
 			}
 		}
-		fileChanged := base != nil && rowHash != "" && !strings.EqualFold(rowHash, base.ContentHash)
+		fileChanged := base != nil && (rowHash == "" || !strings.EqualFold(rowHash, base.ContentHash))
+
+		// #224 pt 2(a): Never export unaccepted rows (content_hash = '') as curated
+		// overlays unless backed by explicit curation audit evidence.
+		if rowHash == "" && !hasAuditEntry && !isLegacyAudit {
+			continue
+		}
 
 		hasEnrichedOnly := strings.TrimSpace(enrSum) != "" || strings.TrimSpace(enrHash) != ""
 		hasDiffedAliases := len(aliases) > 0 && (base == nil || (!fileChanged && !sameFoldedStringSet(aliases, base.Aliases)))
@@ -735,8 +753,15 @@ func (e *CoreEngine) exportSQLiteCurationIfMissing(ctx context.Context, ov *Cura
 		}
 
 		if hasDiffedAliases {
-			entry.Aliases = aliases
-			changed = true
+			// #231: Never copy live frontmatter aliases into curation.yaml.
+			curatedAliases := aliases
+			if base != nil && len(base.Aliases) > 0 {
+				curatedAliases = subtractFoldedStrings(aliases, base.Aliases)
+			}
+			if len(curatedAliases) > 0 {
+				entry.Aliases = curatedAliases
+				changed = true
+			}
 		}
 		if hasDiffedVerifiedAt {
 			entry.VerifiedAt = strings.TrimSpace(verAt)
@@ -990,6 +1015,11 @@ func (e *CoreEngine) saveCurationOverlay(ov CurationOverlay) error {
 	}
 	if ov.Targets == nil {
 		ov.Targets = make(map[string]CurationEntry)
+	}
+	// #228: If curation.yaml lives inside proposal_store.dir, verify store
+	// availability before EnsureDir so an outage never recreates the store dir.
+	if err := e.checkPathUnderStoreAvailable(context.Background(), path); err != nil {
+		return err
 	}
 	if err := fsutil.EnsureDir(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create curation overlay dir: %w", err)

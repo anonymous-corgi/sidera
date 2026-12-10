@@ -142,14 +142,19 @@ path_rules:
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+	// #219 (Decision 9): max_removed_lines emits advisory_notes on dry-run approve without blocking!
+	remDry, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: "P-too-many-removals",
 		Decision:   "approve",
 		ApplyWrite: true,
 		DryRun:     true,
 		Actor:      "alice-op",
-	}); err == nil || !strings.Contains(err.Error(), "max_removed_lines") {
-		t.Fatalf("expected max_removed_lines lint failure, got: %v", err)
+	})
+	if err != nil {
+		t.Fatalf("#219: expected dry-run approve with advisory_notes, got: %v", err)
+	}
+	if notes, _ := remDry.Meta["advisory_notes"].([]string); len(notes) == 0 || !strings.Contains(strings.Join(notes, ";"), "max_removed_lines") {
+		t.Fatalf("#219: expected max_removed_lines in advisory_notes, got meta=%+v", remDry.Meta)
 	}
 
 	// 3b. Valid 1-line addition to ROLE.md passes dry-run!

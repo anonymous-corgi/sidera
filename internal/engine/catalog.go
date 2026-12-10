@@ -107,6 +107,13 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		resp.ProposalsTruncated = total > len(proposals)
 		resp.Truncated = resp.ProposalsTruncated
 		return resp, nil
+	case "curation_history":
+		hist, err := e.listCurationHistory(ctx, req.EntityID, limit)
+		if err != nil {
+			return resp, err
+		}
+		resp.CurationHistory = hist
+		return resp, nil
 	case "audit":
 		events, err := e.listAuditEvents(ctx, req.EntityID, limit)
 		if err != nil {
@@ -144,10 +151,11 @@ func extractFrontmatterDescription(absPath string) string {
 	return strings.TrimSpace(fm.Description)
 }
 
-// catalogIndex implements #213: compact one-line-per-active-document view
-// replacing hand-maintained index files. Returns path, title, and when_to_use
-// (frontmatter description, else enriched_summary/summary) with an explicit
-// size bound, total count, and truncated flag.
+// catalogIndex implements #213 + #228: compact one-line-per-active-document view
+// replacing hand-maintained index files. Excludes archived docs, skill sub-assets
+// (folded under their parent SKILL.md), memory.yaml, and each root's policy_file.
+// Returns path, title, and full when_to_use bounded at the view's max_tokens cap
+// (not truncated per entry at 200 chars).
 func (e *CoreEngine) catalogIndex(ctx context.Context, req memory.CatalogRequest, resp memory.CatalogResponse) (memory.CatalogResponse, error) {
 	limit := req.Limit
 	if limit <= 0 {
@@ -156,22 +164,47 @@ func (e *CoreEngine) catalogIndex(ctx context.Context, req memory.CatalogRequest
 	maxTokens := req.MaxTokens
 
 	rows, err := e.handles.RO.QueryContext(ctx, `
-		SELECT t.root_id, t.rel_path, r.abs_path, t.scope, t.title, t.summary, t.enriched_summary
+		SELECT t.root_id, t.rel_path, r.abs_path, COALESCE(r.policy_file, ''), COALESCE(t.parent_skill_key, ''),
+		       t.scope, t.title, t.summary, t.enriched_summary
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
-		WHERE t.status = 'active' AND r.status = 'active'
+		WHERE t.status = 'active' AND r.status = 'active' AND t.canonical_status != 'archived'
 		ORDER BY t.root_id ASC, t.rel_path ASC`)
 	if err != nil {
 		return resp, err
 	}
 	defer rows.Close()
 
+	cfgAbs := ""
+	if strings.TrimSpace(e.cfg.LoadedFrom) != "" {
+		cfgAbs = resolveAbsForExclusion(e.cfg.LoadedFrom)
+	}
+
 	var entries []memory.IndexEntry
 	total := 0
 	for rows.Next() {
-		var rid, rel, rootAbs, scope, title, summary, enriched string
-		if err := rows.Scan(&rid, &rel, &rootAbs, &scope, &title, &summary, &enriched); err != nil {
+		var rid, rel, rootAbs, policyFile, parentSkillKey, scope, title, summary, enriched string
+		if err := rows.Scan(&rid, &rel, &rootAbs, &policyFile, &parentSkillKey, &scope, &title, &summary, &enriched); err != nil {
 			return resp, err
+		}
+		// #228: Exclude skill sub-assets folded under their parent SKILL.md.
+		if strings.TrimSpace(parentSkillKey) != "" {
+			continue
+		}
+		// #228: Exclude Sidera's own config (memory.yaml) and the root's policy_file.
+		fullPath := filepath.Join(rootAbs, filepath.FromSlash(rel))
+		fullResolved := resolveAbsForExclusion(fullPath)
+		if cfgAbs != "" && fullResolved == cfgAbs {
+			continue
+		}
+		if strings.TrimSpace(policyFile) != "" {
+			polPath := policyFile
+			if !filepath.IsAbs(polPath) && !strings.HasPrefix(polPath, "~/") {
+				polPath = filepath.Join(rootAbs, polPath)
+			}
+			if polAbs := resolveAbsForExclusion(polPath); polAbs != "" && fullResolved == polAbs {
+				continue
+			}
 		}
 		if !scopePrefixMatch(scope, req.ScopePrefix) {
 			continue
@@ -180,18 +213,15 @@ func (e *CoreEngine) catalogIndex(ctx context.Context, req memory.CatalogRequest
 		if len(entries) >= limit {
 			continue
 		}
-		when := extractFrontmatterDescription(filepath.Join(rootAbs, filepath.FromSlash(rel)))
+		when := extractFrontmatterDescription(fullPath)
 		if when == "" {
 			when = strings.TrimSpace(enriched)
 		}
 		if when == "" {
 			when = strings.TrimSpace(summary)
 		}
-		// Keep compact single-line representation.
+		// Keep compact single-line representation without an arbitrary per-entry 200-char cap (#228).
 		when = strings.Join(strings.Fields(when), " ")
-		if len([]rune(when)) > 200 {
-			when = truncateRunes(when, 197) + "..."
-		}
 		entries = append(entries, memory.IndexEntry{
 			RootID:    rid,
 			RelPath:   cleanRelPath(rel),

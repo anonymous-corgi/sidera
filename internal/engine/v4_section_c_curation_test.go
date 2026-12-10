@@ -346,16 +346,16 @@ func TestSectionC113_114_115_LinksBoundariesAuthCyclesStandaloneAndSelfExclusion
 		}
 	}
 
-	// #114b: worker-1 cannot send feedback signal="verified".
+	// #237 (Decision 9): default actor "cli" cannot send signal="verified", while named workers CAN.
 	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode:  "feedback",
-		Actor: "worker-1",
+		Actor: "cli",
 		Feedback: &memory.TargetFeedbackInput{
 			TargetKey: "ws:docs/spec-v1.md",
 			Signal:    "verified",
 		},
 	}); err == nil {
-		t.Fatalf("#114b: expected worker-1 feedback signal=verified to be refused")
+		t.Fatalf("#237: expected default actor 'cli' feedback signal=verified to be refused")
 	}
 
 	// #114a & #114c: curating verified_at ONLY must NOT stamp enriched_hash AND must NOT silence version_conflicts!

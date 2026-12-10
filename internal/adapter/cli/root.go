@@ -279,10 +279,10 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	var catView, catScope, catStatus, catEntity string
 	var catDormant bool
-	var catLimit int
+	var catLimit, catMaxTokens int
 	catalogCmd := &cobra.Command{
 		Use:   "catalog",
-		Short: "Inspect Sidera's L0 atlas, roots, targets, sources, proposals, or audit log",
+		Short: "Inspect Sidera's L0 atlas, index, roots, targets, sources, proposals, curation history, or audit log",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, _, err := openEngine(cmd.Context())
 			if err != nil {
@@ -297,6 +297,7 @@ func NewRootCmd() *cobra.Command {
 				EntityID:       catEntity,
 				IncludeDormant: catDormant,
 				Limit:          catLimit,
+				MaxTokens:      catMaxTokens,
 			})
 			if err != nil {
 				return err
@@ -304,12 +305,13 @@ func NewRootCmd() *cobra.Command {
 			return printJSON(cmd, resp)
 		},
 	}
-	catalogCmd.Flags().StringVar(&catView, "view", "l0", "View: l0, roots, targets, sources, proposals, audit")
+	catalogCmd.Flags().StringVar(&catView, "view", "l0", "View: l0, index, roots, targets, sources, proposals, curation_history, audit")
 	catalogCmd.Flags().StringVar(&catScope, "scope", "", "Filter by scope prefix")
 	catalogCmd.Flags().StringVar(&catStatus, "status", "", "Filter by status")
 	catalogCmd.Flags().StringVar(&catEntity, "entity-id", "", "Filter audit log by entity_id")
 	catalogCmd.Flags().BoolVar(&catDormant, "include-dormant", false, "Include dormant sources/disabled roots")
 	catalogCmd.Flags().IntVar(&catLimit, "limit", 0, "Maximum items to return")
+	catalogCmd.Flags().IntVar(&catMaxTokens, "max-tokens", 0, "Optional approximate token budget for l0/index views")
 	rootCmd.AddCommand(catalogCmd)
 
 	// -----------------------------------------------------------------------
@@ -454,7 +456,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	var discPresat, discExcludes, discIgnores []string
 	var discAccessMode, discRole, discRootID, discScope, discManifest, discPropDir, discRegRootPath, discRetireRootID, discPromoPolicy, discPolicyFile, discActor string
-	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks, discForce bool
+	var discCheckDrift, discUntracked, discSyncProposals, discRecomputeRanks, discRepairStoreMarker, discForce bool
 	var discMaxDepth int
 	discoverCmd := &cobra.Command{
 		Use:   "discover",
@@ -479,19 +481,22 @@ func NewRootCmd() *cobra.Command {
 			if discRecomputeRanks {
 				modeCount++
 			}
+			if discRepairStoreMarker {
+				modeCount++
+			}
 			if len(discPresat) > 0 {
 				modeCount++
 			}
 			if modeCount > 1 {
-				return fmt.Errorf("%w: specify at most one of --sync-proposals, --register-root, --retire-root, --check-drift, --recompute-ranks, or --presaturate", memory.ErrInvalidInput)
+				return fmt.Errorf("%w: specify at most one of --sync-proposals, --register-root, --retire-root, --check-drift, --recompute-ranks, --repair-store-marker, or --presaturate", memory.ErrInvalidInput)
 			}
 			if !discCheckDrift && (discUntracked || discManifest != "") {
 				return fmt.Errorf("%w: --untracked and --manifest are only valid with --check-drift", memory.ErrInvalidInput)
 			}
-			if !discSyncProposals && discPropDir != "" {
-				return fmt.Errorf("%w: --proposal-store-dir is only valid with --sync-proposals", memory.ErrInvalidInput)
+			if !discSyncProposals && !discRepairStoreMarker && discPropDir != "" {
+				return fmt.Errorf("%w: --proposal-store-dir is only valid with --sync-proposals or --repair-store-marker", memory.ErrInvalidInput)
 			}
-			if len(allExcludes) > 0 && (discSyncProposals || discRecomputeRanks || discRetireRootID != "") {
+			if len(allExcludes) > 0 && (discSyncProposals || discRecomputeRanks || discRepairStoreMarker || discRetireRootID != "") {
 				return fmt.Errorf("%w: --exclude/--ignore is only valid with presaturate, --check-drift, or --register-root", memory.ErrInvalidInput)
 			}
 
@@ -519,6 +524,9 @@ func NewRootCmd() *cobra.Command {
 				req.Mode = "recompute_ranks"
 			case discSyncProposals:
 				req.Mode = "sync_proposals"
+				req.ProposalStoreDir = discPropDir
+			case discRepairStoreMarker:
+				req.Mode = "repair_store_marker"
 				req.ProposalStoreDir = discPropDir
 			case discRetireRootID != "":
 				req.Mode = "retire_root"
@@ -571,7 +579,8 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd.Flags().BoolVar(&discUntracked, "untracked", false, "Include untracked files during --check-drift")
 	discoverCmd.Flags().StringVar(&discManifest, "manifest", "", "Optional manifest.json output path during --check-drift")
 	discoverCmd.Flags().BoolVar(&discSyncProposals, "sync-proposals", false, "Rebuild local SQLite proposals & snapshots from proposal_store Markdown files")
-	discoverCmd.Flags().StringVar(&discPropDir, "proposal-store-dir", "", "Override proposal_store directory for --sync-proposals")
+	discoverCmd.Flags().BoolVar(&discRepairStoreMarker, "repair-store-marker", false, "Repair a missing/damaged .sidera-store.json marker or bind this DB to a restored store's store_id (requires authorized --actor)")
+	discoverCmd.Flags().StringVar(&discPropDir, "proposal-store-dir", "", "Override proposal_store directory for --sync-proposals or --repair-store-marker")
 	discoverCmd.Flags().StringVar(&discRootID, "root-id", "", "Root ID for --register-root or --check-drift")
 	discoverCmd.Flags().StringVar(&discScope, "scope", "", "Filter drift check by scope")
 	discoverCmd.Flags().StringSliceVar(&discExcludes, "exclude", nil, "Relative path prefixes or /** globs to exclude (for presaturate, check-drift, or register-root)")
@@ -582,8 +591,8 @@ func NewRootCmd() *cobra.Command {
 
 	// discover curate — Tier-0 curation overlay mutation for Guardian/admin/human sessions
 	var curateRootID, curateRelPath, curateRole, curateScope, curateTitle, curateSummary, curateEnrichedSummary string
-	var curateKind, curateVol, curateCanonical, curateSupersededBy, curateVerifiedAt, curateActor, curateRenameTo string
-	var curateTags, curateAliases []string
+	var curateKind, curateVol, curateCanonical, curateSupersededBy, curateVerifiedAt, curateActor, curateRenameTo, curateRestoreID string
+	var curateTags, curateAliases, curateAddAliases []string
 	var curateAuthWeight float64
 	var curateMarkEnriched, curateRemove, curateMerge, curateForce bool
 	var curateClearAliases, curateClearTags, curateClearEnriched, curateClearSuperseded bool
@@ -608,7 +617,9 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			mode := "upsert_target"
-			if curateRemove {
+			if strings.TrimSpace(curateRestoreID) != "" {
+				mode = "restore_curation"
+			} else if curateRemove {
 				mode = "remove_curation"
 			} else if strings.TrimSpace(curateRenameTo) != "" {
 				mode = "rename_curation"
@@ -633,6 +644,7 @@ func NewRootCmd() *cobra.Command {
 				AuthorityWeight:      authPtr,
 				EnrichedSummary:      curateEnrichedSummary,
 				Aliases:              curateAliases,
+				AddAliases:           curateAddAliases,
 				VerifiedAt:           curateVerifiedAt,
 				MarkEnriched:         curateMarkEnriched,
 				ClearAliases:         curateClearAliases,
@@ -648,6 +660,7 @@ func NewRootCmd() *cobra.Command {
 				RemoveCuration:       curateRemove,
 				RenameTo:             curateRenameTo,
 				MergeCuration:        curateMerge,
+				RestoreChangeID:      curateRestoreID,
 				Force:                curateForce,
 				Actor:                actor,
 			})
@@ -665,7 +678,8 @@ func NewRootCmd() *cobra.Command {
 	discoverCurateCmd.Flags().StringVar(&curateSummary, "summary", "", "Override crawled summary")
 	discoverCurateCmd.Flags().StringVar(&curateEnrichedSummary, "enriched-summary", "", "Guardian-curated crisp summary")
 	discoverCurateCmd.Flags().StringSliceVar(&curateTags, "tag", nil, "Tags")
-	discoverCurateCmd.Flags().StringSliceVar(&curateAliases, "alias", nil, "Bilingual search aliases / synonyms")
+	discoverCurateCmd.Flags().StringSliceVar(&curateAliases, "alias", nil, "Replace curated aliases list (frontmatter aliases still merge at search time)")
+	discoverCurateCmd.Flags().StringSliceVar(&curateAddAliases, "add-alias", nil, "Incrementally add search alias(es) without replacing existing curated or frontmatter aliases (#231)")
 	discoverCurateCmd.Flags().StringVar(&curateKind, "knowledge-kind", "", "L2 knowledge_kind: fact_sheet, ledger, design, note")
 	discoverCurateCmd.Flags().StringVar(&curateVol, "volatility", "", "Volatility: evergreen, stateful")
 	discoverCurateCmd.Flags().StringVar(&curateCanonical, "canonical-status", "", "Canonical status: canonical, active, draft, superseded, archived")
@@ -687,6 +701,7 @@ func NewRootCmd() *cobra.Command {
 	discoverCurateCmd.Flags().StringVar(&curateRenameTo, "rename-to", "", "Rename curation.yaml entry to new rel_path or root_id:rel_path")
 	discoverCurateCmd.Flags().BoolVar(&curateMerge, "merge", false, "Merge into an existing destination entry on --rename-to (keeps existing destination fields, unions aliases/tags)")
 	discoverCurateCmd.Flags().BoolVar(&curateForce, "force", false, "Overwrite an existing destination entry on --rename-to")
+	discoverCurateCmd.Flags().StringVar(&curateRestoreID, "restore", "", "Restore earlier curation entry from a curation_history change_id (#236)")
 	discoverCurateCmd.Flags().StringVar(&curateActor, "actor", "", "Curation actor (required unless $SIDERA_ACTOR is set; e.g. guardian-agent or a configured human_actors identity)")
 	discoverCmd.AddCommand(discoverCurateCmd)
 	rootCmd.AddCommand(discoverCmd)
@@ -725,7 +740,7 @@ func NewRootCmd() *cobra.Command {
 	}
 	reflectCmd.Flags().StringVar(&refScope, "scope", "", "Scope prefix filter")
 	reflectCmd.Flags().StringVar(&refSince, "since", "", "Optional RFC3339 lower-bound timestamp for direct_applies / shared_signals")
-	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, direct_applies, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies")
+	reflectCmd.Flags().StringSliceVar(&refTasks, "task", nil, "Tasks: stale, duplicates, suspects, promotions, dormant_sources, drift, pending_proposals, unenriched_targets, version_conflicts, stale_stateful, search_telemetry, curation_anomalies, direct_applies, shared_signals")
 	reflectCmd.Flags().StringVar(&refActor, "actor", "", "Caller identity (defaults to $SIDERA_ACTOR or cli)")
 
 	var propID, propKind, propChangeKind, propRisk, propScope, propTargetRef, propTargetPath, propBaseSHA, propSig, propSummary, propRationale, propPatchFile, propDecision, propTargetPropID, propMode, propActor string
@@ -923,7 +938,7 @@ func NewRootCmd() *cobra.Command {
 	// resolve
 	// -----------------------------------------------------------------------
 	var resApprove, resReject, resRevert, resApplyWrite, resForce, resAllowProtected, resAllowFuzzy, resDryRun bool
-	var resReason, resActor, resPatchSHA, resExpectPostSHA string
+	var resReason, resDeclaredReason, resActor, resPatchSHA, resExpectPostSHA string
 	var resRev int
 	resolveCmd := &cobra.Command{
 		Use:   "resolve <proposal-id>",
@@ -998,6 +1013,7 @@ func NewRootCmd() *cobra.Command {
 				ApplyWrite:       resApplyWrite,
 				Force:            resForce,
 				AllowProtected:   resAllowProtected,
+				DeclaredReason:   resDeclaredReason,
 				Reason:           resReason,
 				Actor:            actor,
 			})
@@ -1018,18 +1034,19 @@ func NewRootCmd() *cobra.Command {
 	resolveCmd.Flags().BoolVar(&resApplyWrite, "apply-write", false, "Write approved promote_to_target/file_patch content directly to the confined write_root file")
 	resolveCmd.Flags().BoolVar(&resForce, "force", false, "Bypass revert safety checks (status=applied and post_sha match; human-only on guardian roots)")
 	resolveCmd.Flags().BoolVar(&resAllowProtected, "allow-protected", false, "Explicitly authorize --approve on protected or human_only paths (configured human_actors only)")
+	resolveCmd.Flags().StringVar(&resDeclaredReason, "declared-reason", "", "Optional declared bypass reason for worker --revert on require_review paths: human_approved or high_confidence")
 	resolveCmd.Flags().StringVar(&resReason, "reason", "", "Resolution or revert note")
 	resolveCmd.Flags().StringVar(&resActor, "actor", "", "Resolver identity (required unless $SIDERA_ACTOR is set)")
 	rootCmd.AddCommand(resolveCmd)
 
 	// -----------------------------------------------------------------------
-	// write — unified single-call document add/update (#210)
+	// write — unified single-call document add/update/delete (#210, #238)
 	// -----------------------------------------------------------------------
 	var docWrRootID, docWrTarget, docWrContent, docWrContentFile, docWrSummary, docWrRationale, docWrBaseSHA, docWrReason, docWrActor string
-	var docWrDryRun bool
+	var docWrDryRun, docWrDelete bool
 	writeCmd := &cobra.Command{
 		Use:   "write",
-		Short: "Add or update a document under a writable root (derives diff and policy automatically)",
+		Short: "Add, update, or delete a document under a writable root (derives diff and policy automatically)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if docWrContent != "" && docWrContentFile != "" {
 				return fmt.Errorf("%w: specify either --content or --content-file, not both", memory.ErrInvalidInput)
@@ -1073,6 +1090,7 @@ func NewRootCmd() *cobra.Command {
 				RootID:     docWrRootID,
 				TargetPath: docWrTarget,
 				Content:    body,
+				Delete:     docWrDelete,
 				Summary:    docWrSummary,
 				Rationale:  docWrRationale,
 				BaseSHA:    docWrBaseSHA,
@@ -1087,8 +1105,9 @@ func NewRootCmd() *cobra.Command {
 	}
 	writeCmd.Flags().StringVar(&docWrRootID, "root-id", "", "Target root_id (optional if --target uses root_id:rel_path or one writable root exists)")
 	writeCmd.Flags().StringVar(&docWrTarget, "target", "", "Target path relative to root (or 'root_id:rel_path') (required)")
-	writeCmd.Flags().StringVar(&docWrContent, "content", "", "Full new file content (mutually exclusive with --content-file)")
+	writeCmd.Flags().StringVar(&docWrContent, "content", "", "Full new file content (mutually exclusive with --content-file and --delete)")
 	writeCmd.Flags().StringVar(&docWrContentFile, "content-file", "", "Path to file containing full new content (or '-' for stdin)")
+	writeCmd.Flags().BoolVar(&docWrDelete, "delete", false, "Delete the target document (snapshot preserves full content for revert; requires --base-sha)")
 	writeCmd.Flags().StringVar(&docWrSummary, "summary", "", "One-line summary of the change (required)")
 	writeCmd.Flags().StringVar(&docWrRationale, "rationale", "", "Optional longer rationale")
 	writeCmd.Flags().StringVar(&docWrBaseSHA, "base-sha", "", "SHA-256 of existing file bytes read before editing (omit for new files)")
@@ -1140,7 +1159,7 @@ func NewRootCmd() *cobra.Command {
 	// install-base — render embedded base rules, skills, policy, and wiring (#214)
 	// -----------------------------------------------------------------------
 	var ibOut, ibRootDir, ibRootID, ibSideraBin, ibConfigFile, ibPolicyFile, ibWorkerActor, ibMaintActor, ibHumanActor, ibHashesFile string
-	var ibDryRun bool
+	var ibDryRun, ibForce bool
 	installBaseCmd := &cobra.Command{
 		Use:   "install-base",
 		Short: "Install Sidera's versioned base rules, worker/maintenance skills, policy template, and CLI/MCP wiring",
@@ -1171,6 +1190,7 @@ func NewRootCmd() *cobra.Command {
 				Version:          Version,
 				Commit:           BuildCommit(),
 				DryRun:           ibDryRun,
+				Force:            ibForce,
 			})
 			if err != nil {
 				return fmt.Errorf("%w: %v", memory.ErrInvalidInput, err)
@@ -1178,17 +1198,18 @@ func NewRootCmd() *cobra.Command {
 			return printJSON(cmd, res)
 		},
 	}
-	installBaseCmd.Flags().StringVar(&ibOut, "out", "", "Destination directory for base rules, skills, policy template, and wiring (required)")
+	installBaseCmd.Flags().StringVar(&ibOut, "out", "", "Destination directory for base rules, skills, policy template, and wiring (required; must be outside --root-dir)")
 	installBaseCmd.Flags().StringVar(&ibRootDir, "root-dir", "", "Shared knowledge root directory path (required)")
 	installBaseCmd.Flags().StringVar(&ibRootID, "root-id", "kb", "Root ID for --root-dir")
 	installBaseCmd.Flags().StringVar(&ibSideraBin, "sidera-bin", "", "Path to sidera binary (defaults to current executable)")
 	installBaseCmd.Flags().StringVar(&ibConfigFile, "config-file", "", "Path to memory.yaml (defaults to --config)")
-	installBaseCmd.Flags().StringVar(&ibPolicyFile, "policy-file", "", "Path to root policy file (defaults to <root-dir>/policy.yaml)")
+	installBaseCmd.Flags().StringVar(&ibPolicyFile, "policy-file", "", "Path to root policy file (defaults to <out>/policies/guardian-policy.yaml)")
 	installBaseCmd.Flags().StringVar(&ibWorkerActor, "worker-actor", "worker-1", "Default worker actor placeholder")
 	installBaseCmd.Flags().StringVar(&ibMaintActor, "maintenance-actor", "guardian-agent", "Maintenance session actor placeholder")
 	installBaseCmd.Flags().StringVar(&ibHumanActor, "human-actor", "human-admin", "Configured human operator actor placeholder")
-	installBaseCmd.Flags().StringVar(&ibHashesFile, "hashes-file", "", "Path to SHA-256 checksums file (defaults to <out>/sidera.sha256)")
+	installBaseCmd.Flags().StringVar(&ibHashesFile, "hashes-file", "", "Optional path to SHA-256 checksums file")
 	installBaseCmd.Flags().BoolVar(&ibDryRun, "dry-run", false, "List files that would be rendered without writing to disk")
+	installBaseCmd.Flags().BoolVar(&ibForce, "force", false, "Overwrite existing modified files in --out")
 	rootCmd.AddCommand(installBaseCmd)
 
 	// -----------------------------------------------------------------------
@@ -1263,6 +1284,7 @@ func NewRootCmd() *cobra.Command {
 			}
 			dbAbs, _ := config.ExpandPath(cfg.Database.Path)
 			policyErrs := eng.ValidateRootPolicies(cmd.Context())
+			policyWarns := eng.ValidateRootPolicyWarnings(cmd.Context())
 			docOut := map[string]any{
 				"database":       dbAbs,
 				"curation_file":  eng.CurationFilePath(),
@@ -1271,6 +1293,9 @@ func NewRootCmd() *cobra.Command {
 			}
 			if warnings := eng.ConfigWarnings(cmd.Context()); len(warnings) > 0 {
 				docOut["warnings"] = warnings
+			}
+			if len(policyWarns) > 0 {
+				docOut["policy_warnings"] = policyWarns
 			}
 			if len(policyErrs) > 0 {
 				docOut["policy_errors"] = policyErrs

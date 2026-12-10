@@ -107,15 +107,19 @@ path_rules:
 		t.Fatalf("protected file must not be modified on disk")
 	}
 
-	// 3. Maintenance/default actor -> waits_for_human even on open path.
-	for _, act := range []string{"guardian-agent", "cli"} {
-		r := memory.WriteRequest{
-			Actor: act, TargetPath: "notes/open-by-sys.md", Content: "# Sys\nhi\n", Summary: "sys add", DryRun: true,
-		}
-		resp, err := eng.Write(ctx, r)
-		if err != nil || resp.Outcome != "waits_for_human" {
-			t.Fatalf("actor %q expected waits_for_human, got err=%v resp=%+v", act, err, resp)
-		}
+	// 3. Decision 9 (#233, #234): Both maintenance actors and default/unattributed
+	//    actors direct-apply on open paths (default actors carry unattributed: true).
+	respMaint, err := eng.Write(ctx, memory.WriteRequest{
+		Actor: "guardian-agent", TargetPath: "notes/open-by-maint.md", Content: "# Maint\nhi\n", Summary: "maint add", DryRun: true,
+	})
+	if err != nil || respMaint.Outcome != "applied" || respMaint.Unattributed {
+		t.Fatalf("guardian-agent expected direct apply, got err=%v resp=%+v", err, respMaint)
+	}
+	respDefault, err := eng.Write(ctx, memory.WriteRequest{
+		Actor: "cli", TargetPath: "notes/open-by-cli.md", Content: "# CLI\nhi\n", Summary: "cli add", DryRun: true,
+	})
+	if err != nil || respDefault.Outcome != "applied" || !respDefault.Unattributed {
+		t.Fatalf("default actor expected direct apply with unattributed=true, got err=%v resp=%+v", err, respDefault)
 	}
 
 	// 4. Open unmatched path (blocklist-first!) -> direct apply immediately!
@@ -135,16 +139,17 @@ path_rules:
 		t.Fatalf("open file not written to disk: %q", string(got))
 	}
 
-	// 5. Over max_removed_lines_default (truncating 5 lines > cap 3) -> falls back to waits_for_approval!
+	// 5. Over max_removed_lines_default (truncating 5 lines > cap 3): under
+	//    Decision 9 (#219), size caps emit advisory_notes without gating direct apply!
 	truncReq := memory.WriteRequest{
 		Actor: "worker-1", TargetPath: "notes/a.md",
 		Content: "# Note\nonly one line left\n", BaseSHA: testSHA256(origNote), Summary: "truncate note",
 	}
-	if d, err := eng.Write(ctx, withDry(truncReq)); err != nil || d.Outcome != "waits_for_approval" {
-		t.Fatalf("truncation dry-run must fall back to waits_for_approval: err=%v resp=%+v", err, d)
+	if d, err := eng.Write(ctx, withDry(truncReq)); err != nil || d.Outcome != "applied" || len(d.AdvisoryNotes) == 0 {
+		t.Fatalf("#219: over-cap dry-run must apply with advisory_notes: err=%v resp=%+v", err, d)
 	}
-	if l, err := eng.Write(ctx, truncReq); err != nil || l.Outcome != "waits_for_approval" || l.ProposalID == "" {
-		t.Fatalf("truncation live must fall back to waits_for_approval: err=%v resp=%+v", err, l)
+	if l, err := eng.Write(ctx, truncReq); err != nil || l.Outcome != "applied" || l.ProposalID == "" || len(l.AdvisoryNotes) == 0 {
+		t.Fatalf("#219: over-cap live write must apply with advisory_notes: err=%v resp=%+v", err, l)
 	}
 
 	// 6. require_review path (skills/**):
@@ -184,8 +189,8 @@ path_rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(diag.DirectApplies) != 3 {
-		t.Fatalf("expected 3 direct applies in audit list, got %d: %+v", len(diag.DirectApplies), diag.DirectApplies)
+	if len(diag.DirectApplies) != 4 {
+		t.Fatalf("expected 4 direct applies in audit list (incl. advisory over-cap write), got %d: %+v", len(diag.DirectApplies), diag.DirectApplies)
 	}
 	byID := map[string]memory.DirectApplyEntry{}
 	for _, da := range diag.DirectApplies {

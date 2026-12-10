@@ -266,18 +266,17 @@ func TestArchReview_HTTPPrivilegeBindingToAdminToken(t *testing.T) {
 	_ = os.MkdirAll(wsSubDir, 0o755)
 	_ = os.WriteFile(filepath.Join(wsSubDir, "a.md"), []byte("# A\nhello\n"), 0o644)
 
-	// 1. Worker user-token CANNOT spoof guardian-agent on privileged /v1/discover mutations
-	//    (including target promotion_policy and ad-hoc presaturate root_paths outside active roots),
-	//    while check_drift(scope=...), presaturate(role=...), and presaturate(root_paths) inside an
-	//    existing active root or subfolder remain allowed (#177, #186, Re-review P2b).
+	// 1. Worker user-token CANNOT perform maintenance-only /v1/discover mutations
+	//    (promotion_policy escalation, mark_missing, retire_root, register_root,
+	//    repair_store_marker, and ad-hoc presaturate root_paths outside active roots),
+	//    while document curation (#236), check_drift(scope=...), presaturate(role=...),
+	//    and presaturate(root_paths) inside an existing active root remain allowed.
 	for _, req := range []memory.DiscoverRequest{
-		{Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", Role: "rule", Actor: "guardian-agent"},
 		{Mode: "upsert_target", RootID: "ws", RelPath: "doc.md", PromotionPolicy: "auto", Actor: "guardian-agent"},
-		{Mode: "remove_curation", RootID: "ws", RelPath: "doc.md", Actor: "guardian-agent"},
-		{Mode: "rename_curation", RootID: "ws", RelPath: "doc.md", RenameTo: "doc2.md", Actor: "guardian-agent"},
 		{Mode: "mark_missing", RootID: "ws", RelPath: "doc.md", Actor: "guardian-agent"},
 		{Mode: "retire_root", RootID: "ws", Actor: "guardian-agent"},
 		{Mode: "register_root", Root: &memory.RootSpec{RootID: "rogue", Path: tmp, AccessMode: "read_write"}, Actor: "guardian-agent"},
+		{Mode: "repair_store_marker", Actor: "guardian-agent"},
 		{Mode: "presaturate", RootPaths: []string{tmp}, Actor: "guardian-agent"},
 	} {
 		r := post("/v1/discover", "user-token", req)
@@ -303,12 +302,12 @@ func TestArchReview_HTTPPrivilegeBindingToAdminToken(t *testing.T) {
 		}
 	}
 
-	// 2. Worker user-token CANNOT spoof guardian-agent on privileged /v1/reflect mutations
-	// (dismiss, feedback verified/clear_misleading), while read-only dismiss.list and adopted remain allowed.
+	// 2. Worker user-token CANNOT perform maintenance-only /v1/reflect mutations
+	// (dismiss, compact_signals), while read-only dismiss.list and feedback
+	// (adopted, misleading, verified, clear_misleading — #237) remain allowed.
 	for _, req := range []memory.ReflectRequest{
 		{Mode: "dismiss", Actor: "guardian-agent", Dismiss: &memory.DismissInput{Kind: "zero_hit_query", Key: "foo"}},
-		{Mode: "feedback", Actor: "guardian-agent", Feedback: &memory.TargetFeedbackInput{TargetKey: "ws:doc.md", Signal: "verified"}},
-		{Mode: "feedback", Actor: "guardian-agent", Feedback: &memory.TargetFeedbackInput{TargetKey: "ws:doc.md", Signal: "clear_misleading"}},
+		{Mode: "compact_signals", Actor: "guardian-agent"},
 	} {
 		r := post("/v1/reflect", "user-token", req)
 		r.Body.Close()
@@ -428,13 +427,17 @@ path_rules:
 		t.Fatalf("expected 403 when shared worker spoofs docs-bot, got %d", rSpoof.StatusCode)
 	}
 
-	// 2. Shared worker token CANNOT self-declare reason="human_approved" to bypass review.
+	// 2. Per Decision 9 & #228, declared reason="human_approved" over HTTP aligns
+	//    with CLI/MCP (no separate human credential required; attribution stays
+	//    bound to the authenticated credential's principal).
 	rHumanClaim := post("/v1/write", "shared-worker-token", memory.WriteRequest{
 		RootID: "ws", TargetPath: "docs/claim.md", Content: "# Claim\n", Summary: "claim", Reason: "human_approved",
 	})
+	var claimResp memory.WriteResponse
+	_ = json.NewDecoder(rHumanClaim.Body).Decode(&claimResp)
 	rHumanClaim.Body.Close()
-	if rHumanClaim.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 when non-human credential claims human_approved, got %d", rHumanClaim.StatusCode)
+	if rHumanClaim.StatusCode != http.StatusOK || claimResp.Outcome != "applied" || claimResp.Case != "human_approved" {
+		t.Fatalf("expected worker credential with human_approved to apply directly (Decision 9/#228), got status=%d resp=%+v", rHumanClaim.StatusCode, claimResp)
 	}
 
 	// 3. Shared worker token with no actor is bound to "shared-worker" -> waits_for_approval on docs/**!
@@ -448,7 +451,7 @@ path_rules:
 		t.Fatalf("expected shared worker to queue docs/** write, got status=%d resp=%+v", rWorkerQueue.StatusCode, workerResp)
 	}
 	// Verify attribution is bound to "shared-worker".
-	cat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals"})
+	cat, err := eng.Catalog(ctx, memory.CatalogRequest{View: "proposals", Status: "pending"})
 	if err != nil || len(cat.Proposals) != 1 || cat.Proposals[0].CreatedBy != "shared-worker" {
 		t.Fatalf("expected proposal attributed to shared-worker, got err=%v props=%+v", err, cat.Proposals)
 	}
@@ -463,13 +466,13 @@ path_rules:
 	if rBotApply.StatusCode != http.StatusOK || botResp.Outcome != "applied" || botResp.Case != "actor_allowed" {
 		t.Fatalf("expected docs-bot credential to direct-apply via allow_actors, got status=%d resp=%+v", rBotApply.StatusCode, botResp)
 	}
-	// Permitted-actor credential STILL cannot claim human_approved or spoof another actor.
-	rBotHuman := post("/v1/write", "docs-bot-token", memory.WriteRequest{
-		RootID: "ws", TargetPath: "docs/bot2.md", Content: "# Bot2\n", Summary: "bad claim", Reason: "human_approved",
+	// Permitted-actor credential STILL cannot spoof another actor.
+	rBotSpoof := post("/v1/write", "docs-bot-token", memory.WriteRequest{
+		RootID: "ws", TargetPath: "docs/bot2.md", Content: "# Bot2\n", Summary: "spoof", Actor: "other-bot",
 	})
-	rBotHuman.Body.Close()
-	if rBotHuman.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 when non-human docs-bot claims human_approved, got %d", rBotHuman.StatusCode)
+	rBotSpoof.Body.Close()
+	if rBotSpoof.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when docs-bot spoofs other-bot, got %d", rBotSpoof.StatusCode)
 	}
 
 	// 5. Authenticated human credential ("alice-token") IS permitted to use reason="human_approved"
@@ -482,8 +485,8 @@ path_rules:
 	var humanDirectResp memory.WriteResponse
 	_ = json.NewDecoder(rHumanDirect.Body).Decode(&humanDirectResp)
 	rHumanDirect.Body.Close()
-	if rHumanDirect.StatusCode != http.StatusOK || humanDirectResp.Outcome != "applied" || humanDirectResp.Case != "human_approved" {
-		t.Fatalf("expected human credential to direct-apply with human_approved, got status=%d resp=%+v", rHumanDirect.StatusCode, humanDirectResp)
+	if rHumanDirect.StatusCode != http.StatusOK || humanDirectResp.Outcome != "applied" || (humanDirectResp.Case != "human_approved" && humanDirectResp.Case != "human") {
+		t.Fatalf("expected human credential to direct-apply, got status=%d resp=%+v", rHumanDirect.StatusCode, humanDirectResp)
 	}
 
 	// Protected path queues waits_for_human; non-human guardian admin token CANNOT approve allow_protected,

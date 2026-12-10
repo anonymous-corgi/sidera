@@ -164,13 +164,13 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_reflect",
-		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), or target usage/accuracy feedback (mode=feedback: adopted|verified|misleading).",
+		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), or target usage/accuracy feedback (mode=feedback: adopted|verified|misleading|clear_misleading).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ReflectRequest) (*mcp.CallToolResult, memory.ReflectResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.ReflectResponse{}, err
 		}
 		if !resolveEnabled && engine.IsPrivilegedReflectRequest(in) {
-			return nil, memory.ReflectResponse{}, fmt.Errorf("%w: guardian reflect mutations (dismiss, verified, clear_misleading) require --enable-resolve maintenance session", memory.ErrForbidden)
+			return nil, memory.ReflectResponse{}, fmt.Errorf("%w: maintenance reflect mutations (dismiss, compact_signals) require --enable-resolve maintenance session", memory.ErrForbidden)
 		}
 		if strings.TrimSpace(in.Actor) == "" {
 			in.Actor = sessionActor
@@ -181,7 +181,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_write",
-		Description: "Add or update one document under a writable root in a single call (#210): pass target_path, full new content, summary, base_sha (for existing files), and optional declared reason. Derives diff and policy automatically; returns refused, applied, waits_for_approval, or waits_for_human. Cannot delete files.",
+		Description: "Add, update, or delete one document under a writable root in a single call (#210, #238): pass target_path, full new content (or delete=true), summary, base_sha (for existing files), and optional declared reason. Derives diff and policy automatically; returns refused, applied, waits_for_approval, or waits_for_human.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.WriteRequest) (*mcp.CallToolResult, memory.WriteResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.WriteResponse{Outcome: "refused", Reason: err.Error()}, err
@@ -192,6 +192,37 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 		}
 		in.Actor = sessionActor
 		out, err := eng.Write(ctx, in)
+		return nil, out, err
+	})
+
+	type RevertToolRequest struct {
+		ProposalID     string `json:"proposal_id" jsonschema:"ID of the applied proposal to revert"`
+		Reason         string `json:"reason,omitempty" jsonschema:"Optional revert note recorded in audit log and proposal"`
+		DeclaredReason string `json:"declared_reason,omitempty" jsonschema:"Optional declared bypass reason for review-gated paths: human_approved or high_confidence"`
+		DryRun         bool   `json:"dry_run,omitempty" jsonschema:"Preview revert without mutating disk, DB, or Markdown"`
+		SkipSync       bool   `json:"skip_sync,omitempty" jsonschema:"Skip automatic Markdown proposal_store sync before revert"`
+		Actor          string `json:"actor,omitempty" jsonschema:"Caller identity (must match MCP session --actor)"`
+	}
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "sidera_revert",
+		Description: "Revert an applied document change using its pre-write snapshot (#235). Available to worker sessions wherever their write would apply directly (cannot revert human-applied changes or protected/human_only paths).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in RevertToolRequest) (*mcp.CallToolResult, memory.ResolveResponse, error) {
+		if err := rejectHumanActor(in.Actor); err != nil {
+			return nil, memory.ResolveResponse{}, err
+		}
+		if reqActor := strings.TrimSpace(in.Actor); reqActor != "" && !strings.EqualFold(reqActor, sessionActor) {
+			return nil, memory.ResolveResponse{}, fmt.Errorf("%w: sidera_revert per-call actor %q differs from MCP session actor %q", memory.ErrForbidden, reqActor, sessionActor)
+		}
+		out, err := eng.Resolve(ctx, memory.ResolveRequest{
+			Mode:           "single",
+			ProposalID:     in.ProposalID,
+			Decision:       "revert",
+			Reason:         in.Reason,
+			DeclaredReason: in.DeclaredReason,
+			DryRun:         in.DryRun,
+			SkipSync:       in.SkipSync,
+			Actor:          sessionActor,
+		})
 		return nil, out, err
 	})
 

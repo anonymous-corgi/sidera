@@ -86,20 +86,17 @@ path_rules:
 		t.Fatalf("guardian apply Tier-1: err=%v res=%+v", err, app1)
 	}
 
-	// #161 bullet 2: neither the proposal author (worker-1) nor another worker (worker-2)
-	// may revert a guardian-applied write on a guardian root.
-	for _, bad := range []string{"worker-1", "worker-2"} {
-		if _, err := eng.Resolve(ctx, memory.ResolveRequest{
-			ProposalID: p1.Proposal.ProposalID, Decision: "revert", Actor: bad,
-		}); err == nil {
-			t.Fatalf("#161: expected worker %q to be refused on guardian revert", bad)
-		}
+	// #235 (Decision 9): Default/unattributed actors cannot revert, while named
+	// workers and guardian-agent CAN revert non-human applies on open paths!
+	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: p1.Proposal.ProposalID, Decision: "revert", Actor: "cli",
+	}); err == nil {
+		t.Fatalf("expected default actor 'cli' to be refused on guardian revert")
 	}
-	// Guardian session (not the author) can revert cleanly.
 	if revRes, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: p1.Proposal.ProposalID, Decision: "revert", Actor: "guardian-agent", Reason: "rollback",
 	}); err != nil || revRes.Status != "reverted" {
-		t.Fatalf("#161: guardian-agent should be able to revert worker-1's guardian-applied write: err=%v res=%+v", err, revRes)
+		t.Fatalf("guardian-agent should be able to revert guardian-applied write: err=%v res=%+v", err, revRes)
 	}
 
 	// 2. #161 bullet 3: configured human "maintenance-lead" succeeds on Tier-2 protected path!

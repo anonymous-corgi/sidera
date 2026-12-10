@@ -44,11 +44,11 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dListed.Tools) != 6 {
-		t.Fatalf("expected 6 MCP tools by default (opt-in resolve), got %d", len(dListed.Tools))
+	if len(dListed.Tools) != 7 {
+		t.Fatalf("expected 7 MCP tools by default (worker tools incl. sidera_revert; opt-in resolve/watch), got %d", len(dListed.Tools))
 	}
 
-	// Opt-in EnableResolve=true exposes all 8 tools (6 worker + sidera_resolve + sidera_watch).
+	// Opt-in EnableResolve=true exposes all 9 tools (7 worker + sidera_resolve + sidera_watch).
 	srv := mcpadapter.NewServer(eng, mcpadapter.Options{Version: "0.3.0-test", EnableResolve: true})
 	srvT, cliT := mcp.NewInMemoryTransports()
 
@@ -70,8 +70,8 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
-	if len(listed.Tools) != 8 {
-		t.Fatalf("expected 8 MCP tools, got %d", len(listed.Tools))
+	if len(listed.Tools) != 9 {
+		t.Fatalf("expected 9 MCP tools with EnableResolve=true, got %d", len(listed.Tools))
 	}
 
 	// Call sidera_record via MCP.
@@ -159,8 +159,8 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rListed.Tools) != 6 {
-		t.Fatalf("expected 6 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
+	if len(rListed.Tools) != 7 {
+		t.Fatalf("expected 7 MCP tools when DisableResolve=true, got %d", len(rListed.Tools))
 	}
 
 	// #186: Registering a real root in eng so we can test presaturate root_paths inside vs outside it.
@@ -175,11 +175,10 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Opus B1 + #132 + #135 + #177 + #186 + Re-review P2b: restricted MCP MUST block curation,
-	// role/title/promotion_policy on upsert_target, mark_missing, retire_root, register_root,
-	// and ad-hoc presaturate root_paths OUTSIDE active roots (with dedicated new-root error),
-	// while ALLOWING check_drift(scope=...), presaturate(role=...), and presaturate(root_paths)
-	// pointing to an existing active root or its subfolder (#186).
+	// Restricted MCP blocks maintenance-only discover mutations (promotion_policy,
+	// mark_missing, retire_root, register_root, repair_store_marker, ad-hoc
+	// presaturate outside active roots), while named workers can curate (#236)
+	// and default actor "mcp" is still refused for curation.
 	for _, args := range []map[string]any{
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "canonical_status": "canonical", "authority_weight": 2.0},
 		{"mode": "upsert_target", "root_id": "docs", "rel_path": "foo.md", "role": "rule"},
@@ -187,6 +186,7 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		{"mode": "mark_missing", "root_id": "docs", "rel_path": "foo.md"},
 		{"mode": "retire_root", "root_id": "docs"},
 		{"mode": "register_root", "root": map[string]any{"root_id": "rogue", "path": "/tmp"}},
+		{"mode": "repair_store_marker"},
 		{"mode": "presaturate", "root_paths": []string{"/tmp"}},
 	} {
 		curateAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
@@ -219,12 +219,14 @@ func TestMCPServerToolRegistrationAndEndToEndCall(t *testing.T) {
 		}
 	}
 
-	// Restricted MCP MUST also block privileged reflect mutations (dismiss, verified, clear_misleading)
-	// even if the caller passes actor="guardian-agent", while keeping read-only dismiss.list allowed.
+	// Restricted MCP MUST block maintenance-only reflect mutations (dismiss, compact_signals)
+	// even if caller passes actor="guardian-agent", and default actor "mcp" is refused on
+	// verified/clear_misleading, while read-only dismiss.list remains allowed (#237).
 	for _, args := range []map[string]any{
 		{"mode": "dismiss", "actor": "guardian-agent", "dismiss": map[string]any{"kind": "zero_hit_query", "key": "q"}},
-		{"mode": "feedback", "actor": "guardian-agent", "feedback": map[string]any{"target_key": "docs:foo.md", "signal": "verified"}},
-		{"mode": "feedback", "actor": "guardian-agent", "feedback": map[string]any{"target_key": "docs:foo.md", "signal": "clear_misleading"}},
+		{"mode": "compact_signals", "actor": "guardian-agent"},
+		{"mode": "feedback", "feedback": map[string]any{"target_key": "docs:foo.md", "signal": "verified"}},
+		{"mode": "feedback", "feedback": map[string]any{"target_key": "docs:foo.md", "signal": "clear_misleading"}},
 	} {
 		reflectAttempt, err := rc.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "sidera_reflect",
@@ -414,5 +416,53 @@ func TestMCPServerWriteToolWorkerEnforcement(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(wsDir, "notes", "mcp-note.md")); err != nil || string(got) != "# MCP Note\nhello\n" {
 		t.Fatalf("#210 MCP: expected written file on disk, err=%v got=%q", err, string(got))
+	}
+
+	// 3. Decision 9 (#235): Worker MCP exposes sidera_revert to roll back non-human applies!
+	var writeResp memory.WriteResponse
+	wb, _ := json.Marshal(okRes.StructuredContent)
+	_ = json.Unmarshal(wb, &writeResp)
+	revRes, revErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_revert",
+		Arguments: map[string]any{
+			"proposal_id": writeResp.ProposalID,
+			"reason":      "undo via worker mcp",
+		},
+	})
+	if revErr != nil || revRes == nil || revRes.IsError {
+		t.Fatalf("#235 MCP: expected worker sidera_revert to succeed, err=%v res=%+v", revErr, revRes)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "notes", "mcp-note.md")); !os.IsNotExist(err) {
+		t.Fatalf("#235 MCP: expected reverted added file to be removed, stat err=%v", err)
+	}
+
+	// 4. Decision 9 (#236, #237): Named worker MCP can curate with add_aliases & record verified/clear_misleading!
+	_ = os.WriteFile(filepath.Join(wsDir, "notes", "existing.md"), []byte("# Existing\nbody\n"), 0o644)
+	_, _ = eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"})
+	curRes, curErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_discover",
+		Arguments: map[string]any{
+			"mode":        "upsert_target",
+			"root_id":     "kb",
+			"rel_path":    "notes/existing.md",
+			"add_aliases": []string{"mcp-curated-alias"},
+		},
+	})
+	if curErr != nil || curRes == nil || curRes.IsError {
+		t.Fatalf("#236 MCP: expected named worker curation to succeed, err=%v res=%+v", curErr, curRes)
+	}
+	fbRes, fbErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_reflect",
+		Arguments: map[string]any{
+			"mode": "feedback",
+			"feedback": map[string]any{
+				"target_key": "kb:notes/existing.md",
+				"signal":     "verified",
+				"note":       "checked via mcp",
+			},
+		},
+	})
+	if fbErr != nil || fbRes == nil || fbRes.IsError {
+		t.Fatalf("#237 MCP: expected named worker verified feedback to succeed, err=%v res=%+v", fbErr, fbRes)
 	}
 }

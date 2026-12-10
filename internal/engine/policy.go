@@ -64,29 +64,46 @@ type EffectiveRule struct {
 	HumanOnly            bool
 	Protected            bool
 	RequireReview        bool
-	AllowActors          []string // intersection across all matched review-requiring rules/classes
-	AllowDeclaredReasons []string // intersection across all matched review-requiring rules/classes
+	AllowActors          []string   // narrowed pattern list for display
+	AllowActorSets       [][]string // #230: every matched review-requiring rule's allow_actors set (actor must match ALL)
+	AllowDeclaredReasons []string   // intersection across all matched review-requiring rules/classes
+	CancellationNotes    []string   // #230: explanatory notes when one matching rule cancelled another's allow list
+}
+
+func actorMatchesPatternList(actorLower string, patterns []string) bool {
+	for _, pat := range patterns {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == "" {
+			continue
+		}
+		if p == "*" || p == actorLower {
+			return true
+		}
+		if ok, err := filepath.Match(p, actorLower); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 
 // AllowsActor reports whether actor is allowed to bypass RequireReview on this rule.
+// #230: When multiple review-requiring rules matched, actor must satisfy EVERY
+// rule's allow_actors pattern list (evaluating glob patterns semantically rather
+// than by string equality).
 func (r EffectiveRule) AllowsActor(actor string) bool {
 	a := strings.ToLower(strings.TrimSpace(actor))
 	if a == "" || isAdapterDefaultActor(a) || isGuardianActor(a) {
 		return false
 	}
-	for _, pat := range r.AllowActors {
-		p := strings.ToLower(strings.TrimSpace(pat))
-		if p == "" {
-			continue
+	if len(r.AllowActorSets) > 0 {
+		for _, set := range r.AllowActorSets {
+			if !actorMatchesPatternList(a, set) {
+				return false
+			}
 		}
-		if p == "*" || p == a {
-			return true
-		}
-		if ok, err := filepath.Match(p, a); err == nil && ok {
-			return true
-		}
+		return true
 	}
-	return false
+	return actorMatchesPatternList(a, r.AllowActors)
 }
 
 // AllowsDeclaredReason reports whether reason ("human_approved" or "high_confidence")
@@ -114,7 +131,9 @@ func isValidDeclaredReason(r string) bool {
 }
 
 // DefaultPolicy provides conservative built-in defaults if a root does not
-// specify an explicit policy_file.
+// specify an explicit policy_file. Under Decision 9 (#238), no built-in class
+// makes deletes human-only; deployments opt into human-only deletes explicitly
+// in their policy_file if desired.
 func DefaultPolicy() GovernancePolicy {
 	return GovernancePolicy{
 		MaxDiffLinesDefault: 200,
@@ -122,7 +141,6 @@ func DefaultPolicy() GovernancePolicy {
 			"fact_fix": {MaxDiffLines: 120},
 			"pitfall":  {MaxDiffLines: 150},
 			"skill":    {MaxDiffLines: 200},
-			"delete":   {HumanOnly: true},
 		},
 	}
 }
@@ -218,7 +236,7 @@ func normalizePolicy(p *GovernancePolicy) {
 		p.MaxDiffLinesDefault = 200
 	}
 	if p.RiskClasses == nil {
-		p.RiskClasses = DefaultPolicy().RiskClasses
+		p.RiskClasses = make(map[string]RiskRule)
 	}
 	// #57: Normalize change_kind_floors keys to lowercase so "Add:" / "DELETE:"
 	// match ResolveRuleForChange lookups consistently.
@@ -346,12 +364,16 @@ func (p GovernancePolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, decla
 	merged.HumanOnly = merged.HumanOnly || resRule.HumanOnly
 	if lexRule.RequireReview && resRule.RequireReview {
 		merged.RequireReview = true
-		merged.AllowActors = intersectStringListsFold(lexRule.AllowActors, resRule.AllowActors)
+		merged.AllowActors = intersectActorPatterns(lexRule.AllowActors, resRule.AllowActors)
+		merged.AllowActorSets = append(append([][]string(nil), lexRule.AllowActorSets...), resRule.AllowActorSets...)
 		merged.AllowDeclaredReasons = intersectStringListsFold(lexRule.AllowDeclaredReasons, resRule.AllowDeclaredReasons)
+		merged.CancellationNotes = append(append([]string(nil), lexRule.CancellationNotes...), resRule.CancellationNotes...)
 	} else if resRule.RequireReview {
 		merged.RequireReview = true
 		merged.AllowActors = append([]string(nil), resRule.AllowActors...)
+		merged.AllowActorSets = append([][]string(nil), resRule.AllowActorSets...)
 		merged.AllowDeclaredReasons = append([]string(nil), resRule.AllowDeclaredReasons...)
+		merged.CancellationNotes = append([]string(nil), resRule.CancellationNotes...)
 	}
 	if resRule.MaxDiffLines > 0 && (merged.MaxDiffLines == 0 || resRule.MaxDiffLines < merged.MaxDiffLines) {
 		merged.MaxDiffLines = resRule.MaxDiffLines
@@ -363,6 +385,179 @@ func (p GovernancePolicy) ResolveRuleForDualPaths(lexicalRel, resolvedRel, decla
 		merged.MaxRemovedLines = resRule.MaxRemovedLines
 	}
 	return merged, nil
+}
+
+// intersectActorPatterns computes a narrowed list of actor patterns for display
+// and static overlap analysis (#230): a pattern from a is kept if any pattern
+// in b matches it (e.g. "corpagent-pm" matched by "corpagent-*"), and vice versa.
+func intersectActorPatterns(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		t := strings.TrimSpace(s)
+		k := strings.ToLower(t)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, t)
+		}
+	}
+	hasWildcard := func(list []string) bool {
+		for _, s := range list {
+			if strings.TrimSpace(s) == "*" {
+				return true
+			}
+		}
+		return false
+	}
+	if hasWildcard(a) {
+		for _, s := range b {
+			add(s)
+		}
+		return out
+	}
+	if hasWildcard(b) {
+		for _, s := range a {
+			add(s)
+		}
+		return out
+	}
+	for _, pa := range a {
+		la := strings.ToLower(strings.TrimSpace(pa))
+		if la == "" {
+			continue
+		}
+		if actorMatchesPatternList(la, b) {
+			add(pa)
+		}
+	}
+	for _, pb := range b {
+		lb := strings.ToLower(strings.TrimSpace(pb))
+		if lb == "" {
+			continue
+		}
+		if actorMatchesPatternList(lb, a) {
+			add(pb)
+		}
+	}
+	return out
+}
+
+// actorPatternListsCanOverlap reports whether two non-empty actor pattern lists
+// can match at least one common actor name (including two glob patterns like
+// "corpagent-*" and "*-pm").
+func actorPatternListsCanOverlap(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	if len(intersectActorPatterns(a, b)) > 0 {
+		return true
+	}
+	isGlob := func(s string) bool {
+		return strings.ContainsAny(s, "*?[")
+	}
+	// Two globs without literal subset containment may still share actors (e.g. "team-*" and "*-lead").
+	for _, pa := range a {
+		for _, pb := range b {
+			if isGlob(pa) && isGlob(pb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// globsMayOverlap reports conservatively whether two path_rule globs can match
+// a common file path (for static PolicyWarnings in doctor — #230).
+func globsMayOverlap(g1, g2 string) bool {
+	p1 := cleanGlobPattern(g1)
+	p2 := cleanGlobPattern(g2)
+	if p1 == "" || p2 == "" {
+		return false
+	}
+	if p1 == p2 || p1 == "**" || p2 == "**" {
+		return true
+	}
+	// Direct prefix/sample containment check.
+	sample := func(g string) string {
+		s := strings.ReplaceAll(g, "**", "sub/file.md")
+		s = strings.ReplaceAll(s, "*", "x")
+		s = strings.ReplaceAll(s, "?", "x")
+		return cleanRelPath(s)
+	}
+	if matchGlob(p1, sample(p2)) || matchGlob(p2, sample(p1)) {
+		return true
+	}
+	// Prefix directory check for "**" patterns (e.g. "roles/**" vs "roles/pm/*.md").
+	if strings.HasSuffix(p1, "/**") {
+		pref := strings.TrimSuffix(p1, "/**")
+		if p2 == pref || strings.HasPrefix(p2, pref+"/") {
+			return true
+		}
+	}
+	if strings.HasSuffix(p2, "/**") {
+		pref := strings.TrimSuffix(p2, "/**")
+		if p1 == pref || strings.HasPrefix(p1, pref+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// PolicyWarnings inspects p for common misconfigurations that silently drop
+// allow_actors or allow_declared_reasons (#230):
+//  1. allow_actors / allow_declared_reasons on a path_rule or risk_class without require_review: true.
+//  2. Overlapping review-requiring path_rules or a path_rule + its risk_class whose
+//     allow_actors / allow_declared_reasons cancel another rule's non-empty list to empty.
+func PolicyWarnings(p GovernancePolicy) []string {
+	var warns []string
+	seen := make(map[string]bool)
+	addWarn := func(msg string) {
+		if !seen[msg] {
+			seen[msg] = true
+			warns = append(warns, msg)
+		}
+	}
+
+	for name, rc := range p.RiskClasses {
+		if !rc.RequireReview && (len(rc.AllowActors) > 0 || len(rc.AllowDeclaredReasons) > 0) {
+			addWarn(fmt.Sprintf("risk_class %q sets allow_actors/allow_declared_reasons without require_review: true (lists have no effect)", name))
+		}
+	}
+
+	for i, pr := range p.PathRules {
+		if !pr.RequireReview && (len(pr.AllowActors) > 0 || len(pr.AllowDeclaredReasons) > 0) {
+			addWarn(fmt.Sprintf("path_rule %q sets allow_actors/allow_declared_reasons without require_review: true (lists are ignored; set require_review: true on the rule or move the lists to the review-requiring risk_class)", pr.Glob))
+		}
+		if pr.RequireReview && pr.RiskClass != "" {
+			if rc, ok := p.RiskClasses[pr.RiskClass]; ok && rc.RequireReview {
+				if (len(pr.AllowActors) > 0 || len(rc.AllowActors) > 0) && !actorPatternListsCanOverlap(pr.AllowActors, rc.AllowActors) {
+					addWarn(fmt.Sprintf("path_rule %q and risk_class %q both set require_review: true with incompatible allow_actors (%v vs %v), cancelling allow_actors to empty", pr.Glob, pr.RiskClass, pr.AllowActors, rc.AllowActors))
+				}
+				if (len(pr.AllowDeclaredReasons) > 0 || len(rc.AllowDeclaredReasons) > 0) && len(intersectStringListsFold(pr.AllowDeclaredReasons, rc.AllowDeclaredReasons)) == 0 {
+					addWarn(fmt.Sprintf("path_rule %q and risk_class %q both set require_review: true with incompatible allow_declared_reasons (%v vs %v), cancelling allow_declared_reasons to empty", pr.Glob, pr.RiskClass, pr.AllowDeclaredReasons, rc.AllowDeclaredReasons))
+				}
+			}
+		}
+		if !pr.RequireReview {
+			continue
+		}
+		for j := i + 1; j < len(p.PathRules); j++ {
+			pr2 := p.PathRules[j]
+			if !pr2.RequireReview || !globsMayOverlap(pr.Glob, pr2.Glob) {
+				continue
+			}
+			if (len(pr.AllowActors) > 0 || len(pr2.AllowActors) > 0) && !actorPatternListsCanOverlap(pr.AllowActors, pr2.AllowActors) {
+				addWarn(fmt.Sprintf("overlapping require_review path_rules %q and %q have incompatible allow_actors (%v vs %v), cancelling allow_actors to empty on paths matching both", pr.Glob, pr2.Glob, pr.AllowActors, pr2.AllowActors))
+			}
+			if (len(pr.AllowDeclaredReasons) > 0 || len(pr2.AllowDeclaredReasons) > 0) && len(intersectStringListsFold(pr.AllowDeclaredReasons, pr2.AllowDeclaredReasons)) == 0 {
+				addWarn(fmt.Sprintf("overlapping require_review path_rules %q and %q have incompatible allow_declared_reasons (%v vs %v), cancelling allow_declared_reasons to empty on paths matching both", pr.Glob, pr2.Glob, pr.AllowDeclaredReasons, pr2.AllowDeclaredReasons))
+			}
+		}
+	}
+	return warns
 }
 
 func intersectStringListsFold(a, b []string) []string {
@@ -426,14 +621,27 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 
 	merged := EffectiveRule{}
 	hasReviewGate := false
-	applyReviewGate := func(actors, reasons []string) {
+	type reviewGateSource struct {
+		label   string
+		actors  []string
+		reasons []string
+	}
+	var reviewSources []reviewGateSource
+	applyReviewGate := func(label string, actors, reasons []string) {
+		setCopy := append([]string(nil), actors...)
+		reviewSources = append(reviewSources, reviewGateSource{
+			label:   label,
+			actors:  setCopy,
+			reasons: append([]string(nil), reasons...),
+		})
+		merged.AllowActorSets = append(merged.AllowActorSets, setCopy)
 		if !hasReviewGate {
 			hasReviewGate = true
 			merged.RequireReview = true
 			merged.AllowActors = append([]string(nil), actors...)
 			merged.AllowDeclaredReasons = append([]string(nil), reasons...)
 		} else {
-			merged.AllowActors = intersectStringListsFold(merged.AllowActors, actors)
+			merged.AllowActors = intersectActorPatterns(merged.AllowActors, actors)
 			merged.AllowDeclaredReasons = intersectStringListsFold(merged.AllowDeclaredReasons, reasons)
 		}
 	}
@@ -461,7 +669,7 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 			protected = true
 		}
 		if pr.RequireReview {
-			applyReviewGate(pr.AllowActors, pr.AllowDeclaredReasons)
+			applyReviewGate(fmt.Sprintf("path_rule %q", pr.Glob), pr.AllowActors, pr.AllowDeclaredReasons)
 		}
 		applyCap(pr.MaxDiffLines, pr.MaxAddedLines, pr.MaxRemovedLines)
 		if pr.RiskClass != "" {
@@ -510,7 +718,7 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 		// Merge component-wise (strictest value on every dimension).
 		merged.HumanOnly = merged.HumanOnly || rule.HumanOnly
 		if rule.RequireReview {
-			applyReviewGate(rule.AllowActors, rule.AllowDeclaredReasons)
+			applyReviewGate(fmt.Sprintf("risk_class %q", cname), rule.AllowActors, rule.AllowDeclaredReasons)
 		}
 		applyCap(rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines)
 
@@ -528,15 +736,35 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 	if merged.MaxRemovedLines == 0 && p.MaxRemovedLinesDefault > 0 {
 		merged.MaxRemovedLines = p.MaxRemovedLinesDefault
 	}
-	merged.RiskClass = primaryClass
-	// #103: On guardian roots, file deletions are hard-blocked as human-only in
-	// code unless the policy file explicitly sets allow_guardian_delete: true.
-	if guardianRoot && ck == "delete" && !p.AllowGuardianDelete {
-		merged.HumanOnly = true
-		if merged.RiskClass == "" {
-			merged.RiskClass = "delete"
+	// #230: Record cancellation diagnostics when one matched review-requiring
+	// rule had a non-empty allow list that another matched rule cancelled out.
+	if len(reviewSources) > 1 {
+		var hadActors, hadReasons []string
+		var emptyActors, emptyReasons []string
+		for _, src := range reviewSources {
+			if len(src.actors) > 0 {
+				hadActors = append(hadActors, src.label)
+			} else {
+				emptyActors = append(emptyActors, src.label)
+			}
+			if len(src.reasons) > 0 {
+				hadReasons = append(hadReasons, src.label)
+			} else {
+				emptyReasons = append(emptyReasons, src.label)
+			}
+		}
+		if len(hadActors) > 0 && len(emptyActors) > 0 {
+			merged.CancellationNotes = append(merged.CancellationNotes,
+				fmt.Sprintf("allow_actors from %s cancelled to empty by %s (which sets require_review without allow_actors)",
+					strings.Join(hadActors, ", "), strings.Join(emptyActors, ", ")))
+		}
+		if len(hadReasons) > 0 && len(emptyReasons) > 0 {
+			merged.CancellationNotes = append(merged.CancellationNotes,
+				fmt.Sprintf("allow_declared_reasons from %s cancelled to empty by %s (which sets require_review without allow_declared_reasons)",
+					strings.Join(hadReasons, ", "), strings.Join(emptyReasons, ", ")))
 		}
 	}
+	merged.RiskClass = primaryClass
 	return merged, nil
 }
 

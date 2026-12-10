@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
@@ -69,11 +70,19 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		}
 		defer func() { _ = unlock() }()
 
-		// #31: Refresh this proposal from Markdown under the lock so approve/reject
-		// never acts on a stale local DB revision when disk has a newer SUPERSEDE.
+		// #31 + #226 + #228: Refresh this proposal from Markdown under the lock so
+		// approve/reject never acts on a stale local DB revision, and ALWAYS check
+		// store availability/marker health BEFORE mutating local SQLite rows even
+		// when SkipSync is set.
 		if !req.SkipSync {
 			if err := e.syncSingleProposalFromDisk(ctx, req.ProposalID); err != nil {
 				return memory.ResolveResponse{}, fmt.Errorf("sync proposal %q from markdown: %w", req.ProposalID, err)
+			}
+		} else if _, propDir, _, enabled, serr := e.resolveProposalStoreDirs(""); serr != nil {
+			return memory.ResolveResponse{}, serr
+		} else if enabled {
+			if aerr := e.checkProposalStoreAvailable(ctx, propDir); aerr != nil {
+				return memory.ResolveResponse{}, aerr
 			}
 		}
 
@@ -273,15 +282,18 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		return memory.ResolveResponse{}, oerr
 	}
 
-	// #210: Acquire cross-machine per-target atomic lock before reading/writing
-	// the target file so concurrent writes/applies/reverts on different machines
-	// cannot both pass the base_sha check.
-	if !req.DryRun && req.ApplyWrite {
-		unlockTarget, lerr := e.acquireCrossMachineTargetLock(ctx, root.RootID, relPath, actor)
+	// #210 & #228: Acquire per-target atomic lock before reading/writing the
+	// target file (including auto roots where approve writes without explicit
+	// ApplyWrite) so concurrent writes/applies/reverts cannot race past base_sha.
+	willWrite := req.ApplyWrite || root.PromotionPolicy == "auto"
+	var targetLock *fsutil.DirLock
+	if !req.DryRun && willWrite {
+		var lerr error
+		targetLock, lerr = e.acquireCrossMachineTargetLockHandle(ctx, root.RootID, relPath, actor)
 		if lerr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire target write lock: %v", memory.ErrConflict, lerr)
 		}
-		defer func() { _ = unlockTarget() }()
+		defer func() { _ = targetLock.Unlock() }()
 	}
 
 	// P0-a + symlink defense + #97a: Hard-refuse writes to any path excluded by
@@ -314,9 +326,12 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 
 	rawPatch, hasPatch := stringField(prop.Payload, "patch")
 	hasPatch = hasPatch && strings.TrimSpace(rawPatch) != ""
+	contentB64, hasContentB64 := stringField(prop.Payload, "content_b64")
+	contentB64 = strings.TrimSpace(contentB64)
+	hasContentB64 = hasContentB64 && contentB64 != ""
 	actualPatchSHA := ""
-	if hasPatch {
-		actualPatchSHA = canonicalPatchSHA(rawPatch)
+	if hasPatch || hasContentB64 {
+		actualPatchSHA = canonicalProposalPatchSHA(rawPatch, contentB64)
 	}
 	var pd *ParsedDiff
 	effectiveKind := strings.ToLower(strings.TrimSpace(prop.ChangeKind))
@@ -374,27 +389,13 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 	// compare approver against EVERY author of the proposal (created_by, revised_by,
 	// authors_json), and refuse empty or adapter-default authors.
 	if root.PromotionPolicy == "guardian" && !isHuman {
+		// #233 (Decision 9): Default/unattributed proposals can be approved by
+		// maintenance like any other proposal; keep anti-self-approval on recorded
+		// proposals authored/revised by the resolver itself.
 		authors := collectProposalAuthors(prop)
-		if len(authors) == 0 {
-			if !req.DryRun {
-				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_unattributed", "proposal", prop.ProposalID, actor,
-					map[string]any{"target_ref": prop.TargetRef},
-					map[string]any{"reason": "empty author on guardian root"},
-				)
-			}
-			return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has no attributed author (hand-written or legacy); explicit approval by a configured governance.human_actors identity is required on guardian root %q",
-				memory.ErrForbidden, prop.ProposalID, root.RootID)
-		}
 		for _, auth := range authors {
 			if isAdapterDefaultActor(auth) {
-				if !req.DryRun {
-					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_unattributed", "proposal", prop.ProposalID, actor,
-						map[string]any{"author": auth, "target_ref": prop.TargetRef},
-						map[string]any{"reason": "adapter default author on guardian root"},
-					)
-				}
-				return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q has unattributed adapter-default author %q; explicit approval by a configured governance.human_actors identity is required on guardian root %q (workers should pass an explicit --actor or run sidera mcp --actor <worker-name>)",
-					memory.ErrForbidden, prop.ProposalID, auth, root.RootID)
+				continue
 			}
 			if strings.EqualFold(auth, actor) || (!e.isHumanActor(auth) && isGuardianActor(auth)) {
 				if !req.DryRun {
@@ -416,9 +417,11 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		reconcileMirror, mirrorBlockedReason, mirrorBlockedPath = e.evaluateSnapshotMirror(prop, actualPatchSHA, pd, effectiveKind, existed, curSHA)
 	}
 
+	var advisoryNotes []string
 	// On guardian roots (or any root declaring a policy_file), enforce
-	// declarative path_rules on BOTH lexical and symlink-resolved rel paths
-	// (default-deny on guardian roots, P0-b), protected/human_only guard, lint, and base_sha.
+	// declarative path_rules on BOTH lexical and symlink-resolved rel paths,
+	// protected/human_only guard, and base_sha. Size caps and content checks
+	// are advisory notes (#219, Decision 9) and never refuse approve.
 	if root.PromotionPolicy == "guardian" || root.PolicyFile != "" {
 		pol, perr := LoadPolicy(root.AbsPath, root.PolicyFile)
 		if perr != nil {
@@ -499,9 +502,9 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 				}
 				lintPD = &cp
 			}
-			if issues := LintPatchWithLimits(lintPD, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
-				return memory.ResolveResponse{}, fmt.Errorf("%w: policy lint_failed: %s", memory.ErrForbidden, strings.Join(issues, "; "))
-			}
+			// #219 (Decision 9): Caps and content checks emit advisory notes
+			// for the maintenance session instead of refusing approval.
+			advisoryNotes = LintPatchWithLimits(lintPD, rawPatch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines)
 		}
 	}
 
@@ -650,7 +653,45 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 	var isDelete bool
 	var fuzzyApplied bool
 
-	if pd != nil {
+	if pd != nil && pd.IsDelete {
+		if utf8.Valid(curBytes) {
+			nb, del, fuzzy, aerr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA)
+			if aerr != nil {
+				if errors.Is(aerr, ErrNeedsRebase) {
+					return memory.ResolveResponse{}, fmt.Errorf("%w: %w", memory.ErrConflict, aerr)
+				}
+				return memory.ResolveResponse{}, aerr
+			}
+			newBytes = nb
+			isDelete = del
+			fuzzyApplied = fuzzy
+		} else {
+			if !existed {
+				return memory.ResolveResponse{}, fmt.Errorf("%w: target file %q does not exist", memory.ErrConflict, relPath)
+			}
+			if prop.BaseSHA != "" && !strings.EqualFold(strings.TrimSpace(prop.BaseSHA), curSHA) {
+				return memory.ResolveResponse{}, fmt.Errorf("%w: %w: target file %q diverged from base_sha", memory.ErrConflict, ErrNeedsRebase, relPath)
+			}
+			isDelete = true
+		}
+	} else if hasContentB64 {
+		// #218: Exact-byte payload (non-UTF-8 or mixed-EOL normalization) requires
+		// exact base_sha match (never fuzzy-merged) and writes exact decoded bytes.
+		if existed && strings.TrimSpace(prop.BaseSHA) != "" && !strings.EqualFold(strings.TrimSpace(prop.BaseSHA), curSHA) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: %w: exact-byte proposal cannot be fuzzy-applied when target %q diverged from base_sha", memory.ErrConflict, ErrNeedsRebase, relPath)
+		}
+		if !existed && strings.TrimSpace(prop.BaseSHA) != "" {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: %w: target file %q was deleted since proposal base_sha", memory.ErrConflict, ErrNeedsRebase, relPath)
+		}
+		if existed && strings.TrimSpace(prop.BaseSHA) == "" && pd != nil && pd.IsAdd {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: %w: target file %q already exists", memory.ErrConflict, ErrNeedsRebase, relPath)
+		}
+		dec, derr := base64.StdEncoding.DecodeString(contentB64)
+		if derr != nil {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: invalid base64 content_b64 in proposal payload: %v", memory.ErrInvalidInput, derr)
+		}
+		newBytes = dec
+	} else if pd != nil {
 		nb, del, fuzzy, aerr := ApplyUnifiedDiff(curBytes, existed, pd, prop.BaseSHA)
 		if aerr != nil {
 			if errors.Is(aerr, ErrNeedsRebase) {
@@ -701,7 +742,10 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}
 		if liveApplyBlocked {
 			dryMeta["live_apply_blocked"] = true
-			dryMeta["note"] = "all policy, pin, lint, and diff checks passed, but lifecycle.guardian_live_apply is false; enable it in memory.yaml or apply as a configured governance.human_actors identity to write"
+			dryMeta["note"] = "all policy, pin, and diff checks passed, but lifecycle.guardian_live_apply is false; enable it in memory.yaml or apply as a configured governance.human_actors identity to write"
+		}
+		if len(advisoryNotes) > 0 {
+			dryMeta["advisory_notes"] = advisoryNotes
 		}
 		return memory.ResolveResponse{
 			Status:      "dry_run",
@@ -732,7 +776,7 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 		}
 	}
 
-	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, defaultActor(actor), isHuman, req.AllowProtected)
+	snapID, err := e.applyPatchWithSnapshot(ctx, root, prop, relPath, confined, curBytes, existed, newBytes, isDelete, defaultActor(actor), isHuman, req.AllowProtected, targetLock)
 	if err != nil {
 		if errors.Is(err, ErrMarkdownWriteBack) {
 			updated, _ := e.getProposalByID(ctx, prop.ProposalID)
@@ -754,17 +798,21 @@ func (e *CoreEngine) resolvePromoteOrPatch(
 	}
 
 	updated, _ := e.getProposalByID(ctx, prop.ProposalID)
+	resMeta := map[string]any{
+		"fuzzy_applied": fuzzyApplied,
+		"base_sha":      prop.BaseSHA,
+		"current_sha":   curSHA,
+	}
+	if len(advisoryNotes) > 0 {
+		resMeta["advisory_notes"] = advisoryNotes
+	}
 	return memory.ResolveResponse{
 		Status:      "applied",
 		Proposal:    &updated,
 		WrittenPath: confined,
 		SnapshotID:  snapID,
 		AffectedIDs: prop.EvidenceIDs,
-		Meta: e.attachConfigMeta(map[string]any{
-			"fuzzy_applied": fuzzyApplied,
-			"base_sha":      prop.BaseSHA,
-			"current_sha":   curSHA,
-		}),
+		Meta:        e.attachConfigMeta(resMeta),
 	}, nil
 }
 
@@ -785,13 +833,15 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 	actor string,
 	isHuman bool,
 	allowProtected bool,
+	targetLock *fsutil.DirLock,
 ) (string, error) {
 	if isTerminalProposalStatus(prop.Status) {
 		return "", fmt.Errorf("%w: refusing to apply proposal %q already in terminal status %q", memory.ErrConflict, prop.ProposalID, prop.Status)
 	}
 	relPath = cleanRelPath(relPath)
 
-	nowStr := e.nowRFC3339()
+	nowStr := e.nowRFC3339Nano()
+	opID := e.newID("op")
 	snapID := e.newID("snap")
 	if preBytes == nil {
 		preBytes = []byte{}
@@ -814,13 +864,16 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 
 	propPatchSHA := strings.TrimSpace(prop.PatchSHA)
 	var propPD *ParsedDiff
+	propContentB64, _ := stringField(prop.Payload, "content_b64")
 	if rawPatch, ok := stringField(prop.Payload, "patch"); ok && strings.TrimSpace(rawPatch) != "" {
 		if propPatchSHA == "" {
-			propPatchSHA = canonicalPatchSHA(rawPatch)
+			propPatchSHA = canonicalProposalPatchSHA(rawPatch, propContentB64)
 		}
 		if parsed, perr := ParseUnifiedDiff(rawPatch); perr == nil {
 			propPD = parsed
 		}
+	} else if strings.TrimSpace(propContentB64) != "" && propPatchSHA == "" {
+		propPatchSHA = canonicalProposalPatchSHA("", propContentB64)
 	}
 
 	// 1. Write immutable pre-apply snapshot mirror first (O_EXCL; keyed by proposal_id + patch_rev).
@@ -890,8 +943,15 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		}
 	}
 
-	// TOCTOU symlink + exclusion + base-state re-check right before writing/deleting disk,
-	// shared identically with direct apply (#33, Arch P1 #1).
+	// Verify target lock ownership (#220 pt 4) and TOCTOU symlink + exclusion +
+	// base-state re-check right before writing/deleting disk, shared identically
+	// with direct apply (#33, Arch P1 #1).
+	if oerr := targetLock.VerifyOwnership(); oerr != nil {
+		if mirrorPath != "" {
+			_ = os.Remove(mirrorPath)
+		}
+		return "", fmt.Errorf("%w: %v", memory.ErrConflict, oerr)
+	}
 	blockPolicy := !isHuman || !allowProtected
 	if verr := e.revalidateTargetBeforeMutation(root, relPath, confined, existed, preSHA, blockPolicy, root.PromotionPolicy == "guardian"); verr != nil {
 		if mirrorPath != "" {
@@ -955,6 +1015,8 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		AppliedBy:  actor,
 	}
 	boundPayload := withAppliedBinding(prop.Payload, binding)
+	boundPayload["applied_at"] = nowStr
+	boundPayload["op_id"] = opID
 	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', snapshot_id = ?, payload_json = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
@@ -1527,6 +1589,8 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 
 		// Sync Markdown proposal store first so reverting after a DB rebuild still
 		// finds the proposal row and repairs any lagging write-backs (#106).
+		// #226 + #228: Always validate store availability & marker identity BEFORE
+		// mutating disk or SQLite, even when SkipSync is set.
 		if !req.SkipSync {
 			rep, serr := e.syncProposalsFromMarkdown(ctx, "")
 			if serr != nil {
@@ -1534,6 +1598,13 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			}
 			if len(rep.NeedsWriteBack) > 0 {
 				_, _ = e.retryPendingWriteBacks(ctx, rep.NeedsWriteBack)
+			}
+		}
+		if _, propDir, _, enabled, serr := e.resolveProposalStoreDirs(""); serr != nil {
+			return memory.ResolveResponse{}, serr
+		} else if enabled {
+			if aerr := e.checkProposalStoreAvailable(ctx, propDir); aerr != nil {
+				return memory.ResolveResponse{}, aerr
 			}
 		}
 
@@ -1576,15 +1647,16 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, oerr
 	}
 
-	// #210: Acquire cross-machine per-target atomic lock before reading/writing
-	// the target file so concurrent writes/applies/reverts on different machines
-	// cannot race past the post_sha check.
+	// #210 & #220: Acquire per-target atomic lock before reading/writing the
+	// target file so concurrent writes/applies/reverts cannot race past post_sha.
+	var targetLock *fsutil.DirLock
 	if !req.DryRun {
-		unlockTarget, lerr := e.acquireCrossMachineTargetLock(ctx, root.RootID, relPath, actor)
+		var lerr error
+		targetLock, lerr = e.acquireCrossMachineTargetLockHandle(ctx, root.RootID, relPath, actor)
 		if lerr != nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire target revert lock: %v", memory.ErrConflict, lerr)
 		}
-		defer func() { _ = unlockTarget() }()
+		defer func() { _ = targetLock.Unlock() }()
 	}
 
 	// #100 & #97: Enforce actor & full policy gate on revert (path rules,
@@ -1602,43 +1674,24 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		}
 		isHuman = e.isHumanActor(actor)
 		if !isHuman {
-			if !e.isCurationAuthorized(actor) {
-				if !req.DryRun {
-					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
-						map[string]any{"target_ref": prop.TargetRef},
-						map[string]any{"reason": "non-guardian actor cannot revert on guardian root"},
-					)
-				}
-				return memory.ResolveResponse{}, fmt.Errorf("%w: non-human revert on guardian root %q requires a guardian/maintenance actor (refused actor %q)", memory.ErrForbidden, root.RootID, actor)
-			}
-			for _, auth := range collectProposalAuthors(prop) {
-				if strings.EqualFold(auth, actor) {
-					if !req.DryRun {
-						_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
-							map[string]any{"authors": collectProposalAuthors(prop), "target_ref": prop.TargetRef},
-							map[string]any{"reason": "proposal author cannot revert on guardian root"},
-						)
-					}
-					return memory.ResolveResponse{}, fmt.Errorf("%w: proposal author %q cannot revert proposal %q on guardian root %q", memory.ErrForbidden, actor, prop.ProposalID, root.RootID)
-				}
-			}
 			if !e.cfg.Lifecycle.GuardianLiveApply && !req.DryRun {
 				return memory.ResolveResponse{}, fmt.Errorf("%w: guardian_live_apply is disabled in config; ask the operator to enable lifecycle.guardian_live_apply: true or revert as a configured governance.human_actors identity", memory.ErrForbidden)
 			}
 			if req.Force {
 				return memory.ResolveResponse{}, fmt.Errorf("%w: --force on revert on guardian root %q requires a configured human_actors identity", memory.ErrForbidden, root.RootID)
 			}
-			// #100 + #151: Non-human guardian sessions may only revert proposals
-			// applied by a non-human actor (never human-applied changes or unattributed applies).
+			// #234 & #235 (Decision 9): Non-human sessions may revert any non-human
+			// applied change (including their own or unattributed applies), but
+			// NEVER a change applied by a human operator!
 			appliedBy := strings.TrimSpace(prop.AppliedBy)
-			if appliedBy == "" || e.isHumanActor(appliedBy) || strings.EqualFold(appliedBy, "human") || isAdapterDefaultActor(appliedBy) {
+			if e.isHumanActor(appliedBy) || strings.EqualFold(appliedBy, "human") {
 				if !req.DryRun {
 					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
 						map[string]any{"applied_by": appliedBy, "target_ref": prop.TargetRef},
-						map[string]any{"reason": "guardian cannot revert human-applied or unattributed proposal"},
+						map[string]any{"reason": "non-human actor cannot revert human-applied proposal"},
 					)
 				}
-				return memory.ResolveResponse{}, fmt.Errorf("%w: non-human actor %q may only revert proposals applied by a non-human guardian session (applied_by=%q)", memory.ErrForbidden, actor, appliedBy)
+				return memory.ResolveResponse{}, fmt.Errorf("%w: non-human actor %q cannot revert proposal %q applied by human operator %q", memory.ErrForbidden, actor, prop.ProposalID, appliedBy)
 			}
 		}
 	case "human_review":
@@ -1671,8 +1724,12 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 	}
 
-	// #100: On guardian roots, non-human revert runs full policy evaluation
-	// (default-deny, path_rules, protected/human_only).
+	// #100, #234, #235: On guardian roots, non-human revert evaluates the full
+	// policy (deny, protected/human_only, require_review + allow_actors +
+	// allow_declared_reasons). Maintenance actors may revert on open and
+	// require_review paths; workers may revert wherever their write would apply
+	// directly (open paths, or require_review paths matching allow_actors or an
+	// accepted declared_reason).
 	if root.PromotionPolicy == "guardian" && !isHuman {
 		pol, perr := LoadPolicy(root.AbsPath, root.PolicyFile)
 		if perr != nil {
@@ -1686,10 +1743,26 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			if !req.DryRun {
 				_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_protected", "proposal", prop.ProposalID, actor,
 					map[string]any{"target_ref": prop.TargetRef, "op": "revert"},
-					map[string]any{"reason": "protected/human_only path cannot be reverted by guardian"},
+					map[string]any{"reason": "protected/human_only path cannot be reverted by non-human"},
 				)
 			}
-			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing guardian revert on Tier 2 protected/human_only path %q: human operator required", memory.ErrForbidden, relPath)
+			return memory.ResolveResponse{}, fmt.Errorf("%w: refusing non-human revert on Tier 2 protected/human_only path %q: human operator required", memory.ErrForbidden, relPath)
+		}
+		if rule.RequireReview && !e.isCurationAuthorized(actor) {
+			declReason := strings.ToLower(strings.TrimSpace(req.DeclaredReason))
+			if declReason != "" && !isValidDeclaredReason(declReason) {
+				return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported declared_reason %q (expected human_approved or high_confidence)", memory.ErrInvalidInput, req.DeclaredReason)
+			}
+			permitted := rule.AllowsActor(actor) || (declReason != "" && rule.AllowsDeclaredReason(declReason))
+			if !permitted {
+				if !req.DryRun {
+					_ = e.logAudit(ctx, e.handles.RW, "proposal.blocked_revert", "proposal", prop.ProposalID, actor,
+						map[string]any{"target_ref": prop.TargetRef, "op": "revert"},
+						map[string]any{"reason": "path requires review; worker revert not permitted"},
+					)
+				}
+				return memory.ResolveResponse{}, fmt.Errorf("%w: worker %q cannot revert review-gated path %q without allow_actors or an accepted declared_reason", memory.ErrForbidden, actor, relPath)
+			}
 		}
 	} else if hasSymlink && root.PolicyFile != "" {
 		if pol, perr := LoadPolicy(root.AbsPath, root.PolicyFile); perr == nil {
@@ -1745,7 +1818,8 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	}
 
 	auditActor := defaultActor(actor)
-	nowStr := e.nowRFC3339()
+	nowStr := e.nowRFC3339Nano()
+	opID := e.newID("op")
 	preRevSnapID := e.newID("snap_prerev")
 	if _, merr := e.writePreRevertSnapshotMirror(fileSnapshotDisk{
 		SnapshotID:    preRevSnapID,
@@ -1759,6 +1833,11 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		CreatedAt:     nowStr,
 	}); merr != nil {
 		return memory.ResolveResponse{}, fmt.Errorf("write pre-revert safety snapshot mirror: %w", merr)
+	}
+
+	// #220 pt 4: Confirm target lock ownership right before mutating disk.
+	if oerr := targetLock.VerifyOwnership(); oerr != nil {
+		return memory.ResolveResponse{}, fmt.Errorf("%w: %v", memory.ErrConflict, oerr)
 	}
 
 	rollbackRevertDisk := func() {
@@ -1803,10 +1882,16 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, fmt.Errorf("insert pre-revert snapshot: %w", err)
 	}
 
+	revPayload := make(map[string]any, len(prop.Payload)+2)
+	for k, v := range prop.Payload {
+		revPayload[k] = v
+	}
+	revPayload["reverted_at"] = nowStr
+	revPayload["op_id"] = opID
 	res, err := tx.ExecContext(ctx, `
-		UPDATE proposals SET status = 'reverted', resolved_at = ?, resolved_by = ?, resolution_note = ?
+		UPDATE proposals SET status = 'reverted', payload_json = ?, resolved_at = ?, resolved_by = ?, resolution_note = ?
 		WHERE proposal_id = ?`,
-		nowStr, auditActor, req.Reason, req.ProposalID,
+		marshalJSONString(revPayload, "{}"), nowStr, auditActor, req.Reason, req.ProposalID,
 	)
 	if err != nil {
 		rollbackRevertDisk()
@@ -2202,7 +2287,8 @@ func stringField(m map[string]any, key string) (string, bool) {
 // reconcileAppliedFromMirror finishes committing a proposal whose target file
 // already matches an existing pre-apply snapshot mirror's post_sha (#56).
 func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory.Proposal, mirror fileSnapshotDisk, actor string) error {
-	nowStr := e.nowRFC3339()
+	nowStr := e.nowRFC3339Nano()
+	opID := e.newID("op")
 	preBytes, derr := decodeAndVerifySnapshotMirror(mirror)
 	if derr != nil {
 		return fmt.Errorf("%w: refusing to reconcile proposal %q from corrupt snapshot mirror: %v", memory.ErrConflict, prop.ProposalID, derr)
@@ -2238,6 +2324,8 @@ func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory
 		AppliedBy:  actor,
 	}
 	boundPayload := withAppliedBinding(prop.Payload, binding)
+	boundPayload["applied_at"] = nowStr
+	boundPayload["op_id"] = opID
 	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', snapshot_id = ?, payload_json = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,

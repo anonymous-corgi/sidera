@@ -312,16 +312,16 @@ func TestSectionD120_121_119_FeedbackDedupeAutoClearDecaySingleCJKAndTelemetryDr
 		}
 	}
 
-	// #120: clear_misleading requires curation auth and clears the penalty!
+	// #120 + #237 (Decision 9): clear_misleading refuses default actor "cli" and succeeds for named actors.
 	if _, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode:  "feedback",
-		Actor: "worker-spam",
+		Actor: "cli",
 		Feedback: &memory.TargetFeedbackInput{
 			TargetKey: "ws:go-mutex.md",
 			Signal:    "clear_misleading",
 		},
 	}); err == nil {
-		t.Fatalf("#120: worker should not be allowed to clear_misleading")
+		t.Fatalf("#237: default actor 'cli' should not be allowed to clear_misleading")
 	}
 	cleared, err := eng.Reflect(ctx, memory.ReflectRequest{
 		Mode:  "feedback",

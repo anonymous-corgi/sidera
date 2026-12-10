@@ -765,98 +765,415 @@ func luhnValid(digits string) bool {
 	return sum%10 == 0
 }
 
-// GenerateUnifiedDiff constructs a canonical single-file unified diff that
+// hasBareCR reports whether b contains any '\r' byte not immediately followed by '\n'.
+func hasBareCR(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\r' && (i+1 >= len(b) || b[i+1] != '\n') {
+			return true
+		}
+	}
+	return false
+}
+
+// countEOLs counts CRLF ("\r\n") and bare LF ("\n" not preceded by '\r') occurrences.
+func countEOLs(b []byte) (crlf, lfOnly int) {
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\n' {
+			if i > 0 && b[i-1] == '\r' {
+				crlf++
+			} else {
+				lfOnly++
+			}
+		}
+	}
+	return crlf, lfOnly
+}
+
+func hasCRLF(b []byte) bool {
+	crlf, _ := countEOLs(b)
+	return crlf > 0
+}
+
+func hasMixedEOL(b []byte) bool {
+	crlf, lfOnly := countEOLs(b)
+	return crlf > 0 && lfOnly > 0
+}
+
+func isUniformEOL(b []byte) bool {
+	return !hasBareCR(b) && !hasMixedEOL(b)
+}
+
+func eolLabel(eol string) string {
+	if eol == "\r\n" {
+		return "CRLF"
+	}
+	return "LF"
+}
+
+type diffAtom struct {
+	text  string
+	hasNL bool
+	eol   string // only populated in EOL-aware diff mode
+}
+
+type diffEditOp struct {
+	op     byte // ' ', '-', '+'
+	oldIdx int
+	newIdx int
+}
+
+func splitDiffAtoms(s string) []diffAtom {
+	if s == "" {
+		return nil
+	}
+	hasFinalNL := strings.HasSuffix(s, "\n")
+	trimmed := strings.TrimSuffix(s, "\n")
+	parts := strings.Split(trimmed, "\n")
+	atoms := make([]diffAtom, len(parts))
+	for i, p := range parts {
+		atoms[i] = diffAtom{
+			text:  p,
+			hasNL: i < len(parts)-1 || hasFinalNL,
+		}
+	}
+	return atoms
+}
+
+func splitDiffAtomsWithEOL(b []byte) []diffAtom {
+	lines := splitDocLines(b)
+	if len(lines) == 0 {
+		return nil
+	}
+	atoms := make([]diffAtom, len(lines))
+	for i, dl := range lines {
+		atoms[i] = diffAtom{
+			text:  dl.text,
+			hasNL: dl.eol != "",
+			eol:   dl.eol,
+		}
+	}
+	return atoms
+}
+
+// myersDiffAtoms computes a minimal line edit script between a and b using the
+// Myers O(ND) algorithm with a bounded edit-distance cap so huge rewrites stay
+// fast and memory-bounded (#218).
+func myersDiffAtoms(a, b []diffAtom) []diffEditOp {
+	n, m := len(a), len(b)
+	pref := 0
+	for pref < n && pref < m && a[pref] == b[pref] {
+		pref++
+	}
+	suff := 0
+	for suff < n-pref && suff < m-pref && a[n-1-suff] == b[m-1-suff] {
+		suff++
+	}
+
+	midA := a[pref : n-suff]
+	midB := b[pref : m-suff]
+	mn, mm := len(midA), len(midB)
+
+	ops := make([]diffEditOp, 0, n+m)
+	for i := 0; i < pref; i++ {
+		ops = append(ops, diffEditOp{op: ' ', oldIdx: i, newIdx: i})
+	}
+
+	var midOps []diffEditOp
+	switch {
+	case mn == 0 && mm == 0:
+		// Identical.
+	case mn == 0:
+		for j := 0; j < mm; j++ {
+			midOps = append(midOps, diffEditOp{op: '+', oldIdx: -1, newIdx: pref + j})
+		}
+	case mm == 0:
+		for i := 0; i < mn; i++ {
+			midOps = append(midOps, diffEditOp{op: '-', oldIdx: pref + i, newIdx: -1})
+		}
+	default:
+		const maxEditDist = 2048
+		limit := mn + mm
+		if limit > maxEditDist {
+			limit = maxEditDist
+		}
+		offset := limit
+		v := make([]int, 2*limit+1)
+		// trace[d] stores the relevant slice of v BEFORE step d (diagonals [-(d-1), d-1]).
+		trace := make([][]int, 0, limit+1)
+		foundD := -1
+		for d := 0; d <= limit; d++ {
+			if d == 0 {
+				trace = append(trace, nil)
+			} else {
+				prevLen := 2*(d-1) + 1
+				snap := make([]int, prevLen)
+				copy(snap, v[offset-(d-1):offset+(d-1)+1])
+				trace = append(trace, snap)
+			}
+			for k := -d; k <= d; k += 2 {
+				var x int
+				if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+					x = v[offset+k+1]
+				} else {
+					x = v[offset+k-1] + 1
+				}
+				y := x - k
+				for x < mn && y < mm && midA[x] == midB[y] {
+					x++
+					y++
+				}
+				v[offset+k] = x
+				if x >= mn && y >= mm {
+					foundD = d
+					break
+				}
+			}
+			if foundD >= 0 {
+				break
+			}
+		}
+
+		if foundD < 0 {
+			// Exceeded maxEditDist: fall back to a clean single delete+insert block.
+			for i := 0; i < mn; i++ {
+				midOps = append(midOps, diffEditOp{op: '-', oldIdx: pref + i, newIdx: -1})
+			}
+			for j := 0; j < mm; j++ {
+				midOps = append(midOps, diffEditOp{op: '+', oldIdx: -1, newIdx: pref + j})
+			}
+		} else {
+			rev := make([]diffEditOp, 0, mn+mm)
+			x, y := mn, mm
+			for d := foundD; d > 0; d-- {
+				prevV := trace[d]
+				prevOff := d - 1
+				k := x - y
+				var prevK int
+				if k == -d || (k != d && prevV[k-1+prevOff] < prevV[k+1+prevOff]) {
+					prevK = k + 1
+				} else {
+					prevK = k - 1
+				}
+				prevX := prevV[prevK+prevOff]
+				prevY := prevX - prevK
+				for x > prevX && y > prevY {
+					rev = append(rev, diffEditOp{op: ' ', oldIdx: pref + x - 1, newIdx: pref + y - 1})
+					x--
+					y--
+				}
+				if x == prevX {
+					rev = append(rev, diffEditOp{op: '+', oldIdx: -1, newIdx: pref + y - 1})
+					y--
+				} else {
+					rev = append(rev, diffEditOp{op: '-', oldIdx: pref + x - 1, newIdx: -1})
+					x--
+				}
+			}
+			for x > 0 && y > 0 {
+				rev = append(rev, diffEditOp{op: ' ', oldIdx: pref + x - 1, newIdx: pref + y - 1})
+				x--
+				y--
+			}
+			// Reverse rev into forward order.
+			midOps = make([]diffEditOp, len(rev))
+			for i := range rev {
+				midOps[i] = rev[len(rev)-1-i]
+			}
+		}
+	}
+
+	// Canonicalize each contiguous change run so deletions precede additions.
+	for i := 0; i < len(midOps); {
+		if midOps[i].op == ' ' {
+			ops = append(ops, midOps[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(midOps) && midOps[j].op != ' ' {
+			j++
+		}
+		for k := i; k < j; k++ {
+			if midOps[k].op == '-' {
+				ops = append(ops, midOps[k])
+			}
+		}
+		for k := i; k < j; k++ {
+			if midOps[k].op == '+' {
+				ops = append(ops, midOps[k])
+			}
+		}
+		i = j
+	}
+
+	for i := 0; i < suff; i++ {
+		ops = append(ops, diffEditOp{op: ' ', oldIdx: n - suff + i, newIdx: m - suff + i})
+	}
+	return ops
+}
+
+func buildUnifiedDiffFromAtoms(clean string, oldAtoms, newAtoms []diffAtom) string {
+	ops := myersDiffAtoms(oldAtoms, newAtoms)
+	const ctxLines = 3
+
+	type opRange struct {
+		start int
+		end   int // inclusive
+	}
+	var ranges []opRange
+	for i, op := range ops {
+		if op.op == ' ' {
+			continue
+		}
+		s := max(0, i-ctxLines)
+		e := min(len(ops)-1, i+ctxLines)
+		if len(ranges) > 0 && s <= ranges[len(ranges)-1].end+1 {
+			if e > ranges[len(ranges)-1].end {
+				ranges[len(ranges)-1].end = e
+			}
+		} else {
+			ranges = append(ranges, opRange{start: s, end: e})
+		}
+	}
+	if len(ranges) == 0 {
+		return ""
+	}
+
+	// Precompute cumulative old/new line counts before each op index so zero-line
+	// hunk headers (@@ -N,0 +M,K @@ or @@ -N,K +M,0 @@) carry exact positions.
+	oldBefore := make([]int, len(ops)+1)
+	newBefore := make([]int, len(ops)+1)
+	for i, op := range ops {
+		oldBefore[i+1] = oldBefore[i]
+		newBefore[i+1] = newBefore[i]
+		if op.op == ' ' || op.op == '-' {
+			oldBefore[i+1]++
+		}
+		if op.op == ' ' || op.op == '+' {
+			newBefore[i+1]++
+		}
+	}
+
+	pd := &ParsedDiff{
+		OldPath: "a/" + clean,
+		NewPath: "b/" + clean,
+	}
+	for _, r := range ranges {
+		h := DiffHunk{}
+		firstOld := -1
+		firstNew := -1
+		lastOld := -1
+		lastNew := -1
+		for i := r.start; i <= r.end; i++ {
+			op := ops[i]
+			switch op.op {
+			case ' ':
+				if firstOld < 0 {
+					firstOld = op.oldIdx
+				}
+				if firstNew < 0 {
+					firstNew = op.newIdx
+				}
+				lastOld = op.oldIdx
+				lastNew = op.newIdx
+				h.OldCount++
+				h.NewCount++
+				h.Lines = append(h.Lines, DiffLine{Op: ' ', Text: oldAtoms[op.oldIdx].text})
+			case '-':
+				if firstOld < 0 {
+					firstOld = op.oldIdx
+				}
+				lastOld = op.oldIdx
+				h.OldCount++
+				h.Lines = append(h.Lines, DiffLine{Op: '-', Text: oldAtoms[op.oldIdx].text})
+			case '+':
+				if firstNew < 0 {
+					firstNew = op.newIdx
+				}
+				lastNew = op.newIdx
+				h.NewCount++
+				h.Lines = append(h.Lines, DiffLine{Op: '+', Text: newAtoms[op.newIdx].text})
+			}
+		}
+		if h.OldCount > 0 {
+			h.OldStart = firstOld + 1
+		} else {
+			h.OldStart = oldBefore[r.start]
+		}
+		if h.NewCount > 0 {
+			h.NewStart = firstNew + 1
+		} else {
+			h.NewStart = newBefore[r.start]
+		}
+		if lastOld == len(oldAtoms)-1 && len(oldAtoms) > 0 && !oldAtoms[lastOld].hasNL {
+			h.OldNoNewline = true
+		}
+		if lastNew == len(newAtoms)-1 && len(newAtoms) > 0 && !newAtoms[lastNew].hasNL {
+			h.NewNoNewline = true
+		}
+		pd.Hunks = append(pd.Hunks, h)
+	}
+	return FormatUnifiedDiff(pd)
+}
+
+// GenerateUnifiedDiff constructs a canonical single-file unified diff with
+// separate hunks (Myers O(ND) line diff over (line, hasNL) atoms) that
 // transforms oldBytes (when oldExisted is true) into newBytes and round-trips
-// losslessly through ParseUnifiedDiff + ApplyUnifiedDiff.
+// losslessly through ParseUnifiedDiff + ApplyUnifiedDiff (#218).
 func GenerateUnifiedDiff(relPath string, oldBytes, newBytes []byte, oldExisted bool) string {
 	clean := cleanRelPath(relPath)
 	oldText := strings.ReplaceAll(string(oldBytes), "\r\n", "\n")
 	newText := strings.ReplaceAll(string(newBytes), "\r\n", "\n")
 
-	splitExact := func(s string) ([]string, bool) {
-		if s == "" {
-			return nil, false
-		}
-		hasNL := strings.HasSuffix(s, "\n")
-		trimmed := strings.TrimSuffix(s, "\n")
-		return strings.Split(trimmed, "\n"), !hasNL
-	}
-
-	newLines, newNoNL := splitExact(newText)
-	var b strings.Builder
-
+	newAtoms := splitDiffAtoms(newText)
 	if !oldExisted {
+		var b strings.Builder
 		fmt.Fprintf(&b, "--- /dev/null\n+++ b/%s\n", clean)
-		fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(newLines))
-		for _, l := range newLines {
-			b.WriteString("+" + l + "\n")
+		if len(newAtoms) == 0 {
+			b.WriteString("@@ -0,0 +0,0 @@\n")
+			return b.String()
 		}
-		if newNoNL && len(newLines) > 0 {
+		fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(newAtoms))
+		for _, a := range newAtoms {
+			b.WriteString("+" + a.text + "\n")
+		}
+		if !newAtoms[len(newAtoms)-1].hasNL {
 			b.WriteString("\\ No newline at end of file\n")
 		}
 		return b.String()
 	}
 
-	oldLines, oldNoNL := splitExact(oldText)
-	// Trim common prefix and suffix to emit a minimal single hunk with up to 3 lines of context.
-	pref := 0
-	for pref < len(oldLines) && pref < len(newLines) && oldLines[pref] == newLines[pref] {
-		pref++
-	}
-	// If the only difference is adding or removing a trailing newline on the
-	// final line, keep that final line inside the changed region so the hunk
-	// emits -/+ lines with the corresponding `\ No newline at end of file` marker
-	// (Arch P2 #1).
-	if pref == len(oldLines) && pref == len(newLines) && oldNoNL != newNoNL && len(oldLines) > 0 {
-		pref--
-	}
-	oldEnd := len(oldLines)
-	newEnd := len(newLines)
-	for oldEnd > pref && newEnd > pref && oldLines[oldEnd-1] == newLines[newEnd-1] {
-		// If trailing newline status changed on the very last line, keep that last line inside the change region!
-		if oldEnd == len(oldLines) && newEnd == len(newLines) && oldNoNL != newNoNL {
-			break
-		}
-		oldEnd--
-		newEnd--
-	}
+	oldAtoms := splitDiffAtoms(oldText)
+	return buildUnifiedDiffFromAtoms(clean, oldAtoms, newAtoms)
+}
 
-	ctxStart := max(0, pref-3)
-	ctxOldEnd := min(len(oldLines), oldEnd+3)
-	ctxNewEnd := min(len(newLines), newEnd+3)
+// GenerateUnifiedDiffWithEOL constructs a unified diff treating per-line EOL
+// differences as changed lines so mixed-EOL normalization edits produce a valid
+// non-empty diff alongside exact-byte storage (#218).
+func GenerateUnifiedDiffWithEOL(relPath string, oldBytes, newBytes []byte) string {
+	clean := cleanRelPath(relPath)
+	return buildUnifiedDiffFromAtoms(clean, splitDiffAtomsWithEOL(oldBytes), splitDiffAtomsWithEOL(newBytes))
+}
 
-	oldCount := ctxOldEnd - ctxStart
-	newCount := ctxNewEnd - ctxStart
-	oldStart := ctxStart + 1
-	if oldCount == 0 {
-		oldStart = ctxStart
+// GenerateDeleteUnifiedDiff constructs a canonical single-file unified diff
+// deleting an existing file (`+++ /dev/null`) with all removed lines included
+// so removed_lines/diff_lines counts and ApplyUnifiedDiff match faithfully (#238).
+func GenerateDeleteUnifiedDiff(relPath string, oldBytes []byte) string {
+	clean := cleanRelPath(relPath)
+	oldText := strings.ReplaceAll(string(oldBytes), "\r\n", "\n")
+	var b strings.Builder
+	fmt.Fprintf(&b, "--- a/%s\n+++ /dev/null\n", clean)
+	if oldText == "" {
+		return b.String()
 	}
-	newStart := ctxStart + 1
-	if newCount == 0 {
-		newStart = ctxStart
+	hasNL := strings.HasSuffix(oldText, "\n")
+	trimmed := strings.TrimSuffix(oldText, "\n")
+	lines := strings.Split(trimmed, "\n")
+	fmt.Fprintf(&b, "@@ -1,%d +0,0 @@\n", len(lines))
+	for _, l := range lines {
+		b.WriteString("-" + l + "\n")
 	}
-
-	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", clean, clean)
-	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldStart, oldCount, newStart, newCount)
-	for i := ctxStart; i < pref; i++ {
-		b.WriteString(" " + oldLines[i] + "\n")
-	}
-	for i := pref; i < oldEnd; i++ {
-		b.WriteString("-" + oldLines[i] + "\n")
-	}
-	if oldNoNL && oldEnd == len(oldLines) && oldEnd > pref {
-		b.WriteString("\\ No newline at end of file\n")
-	}
-	for i := pref; i < newEnd; i++ {
-		b.WriteString("+" + newLines[i] + "\n")
-	}
-	if newNoNL && newEnd == len(newLines) && newEnd > pref {
-		b.WriteString("\\ No newline at end of file\n")
-	}
-	for i := oldEnd; i < ctxOldEnd; i++ {
-		b.WriteString(" " + oldLines[i] + "\n")
-	}
-	if oldNoNL && newNoNL && ctxOldEnd == len(oldLines) && oldEnd < ctxOldEnd {
+	if !hasNL && len(lines) > 0 {
 		b.WriteString("\\ No newline at end of file\n")
 	}
 	return b.String()

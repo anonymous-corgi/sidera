@@ -9,26 +9,28 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
 ## Core Philosophy
 
 1. **Blank-Slate Cold Start & Presaturate Litmus Test:** Sidera ships empty with zero hardcoded directory conventions. Bootstrap any workspace on Day 1 via `Discover(mode="presaturate")` using the exact same discovery pipeline that tracks organic growth months later.
-2. **Two Explicit Directory Categories:** Separates read-only `scan_roots` (where existing repos, notes, and docs live) from `write_roots` (where distilled skills, rules, and knowledge are allowed to be promoted).
+2. **Two Explicit Directory Categories:** Separates read-only `scan_roots` (where existing repos, notes, and docs live) from `write_roots` (where distilled skills, rules, and knowledge live).
 3. **Unified Atlas Over Everything:** Indexes **memories**, **host skills/rules/knowledge docs**, and **externally-managed task tables** (agent-created SQLite/CSV tables or n8n Data Tables) in one FTS5 + CJK `trigram` engine.
-4. **Federated External Tables (Path B) & Optional Markdown SoT:** Agents, skills, and n8n own their own tables; Sidera registers their metadata and access hints. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`) and pre-write snapshot mirrors (`snapshots/<id>--rev<N>.json`) on any synced volume, making `knowledge_targets` and `proposals` rebuildable from disk. **Recovery boundary:** L1 `memories` (including supersession history), `recall_logs`, `target_stats`, and `audit_events` live **only** in local `memory.db` and require regular SQLite backups (`VACUUM INTO` / `.backup`). (Hand-written proposal Markdown files must place section headings `## Problem` / `## Patch` / `## Discussion` and code fences at column 0 so unified diff context lines can never close a block or switch sections.)
-5. **Two Governance Modes for `Resolve`:**
-   - **Human operator** (`human_review` / `pr_only` / Tier 2 `protected` paths and deletes, verified against configured `governance.human_actors`)
-   - **Guardian background agent session** (`promotion_policy: guardian`, declarative default-deny `policy_file`, `examples/prompts/maintenance-session.md`, unified diff apply, pre-write snapshots, and one-step `revert`)
-6. **Go-First `Engine` API + Thin Wrappers:** One public Go interface (`pkg/memory.Engine`) with **6 orthogonal verbs** wrapped thinly by Stdio MCP, HTTP REST (`POST /v1/{verb}`), and CLI.
+4. **Federated External Tables (Path B) & Optional Markdown SoT:** Agents, skills, and n8n own their own tables; Sidera registers their metadata and access hints. Optionally, `proposal_store` stores proposals (`proposals/<id>.md`), pre-write snapshot mirrors (`snapshots/<id>--rev<N>.json`), cross-machine usage signals (`signals/`), curation history (`curation-history/`), and reactive watch events (`events/`) on any synced volume, making `knowledge_targets` and `proposals` rebuildable from disk. **Recovery boundary:** L1 `memories` (including supersession history), `recall_logs`, `target_stats`, and `audit_events` live **only** in local `memory.db` and require regular SQLite backups (`VACUUM INTO` / `.backup`).
+5. **Reversible Autonomy + Background Maintenance (Decision 9, Blocklist-First):**
+   - Sidera is a shared memory and safe-change layer, not a supervision bottleneck. On `promotion_policy: guardian` roots (with `lifecycle.guardian_live_apply: true`), unmatched paths are **open for direct apply** (add, modify, and `write --delete`) with atomic per-target locking, pre-write snapshots, full audit records, and one-step `revert`.
+   - Operators declare only exceptions in `policy_file`: `deny: true` (refused), `protected: true` / `human_only: true` (human approval required), or `require_review: true` (Guardian pre-review with optional `allow_actors` / `allow_declared_reasons`).
+   - Diff size caps and content checks (secrets, PII, prompt-injection patterns) emit **`advisory_notes`** for the background maintenance session; they never gate `write` or `resolve`.
+   - A continuous background **Guardian Maintenance Session** blocks on `sidera watch` (zero token burn while idle), audits `direct_applies` and `curation_history`, reviews `pending_proposals` and cross-machine `shared_signals`, and can edit/reorganize docs directly or revert any non-human apply.
+6. **Go-First `Engine` API + Thin Wrappers:** One public Go interface (`pkg/memory.Engine`) with **8 orthogonal verbs** wrapped thinly by Stdio MCP, HTTP REST (`POST /v1/{verb}`), and CLI.
 
-> **SQLite Placement & Single Live-Writer Host Contract:** Always keep `database.path` (`memory.db`) on **local disk**. SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, cloud-sync mounts). On Linux, Sidera resolves symlinks and checks `statfs` on startup, refusing network/FUSE mounts unless `--allow-network-fs` / `database.allow_network_fs: true` is explicitly set.
-> When sharing a `proposal_store` directory across multiple machines, any host may read or run `--dry-run` (with `patch_sha` integrity binding and CAS write-back), while **live mutating writes** (`resolve --approve --apply-write`, `revert`) should run on **one designated live-writer host** (paired with pre-rename `pre_sha` verification and `O_EXCL` snapshot mirrors as defense-in-depth).
+> **SQLite Placement & Multi-Host Shared-Store Contract:** Always keep `database.path` (`memory.db`) on **local disk**. SQLite WAL relies on shared memory and byte-range locks that are unsafe on network/FUSE filesystems (NFS, SMB/CIFS, FUSE, cloud-sync mounts). On Linux, Sidera resolves symlinks and checks `statfs` on startup, refusing network/FUSE mounts unless `--allow-network-fs` / `database.allow_network_fs: true` is explicitly set.
+> Multi-host shared `proposal_store` writes coordinate via per-target atomic `mkdir` locks (`<store>/.locks/`), `O_EXCL` snapshot mirrors, CAS Markdown write-backs, and `.sidera-store.json` identity markers. Lock leases are evaluated against the target filesystem's own clock (via probe file mtime), so cross-machine wall-clock skew of any magnitude is tolerated as long as the shared filesystem's server clock is monotonic.
 
 ---
 
-## The 6 Orthogonal Verbs
+## The 8 Orthogonal Verbs
 
-| Layer | Read / Diagnose (Safe) | Write / Mutate |
+| Layer | Read / Diagnose (Safe) | Write / Execute |
 | :--- | :--- | :--- |
-| **1. World Atlas (L0)** | **`Catalog`** — L0 map, roots, targets, sources, proposals, audit | **`Discover`** — `register_root` (with `exclude_paths`), `presaturate`, `upsert_target`, `check_drift` (`--untracked`, `--manifest`, `--exclude`), `sync_proposals`, `register_source` |
-| **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, historical version lookup (`as_of`) | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `restore`, atomic `batch` |
-| **3. Evolution Gate** | **`Reflect`** — Read-only diagnostics (`diagnose`), proposal 4-way admission (`propose`), target feedback (`feedback`), dismissals (`dismiss`) | **`Resolve`** — Governance gate for Human & Guardian Agent (`--approve`, `--reject`, `--dry-run`, `--skip-sync`, `--allow-protected`) + one-step snapshot `revert` (`--force`) |
+| **1. World Atlas (L0)** | **`Catalog`** — `l0`, `index` (`--max-tokens`), `roots`, `targets`, `sources`, `proposals`, `curation_history`, `audit` | **`Discover`** — `register_root`, `retire_root`, `presaturate`, `upsert_target` / `curate` (`--add-alias`, `--restore`), `check_drift`, `sync_proposals`, `repair_store_marker`, `register_source` |
+| **2. Core Memory (L1/L2)** | **`Recall`** — Unified FTS5/CJK search across memories + targets + sources, historical version lookup (`as_of`), bounded (`<= 200ms`) zero-hit signal flush | **`Record`** — 4-way admission (`ADD / REINFORCE / SUPERSEDE / NOOP`), `override`, `pin`, `archive`, `restore`, atomic `batch` |
+| **3. Evolution & Reactive Loop** | **`Reflect`** — Read-only diagnostics (`diagnose`, 14 validated tasks incl. `direct_applies` & `shared_signals`), `propose`, `feedback` (`adopted`, `misleading`, `verified`, `clear_misleading`), `dismiss`, `compact_signals` | **`Write`** — Single-call add/modify/`--delete` with Myers multi-hunk diff, exact-byte support (including non-UTF-8), `base_sha` guard, policy routing, and pre-write snapshot · **`Resolve`** — Approve/reject/revert proposals (`--rev`, `--patch-sha`, `--allow-fuzzy --expect-post-sha`, `--allow-protected`, `--revert`) · **`Watch`** — Blocking cursor-based reactive event stream (`<store>/events/`, 7-day retention, 8 shards/producer, explicit `retention_gap`) |
 
 ---
 
@@ -39,13 +41,15 @@ Sidera (*Latin: stars / constellations*) gives AI agents, coding assistants, sel
 go build -o sidera ./cmd/sidera
 ```
 
-### 1. Initialize & Presaturate Any Workspace
+### 1. Initialize, Install Base Kit & Verify
 ```bash
 ./sidera init
+./sidera install-base --out ~/.config/sidera/kit --root-dir ~/knowledge-base --config-file ~/.config/sidera/memory.yaml
 ./sidera doctor
 ./sidera discover --presaturate ~/my-workspace --access-mode scan_only
-./sidera catalog
+./sidera catalog --view index
 ```
+`install-base` writes versioned base rules, worker/maintenance skills, starter policy, and CLI/MCP wiring outside `--root-dir` (refusing `--out` inside `--root-dir`, and refusing to overwrite modified files unless `--force` is passed).
 
 ### 2. Record & Recall Memories (English + CJK)
 ```bash
@@ -54,46 +58,48 @@ go build -o sidera ./cmd/sidera
 
 ./sidera recall "Jacket sizing" --payload
 ```
+Zero-hit `recall` and `reflect feedback` calls buffer cross-machine signals in local SQLite first and bound immediate shared-store flushes to **`<= 200ms`**; any signals deferred by a slow or offline store flush once on the next `discover --sync-proposals` and wake blocked watchers.
 
-### 3. Governed File Evolution (Shadow Dry-Run & One-Step Revert)
+### 3. Governed Document Writes, Deletes, Watch & One-Step Revert
 ```bash
-# Sync Markdown proposals and snapshot mirrors into local SQLite index
+# Sync shared Markdown proposals, snapshot mirrors, and target index
 ./sidera discover --sync-proposals
 
-# Preview and apply a Tier 1 proposal as a Guardian session
-# (CLI --dry-run opens SQLite read-only with zero logical DB/audit/Markdown/lock writes;
-# note that SQLite WAL may still create empty -wal/-shm coordination sidecars next to memory.db.
-# Run `sidera doctor` first after editing memory.yaml.)
-./sidera resolve P-20261129-doc-fix --approve --apply-write --dry-run \
-  --rev 1 --patch-sha <patch_sha> --actor guardian-agent
-./sidera resolve P-20261129-doc-fix --approve --apply-write \
-  --rev 1 --patch-sha <patch_sha> --actor guardian-agent
+# Add, update, or delete a document through one unified write call
+./sidera write --actor worker-1 --target docs/guide.md \
+  --content-file guide.md --summary "Clarify retry backoff" --base-sha <sha256> --dry-run
+./sidera write --actor worker-1 --target docs/guide.md \
+  --content-file guide.md --summary "Clarify retry backoff" --base-sha <sha256>
+./sidera write --actor worker-1 --target docs/obsolete.md \
+  --delete --summary "Remove retired playbook" --base-sha <sha256>
 
-# Preview or approve a Tier 2 / protected proposal explicitly (on guardian roots,
-# pin --rev and --patch-sha from `sidera reflect` pending_proposals[] and pass
-# an explicit --actor listed in governance.human_actors; never export a human
-# identity in $SIDERA_ACTOR)
+# Roll back any non-human apply in one step (workers can revert open/allowed paths;
+# human-applied and protected/human_only paths stay human-only)
+./sidera resolve P-20261129-doc-fix --revert --actor worker-1 --reason "Revert unintended edit"
+./sidera revert P-20261129-doc-fix --actor guardian-agent --reason "Reverted during audit"
+
+# Block in a background maintenance session until new writes/proposals/signals arrive
+./sidera watch --timeout 0
+./sidera watch --cursor <next_cursor> --timeout 0
+
+# Preview and apply a queued proposal (pin --rev and --patch-sha from `sidera reflect`)
 ./sidera resolve P-20261129-rule-fix --approve --allow-protected --apply-write --dry-run \
   --rev 1 --patch-sha <patch_sha> --actor your-handle
 ./sidera resolve P-20261129-rule-fix --approve --allow-protected --apply-write \
   --rev 1 --patch-sha <patch_sha> --actor your-handle
-
-# Roll back any applied file write in one step using its pre-write snapshot
-# (captures a pre-revert safety snapshot; --force overrides status/post_sha guards on guardian/human_review roots for human operators)
-./sidera revert P-20261129-doc-fix --actor your-handle
 ```
-*(Live Tier 1 writes are disabled by default via `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded. All relative paths in `memory.yaml` — including `database.path`, `curation.file`, `proposal_store.dir`, root `path`, and `policy_file` — resolve against `memory.yaml`'s directory, not the caller's working directory.)*
+*(Live writes on guardian roots are disabled by default via `lifecycle.guardian_live_apply: false`. Set `SIDERA_REQUIRE_CONFIG=1` in automation to fail closed if no `memory.yaml` is loaded. All relative paths in `memory.yaml` resolve against `memory.yaml`'s directory.)*
 
-### 4. Guardian Mode Governance
-For single-operator or small-team setups where an explicitly launched **Guardian Maintenance Session** curates metadata (Tier 0) and reviews/applies Tier 1 proposals while Tier 2 protected paths and deletes stay human-only:
-
-1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml).
-2. Add your operator identity under `governance.human_actors` (inverted default: only listed actors count as human; set `SIDERA_ACTOR` only to agent identities like `guardian-agent` or `worker-1`, never a `human_actors` handle). Non-human actor names containing the reserved words `guardian` or `maintenance` are treated as Guardian identities (and `governance.human_actors` is always checked first, so a configured human handle such as `maintenance-lead` still counts as human).
-3. Declare explicit default-deny `path_rules` globs in `policy_file` for Tier 1 paths (`docs/**`, `skills/**`) and `protected: true` for Tier 2 paths (`rules/**`, `standards/**`, `INDEX.md`). Policy files are parsed strictly (`KnownFields`: only `max_diff_lines_default`, `risk_classes` with `max_diff_lines`/`max_added_lines`/`max_removed_lines`/`human_only`, `path_rules`, and `change_kind_floors`). If a `policy_file` omits `risk_classes`, built-in defaults cap `fact_fix` at 120 lines, `pitfall` at 150 lines, `skill` at 200 lines, and mark `delete` as `human_only: true`.
-   - **Strict config/policy parsing:** Unknown or removed keys in `memory.yaml` or `policy_file` are strictly rejected at load (exit code `2`).
-4. Run `sidera doctor` to verify all resolved paths, config invariants, and every root's `policy_file`, test read-only shadow dry-runs (`resolve ... --approve --apply-write --dry-run`), and then set `lifecycle.guardian_live_apply: true`.
-5. Keep `curation.file` versioned as your durable Tier 0 overlay. When unset, Sidera keeps using `<config_dir>/curation.yaml` if it already exists, and otherwise defaults to `curation.yaml` next to `memory.db`. If you share one `memory.yaml` across machines with local per-machine DBs, set `curation.file` explicitly (relative values resolve against `memory.yaml`'s directory).
-6. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) for Guardian CLI runs (Guardian approvals on `guardian` roots always pin `--rev` and `--patch-sha` from `sidera reflect`, refuse self-approval across all authors/revisers, require `--expect-post-sha <preview_post_sha>` from `--allow-fuzzy --dry-run` before any `--allow-fuzzy` live write, restrict non-human `revert` to guardian/maintenance actors who did not author the proposal, and hard-block Tier 2 paths and deletes).
+### 4. Guardian Mode Governance & Policy Rules
+1. Start from [examples/configs/guardian.yaml](examples/configs/guardian.yaml) and [examples/policies/guardian-policy.yaml](examples/policies/guardian-policy.yaml) (or the template installed by `sidera install-base`).
+2. Add your human operator identity under `governance.human_actors` (inverted default: only listed actors count as human; never export a human identity in `SIDERA_ACTOR`).
+3. **Blocklist-first `policy_file`:** Unmatched paths under a guardian root are open for direct apply (including `--delete`). List only exceptions: `deny: true`, `protected: true` / `human_only: true`, or `require_review: true` (with optional `allow_actors` and `allow_declared_reasons: [human_approved, high_confidence]`).
+   - **Overlapping `require_review` rules:** An actor or reason must satisfy *every* matching review-requiring rule (glob intersection, e.g. `team-*` + `team-alpha` allows `team-alpha`). Use either per-directory `require_review` rules without a general rule (Layout A) or a general pattern rule plus narrower per-directory rules (Layout B). `sidera doctor` reports `policy_warnings` if any rule cancels another rule's allow list or sets an allow list without `require_review: true`.
+   - **Advisory caps & content checks:** `max_diff_lines*` / `max_removed_lines*` and secret/PII/prompt-injection checks emit `advisory_notes` on `write`, `direct_applies`, proposals, and `watch` events without blocking execution.
+   - **Upgrade note (existing policies):** Unmatched paths are open by default and deletes are no longer built-in `human_only`; add `risk_classes.delete: {human_only: true}` + `change_kind_floors.delete: delete` (or `deny`/`require_review` rules) explicitly if you want human-only deletes or gated paths.
+4. Run `sidera doctor` to verify DB health, resolved paths, `policy_errors`, and `policy_warnings`, then set `lifecycle.guardian_live_apply: true`.
+5. Keep `curation.file` versioned as your durable Tier 0 overlay. Named worker sessions can add aliases (`discover curate --add-alias ...`, preserving existing curated and live front-matter aliases) and enrich summaries; every curation change is logged in `catalog --view curation_history` and reversible via `discover curate --restore <change_id>`.
+6. Follow [examples/prompts/maintenance-session.md](examples/prompts/maintenance-session.md) or the installed `sidera-maintenance` skill.
 
 ### 5. Connect to an MCP Client (Antigravity / Claude Code / Cursor)
 ```json
@@ -106,27 +112,35 @@ For single-operator or small-team setups where an explicitly launched **Guardian
   }
 }
 ```
-Pass `--actor <worker-name>` (or set `SIDERA_ACTOR=<worker-name>` to a non-human agent identity) so worker proposals on `guardian` roots carry an attributed non-default author and can be reviewed/applied by Guardian sessions (without `--actor`, MCP defaults to `"mcp"` and proposals are marked `awaiting_human`). By default, `sidera mcp` runs in **safe worker mode** (5 tools: `sidera_resolve` is omitted, and privileged curation/root mutations on `sidera_discover` plus `dismiss`/`verified`/`clear_misleading` mutations on `sidera_reflect` are blocked). Pass `--enable-resolve` only on dedicated trusted operator/Guardian MCP sessions (or run privileged maintenance via CLI / `SIDERA_ADMIN_TOKEN` HTTP).
+- **Worker MCP (default, 7 tools):** `sidera_catalog`, `sidera_recall`, `sidera_record`, `sidera_discover`, `sidera_reflect`, `sidera_write`, and `sidera_revert`. Named worker sessions can write/delete/revert open paths, curate with reversible `curation_history`, and record `adopted`/`misleading`/`verified`/`clear_misleading` feedback. Approval/rejection (`sidera_resolve`), `sidera_watch`, `dismiss`, `compact_signals`, root lifecycle, drift baseline acceptance, and store marker repair remain restricted.
+- **Maintenance MCP (`--enable-resolve`, 9 tools):** Adds `sidera_resolve` and `sidera_watch` and unlocks maintenance-only operations. Per-call `governance.human_actors` identities are refused across all MCP tools; human approvals run on the CLI.
 
 ### 6. Run the HTTP REST API (for n8n & External Orchestrators)
 ```bash
 export SIDERA_HTTP_TOKEN="your-secret-token"
-export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: binds /v1/resolve and privileged mutations separately
-./sidera serve --listen 127.0.0.1:8765
+export SIDERA_ADMIN_TOKEN="your-admin-token"   # Optional: binds /v1/resolve and admin mutations separately
+./sidera serve --listen 127.0.0.1:8765 --worker-actor worker-1
 ```
-All 6 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|resolve}` plus `GET /healthz`. When `SIDERA_ADMIN_TOKEN` is set, worker `SIDERA_HTTP_TOKEN` callers are blocked from `/v1/resolve`, from privileged `/v1/discover` & `/v1/reflect` mutations (`upsert_target` curation, `register_root`/`retire_root`/`mark_missing`, `dismiss`, `verified`/`clear_misleading`), and from impersonating `governance.human_actors`.
+All 8 verbs map 1:1 to `POST /v1/{catalog|recall|record|discover|reflect|write|resolve|watch}` plus `GET /healthz`.
+- **HTTP upgrade notes:** Actor identity on `/v1/write` and credential-bound `/v1/resolve` is bound to the authenticated credential (preventing actor spoofing). Without `--worker-actor` (`SIDERA_HTTP_WORKER_ACTOR`), `/v1/write` runs as `"http"` and rejects requests naming any other actor with HTTP `403`. When using a single token with `--worker-actor`, `/v1/resolve` is also bound to that worker actor—set `SIDERA_ADMIN_TOKEN` (and optionally `--admin-actor`) for administrative approvals. `reason: "human_approved"` behaves the same over HTTP as over CLI and MCP.
 
-### 7. CLI Exit Codes
-Sidera returns semantic exit codes for scripting and agent automation: `0` success, `1` internal/IO error, `2` usage/validation/policy-config error, `3` not found, `4` policy/auth forbidden, `5` conflict (`base_sha` divergence requiring rebase or `--allow-fuzzy`, `patch_rev`/`patch_sha` mismatch, or snapshot/CAS conflict).
+### 7. Store Identity Marker & Operator Recovery
+Every initialized shared `proposal_store` carries an atomically created `.sidera-store.json` (`store_id`). Every reader and writer (`write` including `--dry-run`, `propose`, `resolve`, `revert`, `sync_proposals`, `watch`, `shared_signals`, and auxiliary files under `proposal_store.dir`) enforces the same rule: malformed markers, missing markers on a previously bound store, and mismatched `store_id`s are refused (`exit 5`).
+- If you intentionally restored a backup store with a different `store_id`, or need to recreate a lost/damaged `.sidera-store.json` marker:
+  ```bash
+  ./sidera --config /path/to/memory.yaml discover --repair-store-marker --actor guardian-agent
+  ```
+- Signal compaction (`reflect compact-signals`) folds per-machine signal logs into `summary.json` (capped at top 500 queries & 500 targets, deduplicated by `signal_id`) and prunes event shards older than 7 days.
 
-### 8. Recovery Boundary & Schema Version
-**Recovery boundary (what can be rebuilt vs. what must be backed up):**
-- **Rebuildable from disk/config:** config-declared `knowledge_roots` (from `memory.yaml`), `knowledge_targets` + `knowledge_links` (from workspace files + `curation.yaml` via `sidera discover`), and `proposals` / `file_snapshots` (from `proposal_store` via `sidera discover --sync-proposals`). After a shared `curation.yaml` overlay is lost, run the first `sidera discover` on the machine that curated last.
-- **SQLite-only source of truth (back up `memory.db`!):** L1 `memories` (including supersession history), runtime-registered `knowledge_roots` (added via `--register-root` or `discover --presaturate <path>` outside `memory.yaml`), `source_registry`, `recall_logs` / `recall_impressions`, `target_stats`, `target_feedback_events`, `diagnose_dismissals`, and `audit_events` live solely in `memory.db`. Back up `memory.db` periodically using SQLite online backup (`sqlite3 memory.db "VACUUM INTO 'memory.backup.db';"`).
+### 8. CLI Exit Codes
+`0` success, `1` internal/IO error, `2` usage/validation/policy-config error (including unknown `--task` names), `3` not found, `4` policy/auth forbidden, `5` conflict (`base_sha` divergence, `patch_rev`/`patch_sha` mismatch, store marker/outage error, or lock/CAS conflict). Note: `discover --check-drift` exits `0` even when drift is found; inspect `drifted_count` and `drift[]`.
 
-Sidera tracks the SQLite schema version via `PRAGMA user_version` (current schema: `7`). Fresh/empty databases are initialized atomically to schema `7`. Sidera refuses to open databases created by a newer binary (`user_version > 7`) as well as incompatible older databases (`user_version < 7`, or `0` with existing tables) without modifying the file: delete the incompatible database file (and any `-wal`/`-shm` sidecars) and rebuild the workspace index with `sidera discover` (noting that deleting the database also removes SQLite-only state listed above).
+### 9. Recovery Boundary & Schema Version
+- **Rebuildable from disk/config:** config-declared `knowledge_roots` (from `memory.yaml`), `knowledge_targets` + `knowledge_links` (from workspace files + `curation.yaml` via `sidera discover`), and `proposals` / `file_snapshots` (from `proposal_store` via `sidera discover --sync-proposals`).
+- **SQLite-only source of truth (back up `memory.db`!):** L1 `memories` (including supersession history), runtime-registered `knowledge_roots`, `source_registry`, `recall_logs` / `recall_impressions`, `target_stats`, `target_feedback_events`, `diagnose_dismissals`, and `audit_events`. Back up `memory.db` with `sqlite3 memory.db "VACUUM INTO 'memory.backup.db';"`.
+- **Schema version:** `PRAGMA user_version = 7` (strict baseline; incompatible versions are refused without modifying the DB).
 
-### 9. Use Directly as a Go Library
+### 10. Use Directly as a Go Library
 ```go
 import (
     "context"
@@ -138,7 +152,7 @@ cfg, _ := sidera.LoadConfig("memory.yaml")
 eng, _ := sidera.Open(context.Background(), cfg)
 defer eng.Close()
 
-atlas, _ := eng.Catalog(context.Background(), memory.CatalogRequest{View: "l0"})
+atlas, _ := eng.Catalog(context.Background(), memory.CatalogRequest{View: "index"})
 ```
 
 ---

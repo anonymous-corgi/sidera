@@ -717,23 +717,29 @@ path_rules:
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Single approve (both dry-run and live) MUST enforce hunkless delete lint_failed!
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+	// #219 (Decision 9): Size caps emit advisory_notes on dry-run & live approve
+	// (including hunkless deletes counted from disk) without blocking approval!
+	dryDel, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pDel.Proposal.ProposalID,
 		Decision:   "approve",
 		ApplyWrite: true,
 		DryRun:     true,
 		Actor:      "alice-op",
-	}); err == nil || !strings.Contains(err.Error(), "lint_failed") {
-		t.Fatalf("expected dry-run approve to enforce hunkless delete lint_failed, got %v", err)
+	})
+	if err != nil {
+		t.Fatalf("#219: expected dry-run approve to succeed with advisory_notes, got %v", err)
 	}
-	if _, err := eng.Resolve(ctx, memory.ResolveRequest{
+	if notes, _ := dryDel.Meta["advisory_notes"].([]string); len(notes) == 0 {
+		t.Fatalf("#219: expected advisory_notes for oversized hunkless delete, got meta=%+v", dryDel.Meta)
+	}
+	liveDel, err := eng.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: pDel.Proposal.ProposalID,
 		Decision:   "approve",
 		ApplyWrite: true,
 		Actor:      "alice-op",
-	}); err == nil || !strings.Contains(err.Error(), "lint_failed") {
-		t.Fatalf("expected approve to enforce hunkless delete lint_failed, got %v", err)
+	})
+	if err != nil || liveDel.Status != "applied" {
+		t.Fatalf("#219: expected live approve to succeed with advisory_notes, got err=%v res=%+v", err, liveDel)
 	}
 
 	// #39: A 250-line add under risk_class big_skill (max_diff_lines: 400 > default 200) MUST pass lint!

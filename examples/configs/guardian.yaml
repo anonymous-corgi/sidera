@@ -21,9 +21,15 @@ curation:
   file: ~/.local/share/sidera/curation.yaml
 
 proposal_store:
-  # Optional synced directory storing proposals/<id>.md and snapshots/<id>--rev<N>.json.
+  # Optional synced directory storing proposals/<id>.md, snapshots/<id>--rev<N>.json,
+  # cross-machine signals/, reactive watch events/, and curation-history/.
   # Relative paths resolve against memory.yaml's directory.
   dir: ~/.local/share/sidera/proposal-store
+  # Optional overrides (shown with defaults):
+  # proposals_subdir: proposals
+  # snapshots_subdir: snapshots
+  # signals_subdir: signals
+  # events_subdir: events
 
 search:
   enable_trigram: true
