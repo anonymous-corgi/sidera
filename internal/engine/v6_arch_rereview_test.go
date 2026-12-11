@@ -338,17 +338,36 @@ path_rules:
 	engWriter := makeEng("writer.db")
 	engReviewer := makeEng("reviewer.db")
 
-	// 1. Brand-new CRLF file MUST be refused up front rather than queuing LF bytes
-	//    whose resolved SHA-256 differs from Write's returned post_sha.
+	// 1. Brand-new CRLF file (#250 Decision 9): allowed cleanly via exact-byte
+	//    content_b64 with an advisory note, agreeing on exact CRLF bytes & post_sha
+	//    across Markdown sync -> Resolve on a second host.
+	newCRLFContent := "# New\r\nline1\r\n"
 	respCRLFAdd, err := engWriter.Write(ctx, memory.WriteRequest{
 		RootID:     "ws",
 		TargetPath: "gated/new-crlf.md",
-		Content:    "# New\r\nline1\r\n",
+		Content:    newCRLFContent,
 		Summary:    "add crlf doc",
 		Actor:      "worker-1",
 	})
-	if err == nil || !errors.Is(err, memory.ErrInvalidInput) || respCRLFAdd.Outcome != "refused" {
-		t.Fatalf("expected brand-new CRLF file to be refused cleanly, got resp=%+v err=%v", respCRLFAdd, err)
+	if err != nil || respCRLFAdd.Outcome != "waits_for_approval" || len(respCRLFAdd.AdvisoryNotes) == 0 {
+		t.Fatalf("expected brand-new CRLF file to queue cleanly with advisory_notes, got resp=%+v err=%v", respCRLFAdd, err)
+	}
+	if _, err := engReviewer.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
+	propNewCRLF, err := engReviewer.getProposalByID(ctx, respCRLFAdd.ProposalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engReviewer.Resolve(ctx, memory.ResolveRequest{
+		ProposalID: respCRLFAdd.ProposalID, Decision: "approve", ApplyWrite: true,
+		ExpectedPatchRev: propNewCRLF.PatchRev, ExpectedPatchSHA: propNewCRLF.PatchSHA, Actor: "guardian-agent",
+	}); err != nil {
+		t.Fatalf("resolve new CRLF file failed: %v", err)
+	}
+	diskNewCRLF, _ := os.ReadFile(filepath.Join(wsDir, "gated", "new-crlf.md"))
+	if string(diskNewCRLF) != newCRLFContent || testSHA256(string(diskNewCRLF)) != respCRLFAdd.PostSHA {
+		t.Fatalf("new CRLF bytes/hash mismatch: disk=%q sha=%s want=%q sha=%s", string(diskNewCRLF), testSHA256(string(diskNewCRLF)), newCRLFContent, respCRLFAdd.PostSHA)
 	}
 
 	// 2. Existing CRLF file edited with CRLF content MUST agree on exact bytes &

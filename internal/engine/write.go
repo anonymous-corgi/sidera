@@ -395,6 +395,7 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 	//    then derive change_kind, effective policy rule, and advisory notes (#219).
 	var changeKind, rawPatch, patch, contentB64, patchSHA, postSHA string
 	var pd *ParsedDiff
+	var eolNotes []string
 	if req.Delete {
 		changeKind = "delete"
 		rawPatch = GenerateDeleteUnifiedDiff(relPath, curBytes)
@@ -420,15 +421,29 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 		patchSHA = canonicalProposalPatchSHA(patch, "")
 		postSHA = ""
 	} else {
-		// #218: Diagnose exact refusal reasons up front instead of a catch-all EOL message.
+		// #250 (Decision 9): Line-ending quirks (bare CR, new CRLF file, mixed
+		// CRLF/LF, or full LF<->CRLF conversion) are allowed directly (preserving
+		// exact bytes via content_b64 when needed) and reported as advisory_notes
+		// rather than hard refusals.
 		if hasBareCR(newBytes) {
-			return refused(fmt.Errorf("%w: content contains a bare carriage return (\\r not followed by \\n); use LF or CRLF line endings", memory.ErrInvalidInput))
+			eolNotes = append(eolNotes, `line_endings: content contains bare carriage return (\r not followed by \n)`)
 		}
 		if !existed && hasCRLF(newBytes) {
-			return refused(fmt.Errorf("%w: new files must use LF line endings (found CRLF)", memory.ErrInvalidInput))
+			eolNotes = append(eolNotes, "line_endings: new file uses CRLF line endings")
 		}
-		if existed && hasMixedEOL(newBytes) {
-			return refused(fmt.Errorf("%w: new content mixes CRLF and LF line endings; use a single consistent line ending", memory.ErrInvalidInput))
+		if hasMixedEOL(newBytes) {
+			eolNotes = append(eolNotes, "line_endings: content mixes CRLF and LF line endings")
+		}
+		if existed && !hasMixedEOL(curBytes) && isUniformEOL(newBytes) {
+			curCRLF, curLF := countEOLs(curBytes)
+			newCRLF, newLF := countEOLs(newBytes)
+			if (curCRLF+curLF) > 0 && (newCRLF+newLF) > 0 {
+				curDom := detectDominantEOL(curBytes)
+				newDom := detectDominantEOL(newBytes)
+				if curDom != newDom {
+					eolNotes = append(eolNotes, fmt.Sprintf("line_endings: changed existing file line endings from %s to %s", eolLabel(curDom), eolLabel(newDom)))
+				}
+			}
 		}
 
 		changeKind = "modify"
@@ -436,11 +451,10 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 			changeKind = "add"
 		}
 
-		needsExactBytes := !utf8.Valid(curBytes) || !utf8.Valid(newBytes)
+		needsExactBytes := !utf8.Valid(curBytes) || !utf8.Valid(newBytes) || hasBareCR(newBytes)
 		rawPatch = GenerateUnifiedDiff(relPath, curBytes, newBytes, existed)
 		roundTripOK := false
 		var pdCanonical *ParsedDiff
-		var lastDiffErr error
 		if strings.TrimSpace(rawPatch) != "" {
 			if parsed, perr := ParseUnifiedDiff(rawPatch); perr == nil {
 				formatted := FormatUnifiedDiff(parsed)
@@ -450,51 +464,29 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 						roundTripOK = true
 						patch = formatted
 						pdCanonical = canon
-					} else if rerr != nil {
-						lastDiffErr = rerr
 					}
-				} else {
-					lastDiffErr = cerr
 				}
-			} else {
-				lastDiffErr = perr
 			}
 		}
 
 		if !roundTripOK {
-			// #218 pt 3: Allow normalizing an existing mixed-EOL (or bare-CR) file
-			// to a single clean line ending using an EOL-aware diff + content_b64.
-			if existed && (hasMixedEOL(curBytes) || hasBareCR(curBytes)) && isUniformEOL(newBytes) {
-				eolPatch := GenerateUnifiedDiffWithEOL(relPath, curBytes, newBytes)
-				parsed, perr := ParseUnifiedDiff(eolPatch)
-				if perr != nil {
-					return refused(fmt.Errorf("%w: failed to build EOL-normalization diff: %v", memory.ErrInvalidInput, perr))
-				}
-				formatted := FormatUnifiedDiff(parsed)
-				canon, cerr := ParseUnifiedDiff(formatted)
-				if cerr != nil {
-					return refused(fmt.Errorf("%w: canonical EOL-normalization diff failed validation: %v", memory.ErrInvalidInput, cerr))
-				}
-				patch = formatted
-				pdCanonical = canon
-				needsExactBytes = true
-				roundTripOK = true
+			// #218 & #250: Whenever a plain unified diff cannot reproduce newBytes
+			// byte-for-byte (new CRLF file, bare CR, mixed EOL, LF<->CRLF conversion,
+			// or non-UTF-8/mixed-EOL edits), generate an EOL-aware display diff and
+			// carry exact bytes via content_b64.
+			eolPatch := GenerateUnifiedDiffWithEOL(relPath, curBytes, newBytes, existed)
+			parsed, perr := ParseUnifiedDiff(eolPatch)
+			if perr != nil {
+				return refused(fmt.Errorf("%w: failed to build exact-byte display diff: %v", memory.ErrInvalidInput, perr))
 			}
-		}
-
-		if !roundTripOK {
-			if existed && !hasMixedEOL(curBytes) && isUniformEOL(newBytes) {
-				curDom := detectDominantEOL(curBytes)
-				newDom := detectDominantEOL(newBytes)
-				if curDom != newDom {
-					return refused(fmt.Errorf("%w: edit changes the existing file's line endings from %s to %s; preserve the existing file's line endings",
-						memory.ErrInvalidInput, eolLabel(curDom), eolLabel(newDom)))
-				}
+			formatted := FormatUnifiedDiff(parsed)
+			canon, cerr := ParseUnifiedDiff(formatted)
+			if cerr != nil {
+				return refused(fmt.Errorf("%w: canonical exact-byte display diff failed validation: %v", memory.ErrInvalidInput, cerr))
 			}
-			if lastDiffErr != nil {
-				return refused(fmt.Errorf("%w: content could not be represented losslessly as a unified diff: %v", memory.ErrInvalidInput, lastDiffErr))
-			}
-			return refused(fmt.Errorf("%w: content could not be reproduced byte-for-byte from the generated unified diff", memory.ErrInvalidInput))
+			patch = formatted
+			pdCanonical = canon
+			needsExactBytes = true
 		}
 
 		if needsExactBytes {
@@ -518,9 +510,13 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 	if err != nil {
 		return refused(fmt.Errorf("%w: %v", memory.ErrForbidden, err))
 	}
-	// #219 (Decision 9): Size caps and content checks are advisory signals for
-	// the maintenance session, NEVER gates that hold back a write or approve.
+	// #219 & #250 (Decision 9): Size caps, content checks, and line-ending quirks
+	// are advisory signals for the maintenance session, NEVER gates that hold back
+	// a write or approve.
 	advisoryNotes := LintPatchWithLimits(pd, patch, effRule.MaxDiffLines, effRule.MaxAddedLines, effRule.MaxRemovedLines)
+	if len(eolNotes) > 0 {
+		advisoryNotes = append(advisoryNotes, eolNotes...)
+	}
 
 	targetRef := root.RootID + ":" + relPath
 	scope := deriveScope(root.RootID, relPath)

@@ -1148,9 +1148,12 @@ func GenerateUnifiedDiff(relPath string, oldBytes, newBytes []byte, oldExisted b
 }
 
 // GenerateUnifiedDiffWithEOL constructs a unified diff treating per-line EOL
-// differences as changed lines so mixed-EOL normalization edits produce a valid
-// non-empty diff alongside exact-byte storage (#218).
-func GenerateUnifiedDiffWithEOL(relPath string, oldBytes, newBytes []byte) string {
+// differences as changed lines so EOL-changing, mixed-EOL, CRLF-new, or bare-CR
+// edits produce a valid non-empty display diff alongside exact-byte storage (#218, #250).
+func GenerateUnifiedDiffWithEOL(relPath string, oldBytes, newBytes []byte, oldExisted bool) string {
+	if !oldExisted {
+		return GenerateUnifiedDiff(relPath, nil, newBytes, false)
+	}
 	clean := cleanRelPath(relPath)
 	return buildUnifiedDiffFromAtoms(clean, splitDiffAtomsWithEOL(oldBytes), splitDiffAtomsWithEOL(newBytes))
 }

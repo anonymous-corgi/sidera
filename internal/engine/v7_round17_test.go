@@ -1548,3 +1548,186 @@ func TestRound17_253_AdditionalMutationGuards(t *testing.T) {
 		t.Fatalf("#252/#253: sync cache missed DB summary mutation! got %q", pFixed.Summary)
 	}
 }
+
+
+// TestRound17_250_LineEndingsAllowedDirectlyWithAdvisoryNotes verifies #250:
+// All four previously-refused line-ending cases plus editing existing mixed-EOL
+// or bare-CR files without normalizing them are allowed directly (preserving
+// exact bytes via content_b64 when needed) with advisory_notes — both on direct
+// apply and across queued Write -> Markdown sync -> Resolve -> Revert.
+func TestRound17_250_LineEndingsAllowedDirectlyWithAdvisoryNotes(t *testing.T) {
+	ctx := context.Background()
+	_, wsDir, _, makeEng := setupRound16Env(t, `max_diff_lines_default: 200
+path_rules:
+  - glob: "gated/**"
+    require_review: true
+`)
+	_ = os.MkdirAll(filepath.Join(wsDir, "gated"), 0o755)
+	engA := makeEng("eol-a.db")
+	engB := makeEng("eol-b.db")
+
+	type eolCase struct {
+		name     string
+		rel      string
+		old      []byte
+		existed  bool
+		new      []byte
+		wantNote string
+	}
+	cases := []eolCase{
+		{
+			name:     "new_crlf",
+			rel:      "new-crlf.md",
+			existed:  false,
+			new:      []byte("# Title\r\nline1\r\nline2\r\n"),
+			wantNote: "new file uses crlf",
+		},
+		{
+			name:     "bare_cr_inline",
+			rel:      "bare-cr.md",
+			existed:  false,
+			new:      []byte("alpha\rbeta\ngamma\n"),
+			wantNote: "bare carriage return",
+		},
+		{
+			name:     "bare_cr_trailing",
+			rel:      "bare-cr-eof.md",
+			existed:  false,
+			new:      []byte("trailing-cr\r"),
+			wantNote: "bare carriage return",
+		},
+		{
+			name:     "mixed_eol_new",
+			rel:      "mixed-new.md",
+			existed:  false,
+			new:      []byte("line1\r\nline2\nline3\r\n"),
+			wantNote: "mixes crlf and lf",
+		},
+		{
+			name:     "convert_lf_to_crlf",
+			rel:      "lf-to-crlf.md",
+			existed:  true,
+			old:      []byte("one\ntwo\n"),
+			new:      []byte("one\r\ntwo\r\n"),
+			wantNote: "from lf to crlf",
+		},
+		{
+			name:     "convert_crlf_to_lf",
+			rel:      "crlf-to-lf.md",
+			existed:  true,
+			old:      []byte("one\r\ntwo\r\n"),
+			new:      []byte("one\ntwo\n"),
+			wantNote: "from crlf to lf",
+		},
+		{
+			name:     "keep_existing_mixed_eol",
+			rel:      "keep-mixed.md",
+			existed:  true,
+			old:      []byte("keep1\r\nkeep2\n"),
+			new:      []byte("keep1\r\nkeep2\nadded\n"),
+			wantNote: "mixes crlf and lf",
+		},
+		{
+			name:     "keep_existing_bare_cr",
+			rel:      "keep-bare-cr.md",
+			existed:  true,
+			old:      []byte("untouched\rcr\nsecond\n"),
+			new:      []byte("untouched\rcr\nsecond-edited\n"),
+			wantNote: "bare carriage return",
+		},
+	}
+
+	for _, tc := range cases {
+		// 1. Direct apply on open path (docs/<rel>).
+		openRel := "docs/" + tc.rel
+		openAbs := filepath.Join(wsDir, openRel)
+		baseSHA := ""
+		if tc.existed {
+			if err := os.WriteFile(openAbs, tc.old, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			baseSHA = sha256Hex(tc.old)
+		}
+		wOpen, err := engA.Write(ctx, memory.WriteRequest{
+			Actor: "worker-1", TargetPath: openRel, BaseSHA: baseSHA,
+			Content: string(tc.new), Summary: "direct " + tc.name,
+		})
+		if err != nil || wOpen.Outcome != "applied" {
+			t.Fatalf("#250 direct %s failed: err=%v resp=%+v", tc.name, err, wOpen)
+		}
+		joinedNotes := strings.ToLower(strings.Join(wOpen.AdvisoryNotes, "; "))
+		if !strings.Contains(joinedNotes, tc.wantNote) {
+			t.Fatalf("#250 direct %s missing expected advisory note %q in %v", tc.name, tc.wantNote, wOpen.AdvisoryNotes)
+		}
+		gotOpen, _ := os.ReadFile(openAbs)
+		if !bytes.Equal(gotOpen, tc.new) || sha256Hex(gotOpen) != wOpen.PostSHA {
+			t.Fatalf("#250 direct %s exact bytes mismatch: got %q want %q", tc.name, gotOpen, tc.new)
+		}
+		// Revert direct apply -> restores exact original bytes (or removes added file).
+		if _, err := engA.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: wOpen.ProposalID, Decision: "revert", Actor: "worker-1", Reason: "revert " + tc.name,
+		}); err != nil {
+			t.Fatalf("#250 direct %s revert failed: %v", tc.name, err)
+		}
+		if tc.existed {
+			if gotRev, _ := os.ReadFile(openAbs); !bytes.Equal(gotRev, tc.old) {
+				t.Fatalf("#250 direct %s revert mismatch: got %q want %q", tc.name, gotRev, tc.old)
+			}
+		} else {
+			if _, serr := os.Stat(openAbs); !os.IsNotExist(serr) {
+				t.Fatalf("#250 direct %s revert did not remove newly added file", tc.name)
+			}
+		}
+
+		// 2. Queued proposal on gated/<rel> -> Machine B sync -> Resolve approve+apply -> Revert!
+		gatedRel := "gated/" + tc.rel
+		gatedAbs := filepath.Join(wsDir, gatedRel)
+		if tc.existed {
+			if err := os.WriteFile(gatedAbs, tc.old, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wQ, err := engA.Write(ctx, memory.WriteRequest{
+			Actor: "worker-1", TargetPath: gatedRel, BaseSHA: baseSHA,
+			Content: string(tc.new), Summary: "queued " + tc.name,
+		})
+		if err != nil || wQ.Outcome != "waits_for_approval" {
+			t.Fatalf("#250 queued %s failed: err=%v resp=%+v", tc.name, err, wQ)
+		}
+		if !strings.Contains(strings.ToLower(strings.Join(wQ.AdvisoryNotes, "; ")), tc.wantNote) {
+			t.Fatalf("#250 queued %s missing advisory note %q in %v", tc.name, tc.wantNote, wQ.AdvisoryNotes)
+		}
+		if _, err := engB.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+			t.Fatal(err)
+		}
+		propB, err := engB.getProposalByID(ctx, wQ.ProposalID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resB, err := engB.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: wQ.ProposalID, Decision: "approve", ApplyWrite: true,
+			ExpectedPatchRev: propB.PatchRev, ExpectedPatchSHA: propB.PatchSHA, Actor: "guardian-agent",
+		})
+		if err != nil || resB.Status != "applied" {
+			t.Fatalf("#250 queued %s resolve failed: err=%v resp=%+v", tc.name, err, resB)
+		}
+		gotQ, _ := os.ReadFile(gatedAbs)
+		if !bytes.Equal(gotQ, tc.new) || sha256Hex(gotQ) != wQ.PostSHA {
+			t.Fatalf("#250 queued %s exact bytes mismatch: got %q want %q", tc.name, gotQ, tc.new)
+		}
+		if _, err := engB.Resolve(ctx, memory.ResolveRequest{
+			ProposalID: wQ.ProposalID, Decision: "revert", Actor: "guardian-agent", Reason: "revert queued " + tc.name,
+		}); err != nil {
+			t.Fatalf("#250 queued %s revert failed: %v", tc.name, err)
+		}
+		if tc.existed {
+			if gotRev, _ := os.ReadFile(gatedAbs); !bytes.Equal(gotRev, tc.old) {
+				t.Fatalf("#250 queued %s revert mismatch: got %q want %q", tc.name, gotRev, tc.old)
+			}
+		} else {
+			if _, serr := os.Stat(gatedAbs); !os.IsNotExist(serr) {
+				t.Fatalf("#250 queued %s revert did not remove newly added file", tc.name)
+			}
+		}
+	}
+}

@@ -280,16 +280,24 @@ path_rules:
 		}
 	}
 
-	// 3. Bare CR and brand-new CRLF refused with specific real reasons (#218 pt 3 & 4).
-	if _, err := engA.Write(ctx, memory.WriteRequest{
+	// 3. Bare CR and brand-new CRLF allowed directly under #250 (Decision 9) with exact bytes & advisory notes.
+	wBareCR, err := engA.Write(ctx, memory.WriteRequest{
 		Actor: "worker-1", TargetPath: "docs/bare-cr.md", Content: "hello\rworld\n", Summary: "bare cr",
-	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "bare carriage return") {
-		t.Fatalf("#218: expected bare CR refusal naming bare carriage return, got %v", err)
+	})
+	if err != nil || wBareCR.Outcome != "applied" || !strings.Contains(strings.ToLower(strings.Join(wBareCR.AdvisoryNotes, ";")), "bare carriage return") {
+		t.Fatalf("#250: expected bare CR direct apply with advisory note, got resp=%+v err=%v", wBareCR, err)
 	}
-	if _, err := engA.Write(ctx, memory.WriteRequest{
+	if got, _ := os.ReadFile(filepath.Join(wsDir, "docs", "bare-cr.md")); string(got) != "hello\rworld\n" {
+		t.Fatalf("#250: bare CR bytes mismatch: got %q", string(got))
+	}
+	wNewCRLF, err := engA.Write(ctx, memory.WriteRequest{
 		Actor: "worker-1", TargetPath: "docs/new-crlf.md", Content: "a\r\nb\r\n", Summary: "new crlf",
-	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "crlf") {
-		t.Fatalf("#218: expected brand-new CRLF refusal naming CRLF, got %v", err)
+	})
+	if err != nil || wNewCRLF.Outcome != "applied" || !strings.Contains(strings.ToLower(strings.Join(wNewCRLF.AdvisoryNotes, ";")), "crlf") {
+		t.Fatalf("#250: expected brand-new CRLF direct apply with advisory note, got resp=%+v err=%v", wNewCRLF, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(wsDir, "docs", "new-crlf.md")); string(got) != "a\r\nb\r\n" {
+		t.Fatalf("#250: new CRLF bytes mismatch: got %q", string(got))
 	}
 }
 
