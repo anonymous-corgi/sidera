@@ -4357,10 +4357,11 @@ path_rules:
 		if !sawPendingWarn {
 			t.Fatalf("Arch P2a: expected sync_proposals warning while store offline, got %+v", syncOffline.Meta)
 		}
-		if dryLocal, err := engAdopted.Resolve(ctx, memory.ResolveRequest{
+		// #248 pt 1: Dry-run revert checks store availability identically to live revert.
+		if _, err := engAdopted.Resolve(ctx, memory.ResolveRequest{
 			ProposalID: "P-OUTAGE", Decision: "revert", DryRun: true, Actor: "guardian-agent",
-		}); err != nil || dryLocal.Meta["restore_sha"] != shaHex(orig) {
-			t.Fatalf("Arch P2a: local preview during outage should still work, got err=%v res=%+v", err, dryLocal)
+		}); !errors.Is(err, memory.ErrConflict) {
+			t.Fatalf("#248: expected dry-run revert during store outage to fail with ErrConflict, got err=%v", err)
 		}
 
 		// Bring proposal_store back ONLINE and run normal sync_proposals!

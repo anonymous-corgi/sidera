@@ -92,7 +92,7 @@ func (e *CoreEngine) Recall(ctx context.Context, req memory.RecallRequest) (memo
 		resp.Sources = sources
 		// #73 + #119: Batch last_referenced_at touch into a single SQL statement with
 		// a short 200ms drop-on-busy timeout, and skip completely when SkipTelemetry=true.
-		if len(sources) > 0 && !req.SkipTelemetry && !isExcludedTelemetryActor(req.Actor) {
+		if len(sources) > 0 && !req.SkipTelemetry && !isExcludedTelemetryActor(req.Actor) && e.handles != nil && e.handles.RW != nil {
 			tctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 			nowStr := e.nowRFC3339()
 			ph := strings.TrimRight(strings.Repeat("?,", len(sources)), ",")

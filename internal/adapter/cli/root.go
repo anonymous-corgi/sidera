@@ -20,7 +20,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // Commit may be injected via -ldflags "-X github.com/anonymous-corgi/sidera/internal/adapter/cli.Commit=<sha>".
 // When unset, BuildCommit() falls back automatically to Go's embedded VCS revision.
@@ -213,6 +213,7 @@ func NewRootCmd() *cobra.Command {
 
 			return mcpadapter.RunStdio(ctx, eng, mcpadapter.Options{
 				Version:        Version,
+				Commit:         BuildCommit(),
 				EnableResolve:  enableResolve && !disableResolve,
 				DisableResolve: !enableResolve || disableResolve,
 				DefaultActor:   defaultActor,
@@ -265,6 +266,7 @@ func NewRootCmd() *cobra.Command {
 				AdminToken:   adminToken,
 				AdminActor:   adminActor,
 				Version:      Version,
+				Commit:       BuildCommit(),
 				IsHumanActor: cfg.IsHumanActor,
 			})
 		},
@@ -528,6 +530,7 @@ func NewRootCmd() *cobra.Command {
 			case discRepairStoreMarker:
 				req.Mode = "repair_store_marker"
 				req.ProposalStoreDir = discPropDir
+				req.Force = discForce
 			case discRetireRootID != "":
 				req.Mode = "retire_root"
 				req.RootID = discRetireRootID
@@ -1149,7 +1152,7 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	watchCmd.Flags().StringVar(&watchCursor, "cursor", "", "Opaque cursor from previous watch call (omit to wait for new events; pass '0' to catch up from start)")
-	watchCmd.Flags().StringSliceVar(&watchKinds, "kind", nil, "Optional event kinds: direct_apply, proposal_pending, proposal_updated, proposal_reverted, signal_misleading, signal_zero_hit")
+	watchCmd.Flags().StringSliceVar(&watchKinds, "kind", nil, "Optional event kinds: direct_apply, proposal_pending, proposal_updated, proposal_reverted, curation_updated, signal_misleading, signal_zero_hit")
 	watchCmd.Flags().IntVar(&watchTimeout, "timeout", 0, "Max seconds to block waiting (0 = wait indefinitely until an event arrives or SIGINT/SIGTERM)")
 	watchCmd.Flags().IntVar(&watchPollMs, "poll-ms", 1000, "Internal store poll interval in ms (default 1000, min 50)")
 	watchCmd.Flags().IntVar(&watchLimit, "limit", 50, "Max events per wake-up batch")
@@ -1158,7 +1161,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// install-base — render embedded base rules, skills, policy, and wiring (#214)
 	// -----------------------------------------------------------------------
-	var ibOut, ibRootDir, ibRootID, ibSideraBin, ibConfigFile, ibPolicyFile, ibWorkerActor, ibMaintActor, ibHumanActor, ibHashesFile string
+	var ibOut, ibRootDir, ibRootID, ibSideraBin, ibConfigFile, ibPolicyFile, ibWorkerActor, ibMaintActor, ibHumanActor string
 	var ibDryRun, ibForce bool
 	installBaseCmd := &cobra.Command{
 		Use:   "install-base",
@@ -1186,7 +1189,6 @@ func NewRootCmd() *cobra.Command {
 				WorkerActor:      ibWorkerActor,
 				MaintenanceActor: ibMaintActor,
 				HumanActor:       ibHumanActor,
-				HashesFile:       ibHashesFile,
 				Version:          Version,
 				Commit:           BuildCommit(),
 				DryRun:           ibDryRun,
@@ -1207,7 +1209,6 @@ func NewRootCmd() *cobra.Command {
 	installBaseCmd.Flags().StringVar(&ibWorkerActor, "worker-actor", "worker-1", "Default worker actor placeholder")
 	installBaseCmd.Flags().StringVar(&ibMaintActor, "maintenance-actor", "guardian-agent", "Maintenance session actor placeholder")
 	installBaseCmd.Flags().StringVar(&ibHumanActor, "human-actor", "human-admin", "Configured human operator actor placeholder")
-	installBaseCmd.Flags().StringVar(&ibHashesFile, "hashes-file", "", "Optional path to SHA-256 checksums file")
 	installBaseCmd.Flags().BoolVar(&ibDryRun, "dry-run", false, "List files that would be rendered without writing to disk")
 	installBaseCmd.Flags().BoolVar(&ibForce, "force", false, "Overwrite existing modified files in --out")
 	rootCmd.AddCommand(installBaseCmd)
@@ -1215,7 +1216,7 @@ func NewRootCmd() *cobra.Command {
 	// -----------------------------------------------------------------------
 	// revert <proposal-id> (thin CLI alias over Resolve(decision="revert"))
 	// -----------------------------------------------------------------------
-	var revReason, revActor string
+	var revReason, revDeclaredReason, revActor string
 	var revForce, revDryRun bool
 	revertCmd := &cobra.Command{
 		Use:   "revert <proposal-id>",
@@ -1245,13 +1246,14 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			resp, err := eng.Resolve(cmd.Context(), memory.ResolveRequest{
-				Mode:       "single",
-				ProposalID: args[0],
-				Decision:   "revert",
-				DryRun:     revDryRun,
-				Force:      revForce,
-				Reason:     revReason,
-				Actor:      actor,
+				Mode:           "single",
+				ProposalID:     args[0],
+				Decision:       "revert",
+				DryRun:         revDryRun,
+				Force:          revForce,
+				Reason:         revReason,
+				DeclaredReason: revDeclaredReason,
+				Actor:          actor,
 			})
 			if err != nil {
 				return err
@@ -1260,6 +1262,7 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	revertCmd.Flags().StringVar(&revReason, "reason", "", "Reason for reverting")
+	revertCmd.Flags().StringVar(&revDeclaredReason, "declared-reason", "", "Optional declared bypass reason for review-gated paths: human_approved or high_confidence")
 	revertCmd.Flags().BoolVar(&revForce, "force", false, "Force revert even if target file changed after apply or proposal status is not applied (human-only on guardian roots)")
 	revertCmd.Flags().BoolVar(&revDryRun, "dry-run", false, "Validate revert checks without modifying disk or DB")
 	revertCmd.Flags().StringVar(&revActor, "actor", "", "Actor identity performing revert (required unless $SIDERA_ACTOR is set)")
@@ -1286,6 +1289,8 @@ func NewRootCmd() *cobra.Command {
 			policyErrs := eng.ValidateRootPolicies(cmd.Context())
 			policyWarns := eng.ValidateRootPolicyWarnings(cmd.Context())
 			docOut := map[string]any{
+				"version":        Version,
+				"commit":         BuildCommit(),
 				"database":       dbAbs,
 				"curation_file":  eng.CurationFilePath(),
 				"proposal_store": eng.ProposalStorePath(),

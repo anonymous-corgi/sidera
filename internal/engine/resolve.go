@@ -37,6 +37,9 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		if req.AllowProtected {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: allow_protected is only valid with decision=approve", memory.ErrInvalidInput)
 		}
+		if decl := strings.TrimSpace(req.DeclaredReason); decl != "" && !isValidDeclaredReason(strings.ToLower(decl)) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: unsupported declared_reason %q (expected human_approved or high_confidence)", memory.ErrInvalidInput, req.DeclaredReason)
+		}
 		return e.resolveRevert(ctx, req)
 	case "approve", "reject":
 		// #101 & #132: Reject mismatched flags consistently across CLI, MCP, and HTTP.
@@ -45,6 +48,9 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		}
 		if req.AllowProtected && decision != "approve" {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: allow_protected is only valid with decision=approve", memory.ErrInvalidInput)
+		}
+		if decl := strings.TrimSpace(req.DeclaredReason); decl != "" {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: declared_reason is only valid with decision=revert (not %q)", memory.ErrInvalidInput, decision)
 		}
 	default:
 		return memory.ResolveResponse{}, fmt.Errorf("%w: invalid decision %q (expected approve, reject, or revert)", memory.ErrInvalidInput, req.Decision)
@@ -55,6 +61,14 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 	// Markdown write-backs, and audit inserts, reading an in-memory merged view instead.
 	var prop memory.Proposal
 	if req.DryRun {
+		// #248 pt 1: Dry-run checks store availability & marker health identically to live resolve.
+		if _, propDir, _, enabled, serr := e.resolveProposalStoreDirs(""); serr != nil {
+			return memory.ResolveResponse{}, serr
+		} else if enabled {
+			if aerr := e.checkProposalStoreAvailable(ctx, propDir); aerr != nil {
+				return memory.ResolveResponse{}, aerr
+			}
+		}
 		var lerr error
 		prop, lerr = e.loadProposalReadOnly(ctx, req.ProposalID, !req.SkipSync)
 		if lerr != nil {
@@ -64,16 +78,14 @@ func (e *CoreEngine) Resolve(ctx context.Context, req memory.ResolveRequest) (me
 		if e.handles == nil || e.handles.RW == nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden)
 		}
-		unlock, err := e.acquireDBLock(ctx)
-		if err != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire resolve lock: %v", memory.ErrConflict, err)
-		}
-		defer func() { _ = unlock() }()
 
-		// #31 + #226 + #228: Refresh this proposal from Markdown under the lock so
-		// approve/reject never acts on a stale local DB revision, and ALWAYS check
-		// store availability/marker health BEFORE mutating local SQLite rows even
-		// when SkipSync is set.
+		// #247 pt 2: Do NOT hold DB .lock while syncing from disk, waiting for
+		// per-target locks, or writing to proposal_store. Single-proposal SQLite
+		// transitions are serialized by SQLite transactions + guarded CAS WHERE
+		// clauses, and file writes are serialized by cross-machine targetLock.
+		// #31 + #226 + #228: Refresh this proposal from Markdown so approve/reject
+		// never acts on a stale local DB revision, and ALWAYS check store
+		// availability/marker health BEFORE mutating local SQLite rows.
 		if !req.SkipSync {
 			if err := e.syncSingleProposalFromDisk(ctx, req.ProposalID); err != nil {
 				return memory.ResolveResponse{}, fmt.Errorf("sync proposal %q from markdown: %w", req.ProposalID, err)
@@ -1014,9 +1026,16 @@ func (e *CoreEngine) applyPatchWithSnapshot(
 		AppliedAt:  nowStr,
 		AppliedBy:  actor,
 	}
+	opSeq, prevOpID := e.allocateTargetOpSeq(ctx, tx, binding.RootID, binding.RelPath, opID)
 	boundPayload := withAppliedBinding(prop.Payload, binding)
 	boundPayload["applied_at"] = nowStr
 	boundPayload["op_id"] = opID
+	if opSeq > 0 {
+		boundPayload["op_seq"] = opSeq
+	}
+	if prevOpID != "" {
+		boundPayload["prev_op_id"] = prevOpID
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', snapshot_id = ?, payload_json = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,
@@ -1573,6 +1592,14 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	var prop memory.Proposal
 	var err error
 	if req.DryRun {
+		// #248 pt 1: Revert dry-run checks store availability & marker health identically to live revert.
+		if _, propDir, _, enabled, serr := e.resolveProposalStoreDirs(""); serr != nil {
+			return memory.ResolveResponse{}, serr
+		} else if enabled {
+			if aerr := e.checkProposalStoreAvailable(ctx, propDir); aerr != nil {
+				return memory.ResolveResponse{}, aerr
+			}
+		}
 		prop, err = e.loadProposalReadOnly(ctx, req.ProposalID, !req.SkipSync)
 		if err != nil {
 			return memory.ResolveResponse{}, err
@@ -1581,12 +1608,11 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		if e.handles == nil || e.handles.RW == nil {
 			return memory.ResolveResponse{}, fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden)
 		}
-		unlock, lerr := e.acquireDBLock(ctx)
-		if lerr != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("%w: acquire revert lock: %v", memory.ErrConflict, lerr)
-		}
-		defer func() { _ = unlock() }()
 
+		// #247 pt 2: Do NOT hold DB .lock while syncing from disk, waiting for
+		// targetLock, or writing to proposal_store. Target mutations are
+		// serialized by cross-machine targetLock and SQLite commit is guarded by
+		// a conditional status WHERE clause.
 		// Sync Markdown proposal store first so reverting after a DB rebuild still
 		// finds the proposal row and repairs any lagging write-backs (#106).
 		// #226 + #228: Always validate store availability & marker identity BEFORE
@@ -1786,7 +1812,12 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	if curExisted {
 		curSHA = sha256Hex(curBytes)
 	}
-	if !req.Force && curSHA != postSHA {
+	// #241 pt 2: If a previous revert restored the document (or deleted an added
+	// file) and crashed right before committing SQLite, disk already equals the
+	// revert's target pre-state; allow any revert-authorized actor to complete
+	// the revert record without requiring --force.
+	alreadyAtPreState := (existed && curExisted && strings.EqualFold(curSHA, preSHA)) || (!existed && !curExisted)
+	if !req.Force && curSHA != postSHA && !alreadyAtPreState {
 		return memory.ResolveResponse{}, fmt.Errorf(
 			"%w: refusing to revert %q: target file %q diverged after apply (current_sha=%q != post_sha=%q); human review required before overriding",
 			memory.ErrConflict, req.ProposalID, relPath, curSHA, postSHA,
@@ -1802,6 +1833,9 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			"post_sha":         postSHA,
 			"restore_sha":      preSHA,
 			"restored_existed": existed,
+		}
+		if alreadyAtPreState {
+			dryMeta["already_at_pre_state"] = true
 		}
 		if root.PromotionPolicy == "guardian" && !isHuman && !e.cfg.Lifecycle.GuardianLiveApply {
 			dryMeta["live_apply_blocked"] = true
@@ -1835,12 +1869,19 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, fmt.Errorf("write pre-revert safety snapshot mirror: %w", merr)
 	}
 
-	// #220 pt 4: Confirm target lock ownership right before mutating disk.
+	// #220 pt 4 & #252: Confirm target lock ownership AND revalidate destination
+	// confinement, exclusions, and disk state immediately before mutating disk.
 	if oerr := targetLock.VerifyOwnership(); oerr != nil {
 		return memory.ResolveResponse{}, fmt.Errorf("%w: %v", memory.ErrConflict, oerr)
 	}
+	if verr := e.revalidateTargetBeforeMutation(root, relPath, confined, curExisted, curSHA, true, root.PromotionPolicy == "guardian"); verr != nil {
+		return memory.ResolveResponse{}, verr
+	}
 
 	rollbackRevertDisk := func() {
+		if alreadyAtPreState {
+			return
+		}
 		if curExisted {
 			_ = fsutil.EnsureDir(filepath.Dir(confined), 0o755)
 			_ = atomicWriteFile(confined, curBytes, 0o644)
@@ -1849,16 +1890,18 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		}
 	}
 
-	if existed {
-		if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
-			return memory.ResolveResponse{}, err
-		}
-		if err := atomicWriteFile(confined, preContent, 0o644); err != nil {
-			return memory.ResolveResponse{}, fmt.Errorf("restore snapshot bytes: %w", err)
-		}
-	} else {
-		if err := os.Remove(confined); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return memory.ResolveResponse{}, fmt.Errorf("remove added file on revert: %w", err)
+	if !alreadyAtPreState {
+		if existed {
+			if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
+				return memory.ResolveResponse{}, err
+			}
+			if err := atomicWriteFile(confined, preContent, 0o644); err != nil {
+				return memory.ResolveResponse{}, fmt.Errorf("restore snapshot bytes: %w", err)
+			}
+		} else {
+			if err := os.Remove(confined); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return memory.ResolveResponse{}, fmt.Errorf("remove added file on revert: %w", err)
+			}
 		}
 	}
 
@@ -1882,16 +1925,27 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 		return memory.ResolveResponse{}, fmt.Errorf("insert pre-revert snapshot: %w", err)
 	}
 
-	revPayload := make(map[string]any, len(prop.Payload)+2)
+	opSeq, prevOpID := e.allocateTargetOpSeq(ctx, tx, root.RootID, relPath, opID)
+	revPayload := make(map[string]any, len(prop.Payload)+4)
 	for k, v := range prop.Payload {
 		revPayload[k] = v
 	}
 	revPayload["reverted_at"] = nowStr
 	revPayload["op_id"] = opID
+	if opSeq > 0 {
+		revPayload["op_seq"] = opSeq
+	}
+	if prevOpID != "" {
+		revPayload["prev_op_id"] = prevOpID
+	}
+	forceInt := 0
+	if req.Force {
+		forceInt = 1
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'reverted', payload_json = ?, resolved_at = ?, resolved_by = ?, resolution_note = ?
-		WHERE proposal_id = ?`,
-		marshalJSONString(revPayload, "{}"), nowStr, auditActor, req.Reason, req.ProposalID,
+		WHERE proposal_id = ? AND (? = 1 OR status = 'applied')`,
+		marshalJSONString(revPayload, "{}"), nowStr, auditActor, req.Reason, req.ProposalID, forceInt,
 	)
 	if err != nil {
 		rollbackRevertDisk()
@@ -1899,7 +1953,7 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		rollbackRevertDisk()
-		return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q not found in SQLite during revert commit", memory.ErrNotFound, req.ProposalID)
+		return memory.ResolveResponse{}, fmt.Errorf("%w: proposal %q is no longer in status 'applied' during revert commit", memory.ErrConflict, req.ProposalID)
 	}
 	if err := e.logAudit(ctx, tx, "proposal.revert", "proposal", req.ProposalID, auditActor,
 		map[string]any{"snapshot_id": snapID, "pre_revert_snapshot_id": preRevSnapID, "pre_revert_sha": curSHA, "force": req.Force},
@@ -1907,6 +1961,20 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 	); err != nil {
 		rollbackRevertDisk()
 		return memory.ResolveResponse{}, err
+	}
+	if _, _, _, evEnabled, evErr := e.resolveEventsDir(); evErr == nil && evEnabled {
+		if err := e.enqueueWatchEventsTx(ctx, tx, []memory.WatchEvent{{
+			EventID:    e.newID("ev"),
+			Kind:       "proposal_reverted",
+			ProposalID: req.ProposalID,
+			TargetRef:  prop.TargetRef,
+			Actor:      actor,
+			Summary:    req.Reason,
+			CreatedAt:  nowStr,
+		}}); err != nil {
+			rollbackRevertDisk()
+			return memory.ResolveResponse{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		rollbackRevertDisk()
@@ -1947,13 +2015,9 @@ func (e *CoreEngine) resolveRevert(ctx context.Context, req memory.ResolveReques
 			}),
 		}, nil
 	}
-	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
-		Kind:       "proposal_reverted",
-		ProposalID: req.ProposalID,
-		TargetRef:  updated.TargetRef,
-		Actor:      actor,
-		Summary:    req.Reason,
-	})
+	evCtx, evCancel := context.WithTimeout(context.Background(), watchEventImmediateWindow)
+	_ = e.flushPendingWatchEventsBounded(evCtx, false)
+	evCancel()
 	return memory.ResolveResponse{
 		Status:      "reverted",
 		Proposal:    &updated,
@@ -2323,9 +2387,16 @@ func (e *CoreEngine) reconcileAppliedFromMirror(ctx context.Context, prop memory
 		AppliedAt:  nowStr,
 		AppliedBy:  actor,
 	}
+	opSeq, prevOpID := e.allocateTargetOpSeq(ctx, tx, binding.RootID, binding.RelPath, opID)
 	boundPayload := withAppliedBinding(prop.Payload, binding)
 	boundPayload["applied_at"] = nowStr
 	boundPayload["op_id"] = opID
+	if opSeq > 0 {
+		boundPayload["op_seq"] = opSeq
+	}
+	if prevOpID != "" {
+		boundPayload["prev_op_id"] = prevOpID
+	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE proposals SET status = 'applied', snapshot_id = ?, payload_json = ?, resolved_at = ?, resolved_by = ?, applied_by = ?
 		WHERE proposal_id = ? AND patch_rev = ? AND status IN ('pending', 'contested', 'approved')`,

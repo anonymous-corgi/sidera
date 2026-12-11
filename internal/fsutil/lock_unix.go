@@ -74,3 +74,41 @@ func AcquireFileLock(ctx context.Context, lockPath string) (func() error, error)
 	}
 	return unlock, nil
 }
+
+// TryAcquireFileLock attempts to acquire an exclusive in-process + OS flock on
+// lockPath without blocking. Returns (unlock, true, nil) on success, or
+// (nil, false, nil) if another goroutine or process currently holds the lock.
+func TryAcquireFileLock(lockPath string) (func() error, bool, error) {
+	clean := filepath.Clean(lockPath)
+	if err := EnsureDir(filepath.Dir(clean), 0o755); err != nil {
+		return nil, false, fmt.Errorf("create lock dir: %w", err)
+	}
+	mu := getProcessMutex(clean)
+	if !mu.TryLock() {
+		return nil, false, nil
+	}
+	f, err := os.OpenFile(clean, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		mu.Unlock()
+		return nil, false, fmt.Errorf("open lock file %q: %w", clean, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		mu.Unlock()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("flock %q: %w", clean, err)
+	}
+	var once sync.Once
+	unlock := func() error {
+		var uerr error
+		once.Do(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			uerr = f.Close()
+			mu.Unlock()
+		})
+		return uerr
+	}
+	return unlock, true, nil
+}

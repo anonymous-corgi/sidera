@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -44,13 +45,83 @@ func (e *CoreEngine) acquireCrossMachineTargetLockHandle(ctx context.Context, ro
 			return nil, err
 		}
 		lockDir := filepath.Join(base, ".locks", lockName)
-		return fsutil.AcquireDirLockHandle(ctx, lockDir, actor, 45*time.Second)
+		return fsutil.AcquireDirLockHandle(ctx, lockDir, actor, fsutil.DefaultDirLockLease)
 	}
 	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
 		lockDir := filepath.Join(filepath.Dir(e.handles.Path), ".sidera-locks", lockName)
-		return fsutil.AcquireDirLockHandle(ctx, lockDir, actor, 45*time.Second)
+		return fsutil.AcquireDirLockHandle(ctx, lockDir, actor, fsutil.DefaultDirLockLease)
 	}
 	return nil, nil
+}
+
+type targetOpSeqState struct {
+	Seq  int64  `json:"seq"`
+	OpID string `json:"op_id,omitempty"`
+}
+
+// allocateTargetOpSeq allocates a strictly monotonic per-target operation
+// sequence number and records the preceding op_id while the caller ALREADY holds
+// the exclusive targetLock for (rootID, relPath) (#246). Ordering operations by
+// op_seq makes cross-machine convergence immune to wall-clock skew of any magnitude.
+// When called inside an open SQLite write tx on a store-less DB, pass tx so the
+// update runs on the same RW connection without waiting on MaxOpenConns(1).
+func (e *CoreEngine) allocateTargetOpSeq(ctx context.Context, tx queryExecer, rootID, relPath, opID string) (int64, string) {
+	key := strings.TrimSpace(rootID) + ":" + cleanRelPath(relPath)
+	base, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	if err == nil && enabled {
+		seqPath := filepath.Join(base, ".locks", sha256Hex([]byte(key))[:24]+".seq")
+		var st targetOpSeqState
+		if raw, rerr := os.ReadFile(seqPath); rerr == nil {
+			_ = json.Unmarshal(raw, &st)
+		}
+		prevOp := st.OpID
+		st.Seq++
+		st.OpID = opID
+		if data, merr := json.Marshal(st); merr == nil {
+			_ = fsutil.EnsureDir(filepath.Dir(seqPath), 0o755)
+			_ = atomicWriteFile(seqPath, data, 0o644)
+		}
+		return st.Seq, prevOp
+	}
+	qe := tx
+	if qe == nil && e.handles != nil && e.handles.RW != nil {
+		qe = e.handles.RW
+	}
+	if qe != nil {
+		metaKey := "target_op_seq:" + key
+		var st targetOpSeqState
+		var raw string
+		if qe.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaKey).Scan(&raw) == nil && raw != "" {
+			_ = json.Unmarshal([]byte(raw), &st)
+		}
+		prevOp := st.OpID
+		st.Seq++
+		st.OpID = opID
+		if data, merr := json.Marshal(st); merr == nil {
+			_, _ = qe.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, metaKey, string(data))
+		}
+		return st.Seq, prevOp
+	}
+	return 0, ""
+}
+
+func int64FromPayload(payload map[string]any, key string) int64 {
+	if len(payload) == 0 {
+		return 0
+	}
+	switch v := payload[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+	}
+	return 0
 }
 
 // revalidateTargetBeforeMutation enforces the shared pre-mutation safety checks
@@ -123,16 +194,6 @@ func (e *CoreEngine) resolveWriteDestination(ctx context.Context, rootID, target
 		return memory.RootEntry{}, "", fmt.Errorf("%w: invalid target_path %q", memory.ErrInvalidInput, targetPath)
 	}
 	return root, cleanRel, nil
-}
-
-// evaluateWriteLint checks diff size caps and content safety (secrets, PII,
-// prompt injection, hidden Unicode bidi characters) using the exact same linter
-// as Resolve.
-func evaluateWriteLint(rule EffectiveRule, pd *ParsedDiff, patch string) error {
-	if issues := LintPatchWithLimits(pd, patch, rule.MaxDiffLines, rule.MaxAddedLines, rule.MaxRemovedLines); len(issues) > 0 {
-		return fmt.Errorf("policy lint failed: %s", strings.Join(issues, "; "))
-	}
-	return nil
 }
 
 // findActorLatestOpenProposal finds the newest pending or contested non-delete
@@ -588,10 +649,18 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 		}
 		baseResp.Meta["policy_warnings"] = effRule.CancellationNotes
 	}
-	// #228: If revising an existing open proposal already touched by a non-human
-	// guardian actor, anti-self-approval makes the revised proposal awaiting_human,
-	// so report waits_for_human consistently with the worklist.
-	if changeKind != "delete" {
+	// #228 & #252: If the author is a non-human guardian/maintenance actor (or
+	// revises an open proposal previously touched by one), anti-self-approval
+	// means only a configured human can approve it — answer waits_for_human
+	// consistently on the first write, second write, and worklist.
+	if !isAdapterDefaultActor(actor) && !e.isHumanActor(actor) && isGuardianActor(actor) {
+		waitOutcome = "waits_for_human"
+		if !e.cfg.Lifecycle.GuardianLiveApply {
+			waitReason = fmt.Sprintf("lifecycle.guardian_live_apply is false and proposal is authored by guardian actor %q; requires human approval", actor)
+		} else {
+			waitReason = fmt.Sprintf("proposal is authored by guardian actor %q; requires human approval", actor)
+		}
+	} else if changeKind != "delete" {
 		if existingOpen, eerr := e.findActorLatestOpenProposal(ctx, actor, targetRef); eerr == nil && existingOpen != nil {
 			for _, auth := range collectProposalAuthors(*existingOpen) {
 				if !isAdapterDefaultActor(auth) && !e.isHumanActor(auth) && isGuardianActor(auth) {
@@ -711,6 +780,19 @@ func (e *CoreEngine) directApplyWrite(
 		if err != nil {
 			return "", "", false, err
 		}
+		if existing != nil {
+			// #244 pt 2: Refresh existing proposal from disk so expectedRev matches
+			// both SQLite and proposal_store before conditional update.
+			if serr := e.syncSingleProposalFromDisk(ctx, existing.ProposalID); serr == nil {
+				if refreshed, gerr := e.getProposalByID(ctx, existing.ProposalID); gerr == nil {
+					if refreshed.Status == "pending" || refreshed.Status == "contested" {
+						existing = &refreshed
+					} else {
+						existing = nil
+					}
+				}
+			}
+		}
 	}
 
 	pid := e.newID("prop")
@@ -773,14 +855,22 @@ func (e *CoreEngine) directApplyWrite(
 	}
 	mirrorPath, err := e.writeSnapshotMirror(mirror)
 	if err != nil && errors.Is(err, ErrSnapshotMirrorExists) {
-		// #217 pt 4: If a previous write crashed between creating the snapshot
-		// mirror and mutating the document, the leftover unapplied mirror still
-		// has AppliedAt=="" and disk still matches PreSHA/existed. Since we hold
-		// targetLock, safely remove the abandoned mirror and retry once.
+		// #217 pt 4 & #244 pt 1: Only treat an existing unapplied mirror as
+		// safely replaceable when disk STILL matches BOTH the old mirror's
+		// PreSHA/Existed AND our current baseSHA/existed (meaning the earlier
+		// write died BEFORE mutating disk). If the old mirror holds earlier bytes
+		// that differ from disk, NEVER remove it!
 		if oldMirror, mpath, lerr := e.loadSnapshotMirrorExactRevWithPath(pid, patchRev); lerr == nil && oldMirror != nil && strings.TrimSpace(oldMirror.AppliedAt) == "" {
-			if latestBytes, lrerr := os.ReadFile(confined); (lrerr == nil && existed && sha256Hex(latestBytes) == baseSHA) || (errors.Is(lrerr, os.ErrNotExist) && !existed) {
+			latestBytes, lrerr := os.ReadFile(confined)
+			diskMatchesOldPre := (lrerr == nil && oldMirror.Existed && strings.EqualFold(sha256Hex(latestBytes), oldMirror.PreSHA)) ||
+				(errors.Is(lrerr, os.ErrNotExist) && !oldMirror.Existed)
+			diskMatchesOurBase := (lrerr == nil && existed && strings.EqualFold(sha256Hex(latestBytes), baseSHA)) ||
+				(errors.Is(lrerr, os.ErrNotExist) && !existed)
+			if diskMatchesOldPre && diskMatchesOurBase {
 				_ = os.Remove(mpath)
 				mirrorPath, err = e.writeSnapshotMirror(mirror)
+			} else {
+				return "", "", false, fmt.Errorf("%w: existing pre-apply snapshot mirror %q holds earlier bytes (pre_sha=%q, existed=%v); refusing to overwrite mirror %q", memory.ErrConflict, oldMirror.SnapshotID, oldMirror.PreSHA, oldMirror.Existed, mpath)
 			}
 		}
 	}
@@ -859,6 +949,7 @@ func (e *CoreEngine) directApplyWrite(
 		AppliedAt:  nowStr,
 		AppliedBy:  actor,
 	}
+	opSeq, prevOpID := e.allocateTargetOpSeq(ctx, nil, root.RootID, relPath, opID)
 	payload := map[string]any{
 		"patch":             patch,
 		"direct_apply":      true,
@@ -868,6 +959,12 @@ func (e *CoreEngine) directApplyWrite(
 		"added_lines":       pd.AddedLines,
 		"removed_lines":     pd.RemovedLines,
 		"diff_lines":        pd.DiffLines,
+	}
+	if opSeq > 0 {
+		payload["op_seq"] = opSeq
+	}
+	if prevOpID != "" {
+		payload["prev_op_id"] = prevOpID
 	}
 	if unattributed {
 		payload["unattributed"] = true
@@ -893,48 +990,72 @@ func (e *CoreEngine) directApplyWrite(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO proposals (
-			proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
-			base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
-			evidence_ids_json, discussion_json, snapshot_id, status, created_by, revised_by,
-			authors_json, approved_patch_rev, approved_patch_sha, approved_by, applied_by,
-			created_at, resolved_at, resolved_by, resolution_note
-		) VALUES (?, 'file_patch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, 'applied', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(proposal_id) DO UPDATE SET
-			change_kind = excluded.change_kind,
-			risk_class = excluded.risk_class,
-			scope = excluded.scope,
-			target_ref = excluded.target_ref,
-			target_path = excluded.target_path,
-			base_sha = excluded.base_sha,
-			patch_rev = excluded.patch_rev,
-			patch_sha = excluded.patch_sha,
-			signature = excluded.signature,
-			summary = excluded.summary,
-			rationale = excluded.rationale,
-			payload_json = excluded.payload_json,
-			discussion_json = excluded.discussion_json,
-			snapshot_id = excluded.snapshot_id,
-			status = 'applied',
-			revised_by = excluded.revised_by,
-			authors_json = excluded.authors_json,
-			approved_patch_rev = excluded.approved_patch_rev,
-			approved_patch_sha = excluded.approved_patch_sha,
-			approved_by = excluded.approved_by,
-			applied_by = excluded.applied_by,
-			resolved_at = excluded.resolved_at,
-			resolved_by = excluded.resolved_by,
-			resolution_note = excluded.resolution_note`,
-		pid, changeKind, riskClass, scope, targetRef, relPath,
-		baseSHA, patchRev, patchSHA, fmt.Sprintf("write:%s", relPath), summary, rationale,
-		marshalJSONString(payload, "{}"), marshalJSONString(discussion, "[]"), snapID,
-		actor, actor, marshalJSONString(authors, "[]"),
-		patchRev, patchSHA, actor, actor,
-		createdAt, nowStr, actor, fmt.Sprintf("direct_apply:%s", applyCase),
-	); err != nil {
-		rollbackDisk()
-		return "", "", false, fmt.Errorf("upsert direct_apply proposal: %w", err)
+	// #244 pt 2: When revising an existing open proposal, conditionally require
+	// status IN ('pending', 'contested') AND patch_rev = expectedRev so a
+	// concurrent reject, approve, or revision by another actor is NEVER overwritten.
+	if existing != nil {
+		res, uerr := tx.ExecContext(ctx, `
+			UPDATE proposals SET
+				change_kind = ?,
+				risk_class = ?,
+				scope = ?,
+				target_ref = ?,
+				target_path = ?,
+				base_sha = ?,
+				patch_rev = ?,
+				patch_sha = ?,
+				signature = ?,
+				summary = ?,
+				rationale = ?,
+				payload_json = ?,
+				discussion_json = ?,
+				snapshot_id = ?,
+				status = 'applied',
+				revised_by = ?,
+				authors_json = ?,
+				approved_patch_rev = ?,
+				approved_patch_sha = ?,
+				approved_by = ?,
+				applied_by = ?,
+				resolved_at = ?,
+				resolved_by = ?,
+				resolution_note = ?
+			WHERE proposal_id = ? AND status IN ('pending', 'contested') AND patch_rev = ?`,
+			changeKind, riskClass, scope, targetRef, relPath,
+			baseSHA, patchRev, patchSHA, fmt.Sprintf("write:%s", relPath), summary, rationale,
+			marshalJSONString(payload, "{}"), marshalJSONString(discussion, "[]"), snapID,
+			actor, marshalJSONString(authors, "[]"),
+			patchRev, patchSHA, actor, actor,
+			nowStr, actor, fmt.Sprintf("direct_apply:%s", applyCase),
+			pid, existing.PatchRev,
+		)
+		if uerr != nil {
+			rollbackDisk()
+			return "", "", false, fmt.Errorf("update direct_apply proposal: %w", uerr)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			rollbackDisk()
+			return "", "", false, fmt.Errorf("%w: proposal %q was decided or revised concurrently before direct apply commit (expected open rev %d)", memory.ErrConflict, pid, existing.PatchRev)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO proposals (
+				proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
+				base_sha, patch_rev, patch_sha, signature, summary, rationale, payload_json,
+				evidence_ids_json, discussion_json, snapshot_id, status, created_by, revised_by,
+				authors_json, approved_patch_rev, approved_patch_sha, approved_by, applied_by,
+				created_at, resolved_at, resolved_by, resolution_note
+			) VALUES (?, 'file_patch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, 'applied', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			pid, changeKind, riskClass, scope, targetRef, relPath,
+			baseSHA, patchRev, patchSHA, fmt.Sprintf("write:%s", relPath), summary, rationale,
+			marshalJSONString(payload, "{}"), marshalJSONString(discussion, "[]"), snapID,
+			actor, actor, marshalJSONString(authors, "[]"),
+			patchRev, patchSHA, actor, actor,
+			createdAt, nowStr, actor, fmt.Sprintf("direct_apply:%s", applyCase),
+		); err != nil {
+			rollbackDisk()
+			return "", "", false, fmt.Errorf("insert direct_apply proposal: %w", err)
+		}
 	}
 
 	existedInt := 0
@@ -967,6 +1088,24 @@ func (e *CoreEngine) directApplyWrite(
 		return "", "", false, err
 	}
 
+	if storeEnabled {
+		if err := e.enqueueWatchEventsTx(ctx, tx, []memory.WatchEvent{{
+			EventID:       e.newID("ev"),
+			Kind:          "direct_apply",
+			ProposalID:    pid,
+			TargetRef:     targetRef,
+			ChangeKind:    changeKind,
+			Actor:         actor,
+			Case:          applyCase,
+			Summary:       summary,
+			AdvisoryNotes: advisoryNotes,
+			CreatedAt:     nowStr,
+		}}); err != nil {
+			rollbackDisk()
+			return "", "", false, err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		rollbackDisk()
 		return "", "", false, err
@@ -981,7 +1120,8 @@ func (e *CoreEngine) directApplyWrite(
 	}
 
 	// 5. Write proposal Markdown to shared store so all other machines see it,
-	//    then clear _writeback_pending and record source_file in SQLite (#217).
+	//    then clear _writeback_pending and record source_file in SQLite (#217),
+	//    then attempt a bounded immediate watch-event flush (#243 pts 3-4).
 	updated, gerr := e.getProposalByID(ctx, pid)
 	if gerr != nil {
 		return pid, snapID, true, nil
@@ -992,18 +1132,10 @@ func (e *CoreEngine) directApplyWrite(
 			return pid, snapID, true, nil
 		}
 		e.clearProposalWriteBackPending(ctx, pid, mdPath)
+		evCtx, evCancel := context.WithTimeout(context.Background(), watchEventImmediateWindow)
+		_ = e.flushPendingWatchEventsBounded(evCtx, true)
+		evCancel()
 	}
-	e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
-		Kind:          "direct_apply",
-		ProposalID:    pid,
-		TargetRef:     targetRef,
-		ChangeKind:    changeKind,
-		Actor:         actor,
-		Case:          applyCase,
-		Summary:       summary,
-		AdvisoryNotes: advisoryNotes,
-		CreatedAt:     nowStr,
-	})
 	return pid, snapID, false, nil
 }
 
@@ -1028,11 +1160,11 @@ func (e *CoreEngine) clearProposalWriteBackPending(ctx context.Context, proposal
 	_, _ = e.handles.RW.ExecContext(ctx, `UPDATE proposals SET payload_json = ? WHERE proposal_id = ?`, marshalJSONString(pm, "{}"), proposalID)
 }
 
-// proposalOpOrderKey returns a comparable (timestampNano, opID, proposalID)
+// proposalOpOrderKey returns a comparable (opSeq, timestampNano, opID, proposalID)
 // ordering tuple for applied or reverted file proposals so cross-machine sync
 // and direct_applies agree on "the latest operation on this target" even when
-// two operations occur within the same second (#222).
-func proposalOpOrderKey(status, resolvedAt, fallbackCreated string, payload map[string]any, proposalID string) (int64, string, string) {
+// machines' clocks differ by seconds or hours (#222, #246).
+func proposalOpOrderKey(status, resolvedAt, fallbackCreated string, payload map[string]any, proposalID string) (int64, int64, string, string) {
 	tsStr := ""
 	if status == "reverted" {
 		if v, ok := stringField(payload, "reverted_at"); ok && v != "" {
@@ -1057,11 +1189,15 @@ func proposalOpOrderKey(status, resolvedAt, fallbackCreated string, payload map[
 			ns = t2.UTC().UnixNano()
 		}
 	}
+	opSeq := int64FromPayload(payload, "op_seq")
 	opID, _ := stringField(payload, "op_id")
-	return ns, strings.TrimSpace(opID), strings.TrimSpace(proposalID)
+	return opSeq, ns, strings.TrimSpace(opID), strings.TrimSpace(proposalID)
 }
 
-func opOrderAfter(aNS int64, aOp, aPID string, bNS int64, bOp, bPID string) bool {
+func opOrderAfter(aSeq, aNS int64, aOp, aPID string, bSeq, bNS int64, bOp, bPID string) bool {
+	if aSeq > 0 && bSeq > 0 && aSeq != bSeq {
+		return aSeq > bSeq
+	}
 	if aOp != "" && bOp != "" && aOp != bOp {
 		if aNS != bNS {
 			return aNS > bNS
@@ -1142,6 +1278,25 @@ func (e *CoreEngine) buildDirectAppliesReport(ctx context.Context, scopePrefix, 
 			}
 			rows.Close()
 		}
+	} else if e.handles != nil && e.handles.RO != nil {
+		// #252: Even when proposal_store is readable, include any local direct
+		// applies whose Markdown write-back is still pending (_writeback_pending)
+		// so they are never invisible on their own machine.
+		seenIDs := make(map[string]bool, len(allProps))
+		for _, p := range allProps {
+			seenIDs[p.ProposalID] = true
+		}
+		if rows, qerr := e.handles.RO.QueryContext(ctx, `SELECT `+proposalSelectCols+` FROM proposals WHERE status IN ('applied', 'reverted')`); qerr == nil {
+			for rows.Next() {
+				if p, serr := scanProposal(rows); serr == nil {
+					if wb, _ := p.Payload["_writeback_pending"].(bool); wb && !seenIDs[p.ProposalID] {
+						allProps = append(allProps, p)
+						seenIDs[p.ProposalID] = true
+					}
+				}
+			}
+			rows.Close()
+		}
 	}
 
 	appliedTimeOf := func(p memory.Proposal) string {
@@ -1158,6 +1313,7 @@ func (e *CoreEngine) buildDirectAppliesReport(ctx context.Context, scopePrefix, 
 	// exact nanosecond + monotonic op_id order across ALL applied proposals
 	// (direct applies AND resolved proposals — #222 pt 4).
 	type latestOpKey struct {
+		seq  int64
 		ns   int64
 		opID string
 		pid  string
@@ -1171,10 +1327,10 @@ func (e *CoreEngine) buildDirectAppliesReport(ctx context.Context, scopePrefix, 
 		if tr == "" {
 			continue
 		}
-		ns, opID, pid := proposalOpOrderKey(p.Status, p.ResolvedAt, p.CreatedAt, p.Payload, p.ProposalID)
+		seq, ns, opID, pid := proposalOpOrderKey(p.Status, p.ResolvedAt, p.CreatedAt, p.Payload, p.ProposalID)
 		cur, exists := latestAppliedByTarget[tr]
-		if !exists || opOrderAfter(ns, opID, pid, cur.ns, cur.opID, cur.pid) {
-			latestAppliedByTarget[tr] = latestOpKey{ns: ns, opID: opID, pid: pid}
+		if !exists || opOrderAfter(seq, ns, opID, pid, cur.seq, cur.ns, cur.opID, cur.pid) {
+			latestAppliedByTarget[tr] = latestOpKey{seq: seq, ns: ns, opID: opID, pid: pid}
 		}
 	}
 

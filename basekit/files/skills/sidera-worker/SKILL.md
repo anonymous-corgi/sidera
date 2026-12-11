@@ -77,7 +77,7 @@ Named worker sessions can add search aliases, enrich summaries, or restore an ea
 ```
 
 MCP: `sidera_discover` (`mode="upsert_target"` with `add_aliases` / `enriched_summary`, or `mode="restore_curation"` with `restore_change_id`) and `sidera_catalog` (`view="curation_history"`).
-Use `--add-alias` (not `--alias`) when adding a term so existing curated aliases are preserved; front-matter `aliases` always remain active alongside curated aliases.
+Use `--add-alias` (not `--alias`) when adding a term so existing curated aliases are preserved; front-matter `aliases` always remain active alongside curated aliases. Restoring an older change restores the full entry to its state before that change (later edits to other fields on the entry are captured in the new `restore` record so the restore itself is reversible). Peer machines pick up new curation aliases on their next bare `sidera discover` (not `discover --sync-proposals`).
 
 ## Making Documents Findable by Recall
 
@@ -101,10 +101,10 @@ MCP: `sidera_reflect` with `mode="feedback"`, `feedback={target_key, signal, not
 
 ## Propose a Change Explicitly (Protected / Custom Diff)
 
-When you prefer to submit a unified diff proposal directly (for example on a `protected` path), read the resulting `proposal.proposal_id` from the JSON response and report it to the human:
+Ordinary adds, updates, and deletes use `sidera write` (`--delete`). When you prefer to submit a unified diff proposal directly (for example on a `protected` path that requires human review), read the resulting `proposal.proposal_id` from the JSON response and report it to the human:
 
 ```bash
-{{SIDERA_BIN}} --config {{CONFIG_FILE}} reflect propose --actor {{WORKER_ACTOR}} --kind file_patch --change-kind delete --target-ref {{ROOT_ID}}:<rel_path> --base-sha <sha256> --signature "delete:<rel_path>" --summary "<one line>" --rationale "<why>" --patch-file <diff_file>
+{{SIDERA_BIN}} --config {{CONFIG_FILE}} reflect propose --actor {{WORKER_ACTOR}} --kind file_patch --change-kind modify --target-ref {{ROOT_ID}}:rules/<file>.md --base-sha <sha256> --signature "modify:rules/<file>.md" --summary "<one line>" --rationale "<why>" --patch-file <diff_file>
 ```
 
 MCP: `sidera_reflect` with `mode="propose"`, `proposal={kind, change_kind, target_ref, base_sha, signature, summary, rationale, patch}`.

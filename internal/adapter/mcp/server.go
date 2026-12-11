@@ -10,18 +10,22 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const serverInstructions = `Sidera is a host-agnostic agent memory and knowledge atlas.
+const serverInstructions = `Sidera is a host-agnostic agent memory and knowledge atlas (7 worker tools by default; 9 tools when --enable-resolve is enabled for maintenance sessions).
 Follow progressive disclosure:
-1. Start a new context with sidera_catalog (L0 map) to see active scopes, scan_roots (read-only), write_roots (writable), indexed skills/knowledge, and registered external/task tables.
-2. Call sidera_recall (L1/L2) to retrieve ranked memories, matching skills/docs, and external/task tables in one shot (supports explain=true, skip_telemetry=true).
-3. Call sidera_record to store lessons/facts using 4-way admission (ADD, REINFORCE, SUPERSEDE, NOOP), override feedback, pin/unpin, or archive/restore.
-4. Call sidera_discover to presaturate workspaces, index new files, check drift (including untracked files and manifest.json), sync Markdown proposal_store files into local SQLite, recompute links/families, or register external/self-managed task tables.
-5. Call sidera_reflect to pull read-only Maintenance diagnostics (mode="diagnose"), manage proposal-level 4-way admission (mode="propose"), or report target usage/accuracy feedback (mode="feedback").
-6. sidera_resolve executes governed single-proposal transitions for Human operators or Guardian maintenance agent sessions (promotion_policy="guardian"). Also supports one-step rollback via decision="revert".`
+1. sidera_catalog: Read L0 map (view="l0"), compact index (view="index"), roots, targets, sources, proposals, curation_history, or audit events.
+2. sidera_recall: Retrieve ranked memories (with as_of and payload fetch), matching indexed skills/rules/domains/knowledge targets, and external/task sources.
+3. sidera_record: Store or evolve L1 memories using 4-way admission (ADD, REINFORCE, SUPERSEDE, NOOP), override feedback, pin/unpin, or archive/restore.
+4. sidera_discover: Presaturate workspaces, curate target metadata (upsert_target, remove_curation, rename_curation, restore_curation), check drift, sync proposal_store, recompute links/families, or register external tables (root lifecycle, promotion_policy, and repair_store_marker require --enable-resolve).
+5. sidera_reflect: Pull read-only Maintenance diagnostics (mode="diagnose"), manage proposal-level 4-way admission (mode="propose"), report target feedback (mode="feedback": adopted|verified|misleading|clear_misleading), or manage maintenance dismissals/compaction (mode="dismiss" / mode="compact_signals" require --enable-resolve).
+6. sidera_write: Add, update, or delete one document under a writable root with automatic diffing, locking, snapshotting, and policy enforcement.
+7. sidera_revert: Revert an applied document change using its pre-write snapshot (permitted wherever the caller's write would apply directly).
+8. sidera_resolve (--enable-resolve): Execute governed approve/reject/revert transitions for Guardian maintenance sessions.
+9. sidera_watch (--enable-resolve): Block until new store events (direct_apply, proposal_pending, proposal_updated, proposal_reverted, curation_updated, signal_misleading, signal_zero_hit) arrive.`
 
 // Options configures the thin MCP server adapter.
 type Options struct {
 	Version string
+	Commit  string
 	// EnableResolve opts into exposing sidera_resolve and privileged curation
 	// writes over MCP (#97b). Default is false (safe for worker sessions).
 	EnableResolve bool
@@ -47,7 +51,11 @@ func isRestrictedTargetMutation(in memory.DiscoverRequest) bool {
 func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	ver := opts.Version
 	if ver == "" {
-		ver = "0.3.0"
+		ver = "0.5.0"
+	}
+	implVer := ver
+	if c := strings.TrimSpace(opts.Commit); c != "" && c != "unknown" {
+		implVer = fmt.Sprintf("%s (%s)", ver, c)
 	}
 	sessionActor := strings.TrimSpace(opts.DefaultActor)
 	if sessionActor == "" {
@@ -76,7 +84,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 	s := mcp.NewServer(
 		&mcp.Implementation{
 			Name:    "sidera",
-			Version: ver,
+			Version: implVer,
 		},
 		&mcp.ServerOptions{
 			Instructions: serverInstructions,
@@ -85,7 +93,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_catalog",
-		Description: "Read Sidera's L0 knowledge atlas (scopes, scan/write roots, indexed targets, registered external/task tables, pending proposals) or inspect views: roots, targets, sources, proposals, audit.",
+		Description: "Read Sidera's L0 knowledge atlas (scopes, scan/write roots, indexed targets, registered external/task tables, pending proposals) or inspect views: l0, index, roots, targets, sources, proposals, curation_history, audit.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.CatalogRequest) (*mcp.CallToolResult, memory.CatalogResponse, error) {
 		out, err := eng.Catalog(ctx, in)
 		return nil, out, err
@@ -126,7 +134,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_discover",
-		Description: "Map the host environment: register scan/write roots, presaturate directories, upsert targets, recompute links/families, check drift (with untracked files & manifest.json), sync Markdown proposals, or register external/self-managed tables.",
+		Description: "Map and curate the host environment: presaturate directories, curate targets (upsert_target, remove_curation, rename_curation, restore_curation), recompute links/families, check drift, sync Markdown proposals, register external tables, or (with --enable-resolve) register/retire roots and repair_store_marker.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.DiscoverRequest) (*mcp.CallToolResult, memory.DiscoverResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.DiscoverResponse{}, err
@@ -152,7 +160,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 				if strings.EqualFold(strings.TrimSpace(in.Mode), "register_root") {
 					return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: registering a new root requires guardian/admin privilege", memory.ErrForbidden)
 				}
-				return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and metadata mutations require guardian/admin privilege; submit a proposal or feedback instead", memory.ErrForbidden)
+				return nil, memory.DiscoverResponse{}, fmt.Errorf("%w: privileged root lifecycle, promotion_policy, or store marker mutations require guardian/admin privilege (--enable-resolve)", memory.ErrForbidden)
 			}
 		}
 		if strings.TrimSpace(in.Actor) == "" {
@@ -164,7 +172,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "sidera_reflect",
-		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), or target usage/accuracy feedback (mode=feedback: adopted|verified|misleading|clear_misleading).",
+		Description: "Read-only diagnostic worklist (mode=diagnose), proposal-level 4-way admission (mode=propose), target usage/accuracy feedback (mode=feedback: adopted|verified|misleading|clear_misleading), or (with --enable-resolve) worklist dismissals (mode=dismiss) and signal/event compaction (mode=compact_signals).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.ReflectRequest) (*mcp.CallToolResult, memory.ReflectResponse, error) {
 		if err := rejectHumanActor(in.Actor); err != nil {
 			return nil, memory.ReflectResponse{}, err
@@ -244,7 +252,7 @@ func NewServer(eng memory.Engine, opts Options) *mcp.Server {
 
 		mcp.AddTool(s, &mcp.Tool{
 			Name:        "sidera_watch",
-			Description: "Block until new store events (direct applies, pending proposals, reverts, or cross-machine signals) arrive after cursor, or timeout elapses. Keeps MCP timeout bounded (default 55s, max 300s).",
+			Description: "Block until new store events (direct_apply, proposal_pending, proposal_updated, proposal_reverted, curation_updated, signal_misleading, signal_zero_hit) arrive after cursor, or timeout elapses. Keeps MCP timeout bounded (default 55s, max 300s).",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in memory.WatchRequest) (*mcp.CallToolResult, memory.WatchResponse, error) {
 			if in.TimeoutSeconds <= 0 {
 				in.TimeoutSeconds = 55

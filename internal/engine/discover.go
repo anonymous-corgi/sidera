@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
-	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 	"gopkg.in/yaml.v3"
 )
@@ -107,10 +106,13 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 		// targets modified, added, deleted, or reverted by Sidera on other machines.
 		bootstrapped, targetsSynced, targetsRemoved, recWarns := e.reconcileTargetsAfterProposalSync(ctx)
 		rep.Warnings = append(rep.Warnings, recWarns...)
-		// #212: Flush any locally-buffered offline usage signals into the shared store.
+		// #212, #240, #243: Flush any locally-buffered offline usage signals,
+		// curation history records, and watch events into the shared store (bounded).
 		signalsFlushed := e.flushPendingUsageSignals(ctx)
+		curHistFlushed := e.flushPendingCurationHistory(ctx)
+		eventsFlushed := e.flushPendingWatchEvents(ctx)
 		var meta map[string]any
-		if len(rep.Warnings) > 0 || repaired > 0 || bootstrapped > 0 || targetsSynced > 0 || targetsRemoved > 0 || signalsFlushed > 0 {
+		if len(rep.Warnings) > 0 || repaired > 0 || bootstrapped > 0 || targetsSynced > 0 || targetsRemoved > 0 || signalsFlushed > 0 || curHistFlushed > 0 || eventsFlushed > 0 {
 			meta = map[string]any{}
 			if len(rep.Warnings) > 0 {
 				meta["warnings"] = rep.Warnings
@@ -129,6 +131,12 @@ func (e *CoreEngine) Discover(ctx context.Context, req memory.DiscoverRequest) (
 			}
 			if signalsFlushed > 0 {
 				meta["signals_flushed"] = signalsFlushed
+			}
+			if curHistFlushed > 0 {
+				meta["curation_history_flushed"] = curHistFlushed
+			}
+			if eventsFlushed > 0 {
+				meta["events_flushed"] = eventsFlushed
 			}
 		}
 		return memory.DiscoverResponse{
@@ -509,6 +517,10 @@ func (e *CoreEngine) adoptRootID(
 			`UPDATE sidera_meta SET key = ? WHERE key = ?`,
 			[]any{rootFullScannedMetaPrefix + newID, rootFullScannedMetaPrefix + oldID},
 		},
+		{
+			`UPDATE sidera_meta SET key = ? WHERE key = ?`,
+			[]any{rootPartialOnlyMetaPrefix + newID, rootPartialOnlyMetaPrefix + oldID},
+		},
 	}
 	for _, st := range rewriteStmts {
 		if _, err := tx.ExecContext(ctx, st.sql, st.args...); err != nil {
@@ -590,7 +602,7 @@ func (e *CoreEngine) adoptRootID(
 
 	// Best-effort rekey matching entries in curation.yaml as well.
 	if curPath := e.CurationFilePath(); curPath != "" {
-		if unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock"); lerr == nil {
+		if unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, actor); lerr == nil {
 			if ov, oerr := e.loadCurationOverlay(); oerr == nil && len(ov.Targets) > 0 {
 				changed := false
 				updated := make(map[string]CurationEntry, len(ov.Targets))
@@ -606,7 +618,7 @@ func (e *CoreEngine) adoptRootID(
 					}
 					updated[nk] = v
 				}
-				if changed {
+				if changed && verifyLock() == nil {
 					ov.Targets = updated
 					_ = e.saveCurationOverlay(ov)
 				}
@@ -1155,8 +1167,9 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	var overlayEntry CurationEntry
 	var beforeEntry CurationEntry
 	var curationChangeID string
+	var curationHistoryPending bool
 	if hasCuration {
-		unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+		unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, req.Actor)
 		if lerr != nil {
 			return memory.DiscoverResponse{}, fmt.Errorf("acquire curation lock: %w", lerr)
 		}
@@ -1166,13 +1179,7 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 			return memory.DiscoverResponse{}, oerr
 		}
 		cur := ov.Targets[targetKey]
-		beforeEntry = cur
-		if len(cur.Aliases) > 0 {
-			beforeEntry.Aliases = append([]string(nil), cur.Aliases...)
-		}
-		if len(cur.Tags) > 0 {
-			beforeEntry.Tags = append([]string(nil), cur.Tags...)
-		}
+		beforeEntry = cloneCurationEntry(cur)
 		if req.ClearRole {
 			cur.Role = ""
 		} else if req.Role != "" {
@@ -1266,13 +1273,17 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		cur.UpdatedAt = nowStr
 		cur.UpdatedBy = defaultActor(req.Actor)
 		ov.Targets[targetKey] = cur
+		if verr := verifyLock(); verr != nil {
+			_ = unlock()
+			return memory.DiscoverResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
+		}
 		if serr := e.saveCurationOverlay(ov); serr != nil {
 			_ = unlock()
 			return memory.DiscoverResponse{}, serr
 		}
 		_ = unlock()
 		overlayEntry = cur
-		curationChangeID = e.recordCurationChange(ctx, "upsert", targetKey, "", req.Actor, &beforeEntry, &overlayEntry, nil)
+		curationChangeID, curationHistoryPending = e.recordCurationChange(ctx, "upsert", targetKey, "", req.Actor, &beforeEntry, &overlayEntry, nil, nil, nil, nil)
 	} else {
 		ov, oerr := e.loadCurationOverlay()
 		if oerr == nil {
@@ -1297,6 +1308,13 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 		}
 	}
 
+	// #245: If this brand-new root has never been scanned in full and currently
+	// has 0 active rows, mark it partial-only before inserting a single target so
+	// recall / sync_proposals still bootstrap the rest of the root without
+	// affecting pre-0.5.0 DBs that already have indexed rows.
+	if !e.isRootFullScanned(ctx, root.RootID) {
+		e.markRootPartialOnly(ctx, root.RootID)
+	}
 	rowInput := mergeTargetPrecedence(root, relSlash, meta, effectiveHash, overlayEntry, &req)
 	// When curation.yaml is active (or a curation write just occurred), write the
 	// exact resolved values without carrying forward stale cleared SQLite columns (#110).
@@ -1333,6 +1351,9 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	if curationChangeID != "" {
 		respMeta["change_id"] = curationChangeID
 	}
+	if curationHistoryPending {
+		respMeta["history_pending"] = true
+	}
 	// #144: Warn when --superseded-by names no active live target.
 	if hasCuration && strings.TrimSpace(req.SupersededBy) != "" {
 		sb := strings.TrimSpace(req.SupersededBy)
@@ -1364,7 +1385,7 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 	targetKey := makeTargetKey(strings.TrimSpace(req.RootID), relSlash)
 	curPath := e.CurationFilePath()
 
-	unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, req.Actor)
 	if lerr != nil {
 		return memory.DiscoverResponse{}, fmt.Errorf("acquire curation lock: %w", lerr)
 	}
@@ -1375,7 +1396,12 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 	}
 	beforeEntry, existedInOverlay := ov.Targets[targetKey]
 	if existedInOverlay {
+		beforeEntry = cloneCurationEntry(beforeEntry)
 		delete(ov.Targets, targetKey)
+		if verr := verifyLock(); verr != nil {
+			_ = unlock()
+			return memory.DiscoverResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
+		}
 		if serr := e.saveCurationOverlay(ov); serr != nil {
 			_ = unlock()
 			return memory.DiscoverResponse{}, serr
@@ -1383,8 +1409,9 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 	}
 	_ = unlock()
 	changeID := ""
+	historyPending := false
 	if existedInOverlay {
-		changeID = e.recordCurationChange(ctx, "remove", targetKey, "", req.Actor, &beforeEntry, nil, nil)
+		changeID, historyPending = e.recordCurationChange(ctx, "remove", targetKey, "", req.Actor, &beforeEntry, nil, nil, nil, nil, nil)
 	}
 
 	// Refresh DB row if target exists on disk (preserving drift baseline for
@@ -1430,6 +1457,9 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 	if changeID != "" {
 		metaOut["change_id"] = changeID
 	}
+	if historyPending {
+		metaOut["history_pending"] = true
+	}
 	return memory.DiscoverResponse{
 		Status:  "ok",
 		Targets: targets,
@@ -1462,7 +1492,7 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 	}
 	curPath := e.CurationFilePath()
 
-	unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock")
+	unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, req.Actor)
 	if lerr != nil {
 		return memory.DiscoverResponse{}, fmt.Errorf("acquire curation lock: %w", lerr)
 	}
@@ -1476,12 +1506,13 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		_ = unlock()
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation entry %q not found in curation.yaml", memory.ErrNotFound, oldKey)
 	}
-	entry := origEntry
+	origEntry = cloneCurationEntry(origEntry)
+	entry := cloneCurationEntry(origEntry)
 	// #142: Refuse silently overwriting an existing curated destination unless --merge or --force is given.
 	destEntry, destExists := ov.Targets[newKey]
 	var destBeforePtr *CurationEntry
 	if destExists {
-		dc := destEntry
+		dc := cloneCurationEntry(destEntry)
 		destBeforePtr = &dc
 	}
 	merged := false
@@ -1508,23 +1539,34 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		entry CurationEntry
 	}
 	var rewrittenList []rewrittenRef
+	var affectedBefore, affectedAfter map[string]CurationEntry
 	for k, v := range ov.Targets {
 		if v.SupersededBy == oldKey {
+			if affectedBefore == nil {
+				affectedBefore = make(map[string]CurationEntry)
+				affectedAfter = make(map[string]CurationEntry)
+			}
+			affectedBefore[k] = cloneCurationEntry(v)
 			v.SupersededBy = newKey
 			v.UpdatedAt = nowStr
 			v.UpdatedBy = defaultActor(req.Actor)
 			ov.Targets[k] = v
+			affectedAfter[k] = cloneCurationEntry(v)
 			rewrittenList = append(rewrittenList, rewrittenRef{key: k, entry: v})
 		}
 	}
 	sort.Slice(rewrittenList, func(i, j int) bool { return rewrittenList[i].key < rewrittenList[j].key })
 	rewrittenRefs := len(rewrittenList)
+	if verr := verifyLock(); verr != nil {
+		_ = unlock()
+		return memory.DiscoverResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
+	}
 	if serr := e.saveCurationOverlay(ov); serr != nil {
 		_ = unlock()
 		return memory.DiscoverResponse{}, serr
 	}
 	_ = unlock()
-	changeID := e.recordCurationChange(ctx, "rename", oldKey, newKey, req.Actor, &origEntry, &entry, destBeforePtr)
+	changeID, historyPending := e.recordCurationChange(ctx, "rename", oldKey, newKey, req.Actor, &origEntry, nil, destBeforePtr, &entry, affectedBefore, affectedAfter)
 
 	// Mark old DB row missing if old file is gone, rewrite DB superseded_by, and re-index new file if present.
 	_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE superseded_by = ?`, newKey, nowStr, oldKey)
@@ -1568,19 +1610,23 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 			map[string]any{"superseded_by": newKey, "reason": "rename_curation_rewrite", "curation_file": curPath, "curation_entry": rw.entry},
 		)
 	}
+	renameMeta := map[string]any{
+		"change_id":               changeID,
+		"old_key":                 oldKey,
+		"new_key":                 newKey,
+		"rewritten_superseded_by": rewrittenRefs,
+		"merged":                  merged,
+		"overwritten":             overwritten,
+		"curation_file":           curPath,
+	}
+	if historyPending {
+		renameMeta["history_pending"] = true
+	}
 	return memory.DiscoverResponse{
 		Status:       "ok",
 		IndexedCount: len(targets),
 		Targets:      targets,
-		Meta: map[string]any{
-			"change_id": changeID,
-			"old_key":                 oldKey,
-			"new_key":                 newKey,
-			"rewritten_superseded_by": rewrittenRefs,
-			"merged":                  merged,
-			"overwritten":             overwritten,
-			"curation_file":           curPath,
-		},
+		Meta:         renameMeta,
 	}, nil
 }
 
@@ -1678,6 +1724,13 @@ func (e *CoreEngine) reindexSingleTargetWithPre(
 		return merr
 	}
 	targetKey := makeTargetKey(root.RootID, relPath)
+	// #245: If this root has never been scanned in full yet (0 active indexed
+	// rows), mark it partial-only before inserting this single target so recall
+	// and sync_proposals still bootstrap the remaining pre-existing files on disk
+	// without re-scanning upgraded pre-0.5.0 DBs.
+	if !e.isRootFullScanned(ctx, root.RootID) {
+		e.markRootPartialOnly(ctx, root.RootID)
+	}
 
 	var prevHash, prevChangedAt, prevRole, prevScope, prevTitle, prevSummary, prevTags string
 	var prevKnowledgeKind, prevVolatility, prevCanonicalStatus, prevSupersededBy string
@@ -2071,14 +2124,43 @@ func (e *CoreEngine) rootHasIndexableFile(root memory.RootEntry) bool {
 	return found
 }
 
-const rootFullScannedMetaPrefix = "root_full_scanned:"
+const (
+	rootFullScannedMetaPrefix = "root_full_scanned:"
+	rootPartialOnlyMetaPrefix = "root_partial_only:"
+)
 
+// isRootFullScanned reports whether rootID has already been scanned in full
+// (#224 pt 3, #245). Pre-c401a29 DBs that already hold active indexed rows for
+// rootID without a root_partial_only marker are treated as already scanned in
+// full (with zero DB writes, keeping read-only recall working cleanly!).
 func (e *CoreEngine) isRootFullScanned(ctx context.Context, rootID string) bool {
 	if e.handles == nil || e.handles.RO == nil || strings.TrimSpace(rootID) == "" {
 		return false
 	}
 	var val string
-	return e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rootID).Scan(&val) == nil && strings.TrimSpace(val) != ""
+	if e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rootID).Scan(&val) == nil && strings.TrimSpace(val) != "" {
+		return true
+	}
+	var partial string
+	if e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, rootPartialOnlyMetaPrefix+rootID).Scan(&partial) == nil && strings.TrimSpace(partial) != "" {
+		return false
+	}
+	var cnt int
+	if e.handles.RO.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE root_id = ? AND status = 'active'`, rootID).Scan(&cnt) == nil && cnt > 0 {
+		return true
+	}
+	return false
+}
+
+func (e *CoreEngine) markRootPartialOnly(ctx context.Context, rootID string) {
+	if e.handles == nil || e.handles.RW == nil || strings.TrimSpace(rootID) == "" {
+		return
+	}
+	_, _ = e.handles.RW.ExecContext(ctx, `
+		INSERT INTO sidera_meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		rootPartialOnlyMetaPrefix+rootID, e.nowRFC3339(),
+	)
 }
 
 func (e *CoreEngine) markRootFullScanned(ctx context.Context, rootID string) {
@@ -2090,6 +2172,7 @@ func (e *CoreEngine) markRootFullScanned(ctx context.Context, rootID string) {
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		rootFullScannedMetaPrefix+rootID, e.nowRFC3339(),
 	)
+	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootPartialOnlyMetaPrefix+rootID)
 }
 
 func (e *CoreEngine) clearRootFullScanned(ctx context.Context, rootID string) {
@@ -2097,6 +2180,7 @@ func (e *CoreEngine) clearRootFullScanned(ctx context.Context, rootID string) {
 		return
 	}
 	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rootID)
+	_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootPartialOnlyMetaPrefix+rootID)
 }
 
 // ensureRootsIndexedForRecall guarantees that recall never silently answers 0
@@ -2185,6 +2269,7 @@ func (e *CoreEngine) reconcileTargetsAfterProposalSync(ctx context.Context) (boo
 		preSHA     string
 		postSHA    string
 		preContent []byte
+		opSeq      int64
 		orderNS    int64
 		opID       string
 	}
@@ -2200,13 +2285,13 @@ func (e *CoreEngine) reconcileTargetsAfterProposalSync(ctx context.Context) (boo
 		op.relPath = cleanRelPath(op.relPath)
 		op.existed = existedInt == 1
 		pm := unmarshalMap(payloadJSON)
-		op.orderNS, op.opID, _ = proposalOpOrderKey(op.status, resolvedAt, snapCreated, pm, op.propID)
+		op.opSeq, op.orderNS, op.opID, _ = proposalOpOrderKey(op.status, resolvedAt, snapCreated, pm, op.propID)
 		key := makeTargetKey(op.rootID, op.relPath)
 		cur, exists := latestByTarget[key]
 		if !exists {
 			latestByTarget[key] = op
 			targetKeys = append(targetKeys, key)
-		} else if opOrderAfter(op.orderNS, op.opID, op.propID, cur.orderNS, cur.opID, cur.propID) {
+		} else if opOrderAfter(op.opSeq, op.orderNS, op.opID, op.propID, cur.opSeq, cur.orderNS, cur.opID, cur.propID) {
 			latestByTarget[key] = op
 		}
 	}

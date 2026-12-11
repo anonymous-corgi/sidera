@@ -292,7 +292,6 @@ func HasCurationFields(req memory.DiscoverRequest) bool {
 		strings.TrimSpace(req.Title) != "" ||
 		strings.TrimSpace(req.Summary) != "" ||
 		len(req.Tags) > 0 ||
-		strings.TrimSpace(req.PromotionPolicy) != "" ||
 		strings.TrimSpace(req.KnowledgeKind) != "" ||
 		strings.TrimSpace(req.Volatility) != "" ||
 		strings.TrimSpace(req.CanonicalStatus) != "" ||

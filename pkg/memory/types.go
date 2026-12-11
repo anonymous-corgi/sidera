@@ -232,18 +232,22 @@ type TargetCurationState struct {
 }
 
 // CurationChangeRecord records one curation mutation with before/after values
-// so maintenance sessions on any machine can review and restore earlier values (#236).
+// so maintenance sessions on any machine can review and restore earlier values (#236, #240).
 type CurationChangeRecord struct {
-	ChangeID     string               `json:"change_id"`
-	Op           string               `json:"op"` // upsert | rename | remove | restore
-	TargetKey    string               `json:"target_key"`
-	NewTargetKey string               `json:"new_target_key,omitempty"`
-	Actor        string               `json:"actor"`
-	MachineID    string               `json:"machine_id,omitempty"`
-	CreatedAt    string               `json:"created_at"`
-	Before       *TargetCurationState `json:"before,omitempty"`
-	After        *TargetCurationState `json:"after,omitempty"`
-	DestBefore   *TargetCurationState `json:"dest_before,omitempty"`
+	ChangeID       string                          `json:"change_id"`
+	Op             string                          `json:"op"` // upsert | rename | remove | restore | verified
+	TargetKey      string                          `json:"target_key"`
+	NewTargetKey   string                          `json:"new_target_key,omitempty"`
+	Actor          string                          `json:"actor"`
+	MachineID      string                          `json:"machine_id,omitempty"`
+	CreatedAt      string                          `json:"created_at"`
+	Before         *TargetCurationState            `json:"before,omitempty"`
+	After          *TargetCurationState            `json:"after,omitempty"`
+	DestBefore     *TargetCurationState            `json:"dest_before,omitempty"`
+	DestAfter      *TargetCurationState            `json:"dest_after,omitempty"`
+	AffectedBefore map[string]*TargetCurationState `json:"affected_before,omitempty"`
+	AffectedAfter  map[string]*TargetCurationState `json:"affected_after,omitempty"`
+	Pending        bool                            `json:"pending,omitempty"`
 }
 
 // IndexEntry is a compact one-line-per-document catalog entry (#213).
@@ -628,17 +632,19 @@ type DirectApplyEntry struct {
 // UsageSignal is a cross-machine zero-hit query or target feedback event
 // propagated through <proposal_store>/signals/ (#212).
 type UsageSignal struct {
-	SignalID    string `json:"signal_id"`
-	Kind        string `json:"kind"` // zero_hit_query | target_feedback
-	MachineID   string `json:"machine_id"`
-	Actor       string `json:"actor"`
-	CreatedAt   string `json:"created_at"`
-	Query       string `json:"query,omitempty"`
-	Scope       string `json:"scope,omitempty"`
-	TargetKey   string `json:"target_key,omitempty"`
-	Signal      string `json:"signal,omitempty"` // misleading | adopted | verified | clear_misleading
-	Note        string `json:"note,omitempty"`
-	ContentHash string `json:"content_hash,omitempty"`
+	SignalID        string   `json:"signal_id"`
+	Kind            string   `json:"kind"` // zero_hit_query | target_feedback
+	MachineID       string   `json:"machine_id"`
+	Actor           string   `json:"actor"`
+	CreatedAt       string   `json:"created_at"`
+	Query           string   `json:"query,omitempty"`
+	Scope           string   `json:"scope,omitempty"`
+	TargetKey       string   `json:"target_key,omitempty"`
+	Signal          string   `json:"signal,omitempty"` // misleading | adopted | verified | clear_misleading
+	Note            string   `json:"note,omitempty"`
+	ContentHash     string   `json:"content_hash,omitempty"`
+	CausalClear     bool     `json:"causal_clear,omitempty"`
+	ClearsSignalIDs []string `json:"clears_signal_ids,omitempty"`
 }
 
 // FoldedQueryCount summarizes compacted zero-hit queries across machines (#212).
@@ -766,7 +772,7 @@ type WatchEvent struct {
 
 type WatchRequest struct {
 	Cursor         string   `json:"cursor,omitempty" jsonschema:"Opaque cursor returned by the previous watch call (omit to wait for new events after now; pass '0' to catch up from earliest recorded events)"`
-	Kinds          []string `json:"kinds,omitempty" jsonschema:"Optional event kind filter: direct_apply, proposal_pending, proposal_updated, proposal_reverted, signal_misleading, signal_zero_hit"`
+	Kinds          []string `json:"kinds,omitempty" jsonschema:"Optional event kind filter: direct_apply, proposal_pending, proposal_updated, proposal_reverted, curation_updated, signal_misleading, signal_zero_hit"`
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"Max seconds to block waiting for events (0 = wait indefinitely until context cancelled)"`
 	PollIntervalMs int      `json:"poll_interval_ms,omitempty" jsonschema:"Internal store check interval in milliseconds (default 1000, min 50)"`
 	Limit          int      `json:"limit,omitempty" jsonschema:"Maximum events returned in one wake-up batch (default 50)"`

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
@@ -1544,22 +1543,42 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 		}
 	}
 
+	var verifiedChangeID string
+	var verifiedHistoryPending bool
 	if sig == "verified" {
-		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET verified_at = ?, updated_at = ? WHERE target_key = ?`, nowStr, nowStr, targetKey)
-		// Persist verified_at into curation.yaml overlay if configured.
-		if path, perr := e.curationFilePath(); perr == nil && path != "" {
-			if unlock, lerr := fsutil.AcquireFileLock(ctx, e.handles.Path+".lock"); lerr == nil {
-				if ov, oerr := e.loadCurationOverlay(); oerr == nil {
-					cur := ov.Targets[targetKey]
-					cur.VerifiedAt = nowStr
-					cur.UpdatedAt = nowStr
-					cur.UpdatedBy = actor
-					ov.Targets[targetKey] = cur
-					_ = e.saveCurationOverlay(ov)
-				}
-				_ = unlock()
+		// Persist verified_at into curation.yaml overlay under the cross-DB/cross-machine
+		// overlay lock BEFORE recording local verified_at, and record curation history (#240 pt 1/3).
+		if path, perr := e.curationFilePath(); perr != nil {
+			return memory.ReflectResponse{}, perr
+		} else if path != "" {
+			unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, actor)
+			if lerr != nil {
+				return memory.ReflectResponse{}, fmt.Errorf("acquire curation lock for verified: %w", lerr)
 			}
+			ov, oerr := e.loadCurationOverlay()
+			if oerr != nil {
+				_ = unlock()
+				return memory.ReflectResponse{}, oerr
+			}
+			cur := ov.Targets[targetKey]
+			beforeEntry := cloneCurationEntry(cur)
+			cur.VerifiedAt = nowStr
+			cur.UpdatedAt = nowStr
+			cur.UpdatedBy = actor
+			ov.Targets[targetKey] = cur
+			if verr := verifyLock(); verr != nil {
+				_ = unlock()
+				return memory.ReflectResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
+			}
+			if serr := e.saveCurationOverlay(ov); serr != nil {
+				_ = unlock()
+				return memory.ReflectResponse{}, serr
+			}
+			_ = unlock()
+			afterEntry := cloneCurationEntry(cur)
+			verifiedChangeID, verifiedHistoryPending = e.recordCurationChange(ctx, "verified", targetKey, "", actor, &beforeEntry, &afterEntry, nil, nil, nil, nil)
 		}
+		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET verified_at = ?, updated_at = ? WHERE target_key = ?`, nowStr, nowStr, targetKey)
 	}
 
 	fbAfter := map[string]any{
@@ -1569,11 +1588,17 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 	}
 	if sig == "verified" {
 		fbAfter["verified_at"] = nowStr
+		if verifiedChangeID != "" {
+			fbAfter["change_id"] = verifiedChangeID
+		}
 	}
 	_ = e.logAudit(ctx, e.handles.RW, "target.feedback", "target", targetKey, actor, nil, fbAfter)
 
-	// #212: Propagate target feedback across machines via <proposal_store>/signals/.
-	e.emitUsageSignalBestEffort(ctx, memory.UsageSignal{
+	// #212 & #242 pt 5: Propagate target feedback across machines via
+	// <proposal_store>/signals/. Use nanosecond timestamps and causal
+	// clear_misleading IDs so clears never hide misleading signals emitted
+	// in the same second or from a machine with a slower clock.
+	usageSig := memory.UsageSignal{
 		Kind:        "target_feedback",
 		Actor:       actor,
 		TargetKey:   targetKey,
@@ -1581,16 +1606,45 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 		Signal:      sig,
 		Note:        fb.Note,
 		ContentHash: target.ContentHash,
-		CreatedAt:   nowStr,
-	})
+		CreatedAt:   e.nowRFC3339Nano(),
+	}
+	if sig == "clear_misleading" {
+		usageSig.CausalClear = true
+		seenClear := make(map[string]bool)
+		if rep, rerr := e.buildSharedSignalsReport(ctx, "", ""); rerr == nil && rep != nil {
+			for _, ms := range rep.MisleadingFeedback {
+				if ms.TargetKey == targetKey && ms.SignalID != "" && !seenClear[ms.SignalID] {
+					seenClear[ms.SignalID] = true
+					usageSig.ClearsSignalIDs = append(usageSig.ClearsSignalIDs, ms.SignalID)
+				}
+			}
+		} else {
+			for _, ps := range e.listPendingUsageSignals(ctx) {
+				if ps.Kind == "target_feedback" && ps.Signal == "misleading" && ps.TargetKey == targetKey && ps.SignalID != "" && !seenClear[ps.SignalID] {
+					seenClear[ps.SignalID] = true
+					usageSig.ClearsSignalIDs = append(usageSig.ClearsSignalIDs, ps.SignalID)
+				}
+			}
+		}
+	}
+	e.emitUsageSignalBestEffort(ctx, usageSig)
 
 	refreshed, _ := e.getTargetByKey(ctx, targetKey)
 	if refreshed.TargetKey != "" {
 		target = refreshed
 	}
 	var respMeta map[string]any
-	if deduped {
-		respMeta = map[string]any{"deduped": true}
+	if deduped || verifiedChangeID != "" || verifiedHistoryPending {
+		respMeta = map[string]any{}
+		if deduped {
+			respMeta["deduped"] = true
+		}
+		if verifiedChangeID != "" {
+			respMeta["change_id"] = verifiedChangeID
+		}
+		if verifiedHistoryPending {
+			respMeta["history_pending"] = true
+		}
 	}
 	return memory.ReflectResponse{
 		Mode:           "feedback",
@@ -2176,6 +2230,7 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 		}
 		if strings.TrimSpace(incomingContentB64) == "" {
 			delete(payload, "content_b64")
+			delete(payload, "display_patch")
 		} else {
 			payload["content_b64"] = strings.TrimSpace(incomingContentB64)
 		}
@@ -2234,6 +2289,7 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 		if xerr := e.checkRootWriteExclusion(r, rel, resolvedRel, confined, hasSymlink, r.PromotionPolicy == "guardian", rejectSymlink); xerr != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, xerr)
 		}
+		var lintRule EffectiveRule
 		if r.PromotionPolicy == "guardian" || r.PolicyFile != "" {
 			pol, perr := LoadPolicy(r.AbsPath, r.PolicyFile)
 			if perr != nil {
@@ -2244,18 +2300,26 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 			if rrErr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, rrErr)
 			}
-			// #219 pt 2 & pt 4: Recompute advisory notes for the new revision.
-			if patchText, ok := stringField(payload, "patch"); ok && strings.TrimSpace(patchText) != "" {
-				if pd, perr := ParseUnifiedDiff(patchText); perr == nil {
-					if notes := LintPatchWithLimits(pd, patchText, effRule.MaxDiffLines, effRule.MaxAddedLines, effRule.MaxRemovedLines); len(notes) > 0 {
-						payload["advisory_notes"] = notes
-					} else {
-						delete(payload, "advisory_notes")
-					}
-				}
-			} else {
-				delete(payload, "advisory_notes")
+			lintRule = effRule
+		} else {
+			pol := DefaultPolicy()
+			if effRule, rrErr := pol.ResolveRuleForDualPaths(rel, resolvedRel, riskClass, changeKind, false); rrErr == nil {
+				lintRule = effRule
 			}
+		}
+		// #219 pt 2/4 & #252: Always recompute or clear advisory_notes on SUPERSEDE
+		// (even on non-guardian roots without a policy_file) so stale notes from an
+		// earlier revision never survive onto the proposal or its watch event.
+		if patchText, ok := stringField(payload, "patch"); ok && strings.TrimSpace(patchText) != "" {
+			if pd, perr := ParseUnifiedDiff(patchText); perr == nil {
+				if notes := LintPatchWithLimits(pd, patchText, lintRule.MaxDiffLines, lintRule.MaxAddedLines, lintRule.MaxRemovedLines); len(notes) > 0 {
+					payload["advisory_notes"] = notes
+				} else {
+					delete(payload, "advisory_notes")
+				}
+			}
+		} else {
+			delete(payload, "advisory_notes")
 		}
 	}
 

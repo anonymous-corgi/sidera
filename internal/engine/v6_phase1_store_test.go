@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -243,11 +244,11 @@ path_rules:
 				t.Fatalf("proposals/ directory must NOT be created during %s", state)
 			}
 
-			// 4. Dry-run preview of revert still works locally.
-			if dry, err := eng.Resolve(ctx, memory.ResolveRequest{
+			// 4. #248 pt 1: Dry-run preview of revert checks store availability identically to live revert.
+			if _, err := eng.Resolve(ctx, memory.ResolveRequest{
 				ProposalID: "P-APP", Decision: "revert", DryRun: true, Actor: "guardian-agent",
-			}); err != nil || dry.Status != "dry_run" {
-				t.Fatalf("expected local dry-run revert preview to keep working during %s: err=%v res=%+v", state, err, dry)
+			}); !errors.Is(err, memory.ErrConflict) {
+				t.Fatalf("#248: expected dry-run revert to fail with ErrConflict during %s, got err=%v", state, err)
 			}
 
 			// 5. Restore store and verify live revert succeeds cleanly.

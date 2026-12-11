@@ -1,9 +1,11 @@
 # Sidera Simplified Guardian Policy (Blocklist-First, Decision 9)
 #
 # How rules evaluate:
-# - Unmatched paths under a guardian root default to direct apply (add, modify,
-#   and delete via `sidera write` / `sidera write --delete`), with pre-write
-#   snapshots and one-step revert.
+# - Unmatched paths under a guardian root — including root-level files such as
+#   README.md — default to direct apply (add, modify, and delete via
+#   `sidera write` / `sidera write --delete`), with pre-write snapshots and
+#   one-step revert. Add an explicit path_rule (e.g. `glob: "*.md"`) if you
+#   want root-level files gated.
 # - Strictest matching rule wins across path_rules, risk_classes, and
 #   change_kind_floors: deny > protected/human_only > require_review > open.
 # - Size caps (max_diff_lines_default, max_removed_lines_default, and per-rule

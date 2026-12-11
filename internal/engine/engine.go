@@ -32,9 +32,15 @@ type CoreEngine struct {
 	// acknowledges completed transition IDs in SQLite (Arch P2 #2 concurrency test).
 	testHookAfterAdoptionFlushIO func()
 
-	// sigFlushMu serializes local signal buffer/flush operations for in-memory
-	// DBs where there is no filesystem lock path (#223).
-	sigFlushMu sync.Mutex
+	// sigBufMu / sigFlushMu / curHistBufMu / curHistFlushMu / evBufMu / evFlushMu
+	// serialize local buffer/flush operations for in-memory DBs where there is no
+	// filesystem lock path (#223, #240, #242, #243).
+	sigBufMu       sync.Mutex
+	sigFlushMu     sync.Mutex
+	curHistBufMu   sync.Mutex
+	curHistFlushMu sync.Mutex
+	evBufMu        sync.Mutex
+	evFlushMu      sync.Mutex
 
 	// testHookBeforeDirectApplyWrite is an optional package-internal test hook
 	// invoked after directApplyWrite writes the snapshot mirror and before the

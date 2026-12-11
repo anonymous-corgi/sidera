@@ -19,8 +19,13 @@ var ErrLockLost = errors.New("cross-machine lock ownership lost")
 
 // DefaultDirLockWait bounds how long AcquireDirLockHandle waits when the caller
 // passes a context with no deadline, preventing CLI calls from hanging forever
-// behind a stalled holder or damaged lock directory (#220).
+// behind a stalled holder or damaged lock directory (#220, #247).
 var DefaultDirLockWait = 30 * time.Second
+
+// DefaultDirLockLease is the default lease TTL for cross-machine directory locks
+// (#247 pt 1: strictly shorter than DefaultDirLockWait so a waiter arriving
+// immediately after a killed holder always succeeds within one wait).
+var DefaultDirLockLease = 20 * time.Second
 
 var dirProcessLocks sync.Map // cleanLockDir -> *sync.Mutex
 
@@ -109,8 +114,22 @@ func (l *DirLock) Unlock() error {
 		if err := l.VerifyOwnership(); err != nil {
 			return
 		}
-		_ = os.Remove(l.ownerPath)
-		if rerr := os.Remove(l.clean); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		// #247 pt 4: Atomically rename clean -> releasingDir BEFORE removing
+		// contents so stray files inside clean can NEVER leave clean behind
+		// without owner.json (which would stall the next waiter for a full lease).
+		releasingDir := l.clean + ".releasing-" + l.token
+		if rerr := os.Rename(l.clean, releasingDir); rerr == nil {
+			_ = os.RemoveAll(releasingDir)
+			return
+		} else if errors.Is(rerr, os.ErrNotExist) {
+			return
+		}
+		// Fallback for filesystems that reject directory rename: re-verify
+		// ownership and remove contents atomically via RemoveAll.
+		if err := l.VerifyOwnership(); err != nil {
+			return
+		}
+		if rerr := os.RemoveAll(l.clean); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			uerr = rerr
 		}
 	})
@@ -132,11 +151,6 @@ func writeOwnerAtomically(lockDir, ownerPath string, meta dirLockOwner) error {
 		_ = os.Remove(tmpPath)
 		return werr
 	}
-	if serr := f.Sync(); serr != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return serr
-	}
 	if cerr := f.Close(); cerr != nil {
 		_ = os.Remove(tmpPath)
 		return cerr
@@ -146,6 +160,41 @@ func writeOwnerAtomically(lockDir, ownerPath string, meta dirLockOwner) error {
 		return rerr
 	}
 	return nil
+}
+
+type cachedFSClock struct {
+	mu       sync.Mutex
+	offset   time.Duration // fsNow - localNow
+	measured time.Time
+}
+
+var fsClockOffsets sync.Map // cleanParentDir -> *cachedFSClock
+
+// fsClockCacheTTL bounds probeFilesystemNowCached to at most 1 probe file per
+// second per lock parent directory while tracking filesystem clock skew (#247 pt 3).
+const fsClockCacheTTL = time.Second
+
+func probeFilesystemNowCached(parentDir string) time.Time {
+	cleanParent := filepath.Clean(parentDir)
+	v, _ := fsClockOffsets.LoadOrStore(cleanParent, &cachedFSClock{})
+	entry := v.(*cachedFSClock)
+	nowLocal := time.Now()
+
+	entry.mu.Lock()
+	if !entry.measured.IsZero() && nowLocal.Sub(entry.measured) < fsClockCacheTTL {
+		off := entry.offset
+		entry.mu.Unlock()
+		return nowLocal.Add(off)
+	}
+	entry.mu.Unlock()
+
+	fsNow := probeFilesystemNow(cleanParent)
+	measuredLocal := time.Now()
+	entry.mu.Lock()
+	entry.offset = fsNow.Sub(measuredLocal)
+	entry.measured = measuredLocal
+	entry.mu.Unlock()
+	return fsNow
 }
 
 // probeFilesystemNow measures the current time according to the filesystem
@@ -272,7 +321,7 @@ func tryReclaimStaleDirLock(lockDir, ownerPath string, leaseTTL time.Duration, e
 // automatic background lease renewal (#220).
 func AcquireDirLockHandle(ctx context.Context, lockDir, actor string, leaseTTL time.Duration) (*DirLock, error) {
 	if leaseTTL <= 0 {
-		leaseTTL = 45 * time.Second
+		leaseTTL = DefaultDirLockLease
 	}
 	waitCtx := ctx
 	var cancelWait context.CancelFunc
@@ -283,13 +332,10 @@ func AcquireDirLockHandle(ctx context.Context, lockDir, actor string, leaseTTL t
 
 	clean := filepath.Clean(lockDir)
 	parent := filepath.Dir(clean)
-	if err := EnsureDir(parent, 0o755); err != nil {
-		return nil, fmt.Errorf("create lock parent dir %q: %w", parent, err)
-	}
 
 	ownerPath := filepath.Join(clean, "owner.json")
 	formatWaitErr := func(cause error) error {
-		fsNow := probeFilesystemNow(parent)
+		fsNow := probeFilesystemNowCached(parent)
 		insp := inspectDirLock(clean, ownerPath, leaseTTL, fsNow)
 		if insp.exists && insp.summary != "" {
 			return fmt.Errorf("acquire cross-machine lock %q (held by %s): %w", clean, insp.summary, cause)
@@ -308,6 +354,8 @@ func AcquireDirLockHandle(ctx context.Context, lockDir, actor string, leaseTTL t
 
 	token := randomLockToken()
 	host, _ := os.Hostname()
+	ensuredParent := false
+	pollWait := 100 * time.Millisecond
 
 	for {
 		err := os.Mkdir(clean, 0o700)
@@ -329,12 +377,20 @@ func AcquireDirLockHandle(ctx context.Context, lockDir, actor string, leaseTTL t
 			}
 			break
 		}
+		if errors.Is(err, os.ErrNotExist) && !ensuredParent {
+			ensuredParent = true
+			if derr := EnsureDir(parent, 0o755); derr != nil {
+				mu.Unlock()
+				return nil, fmt.Errorf("create lock parent dir %q: %w", parent, derr)
+			}
+			continue
+		}
 		if !errors.Is(err, os.ErrExist) {
 			mu.Unlock()
 			return nil, fmt.Errorf("mkdir lock %q: %w", clean, err)
 		}
 
-		fsNow := probeFilesystemNow(parent)
+		fsNow := probeFilesystemNowCached(parent)
 		insp := inspectDirLock(clean, ownerPath, leaseTTL, fsNow)
 		if insp.exists && insp.stale {
 			if tryReclaimStaleDirLock(clean, ownerPath, leaseTTL, insp.fingerprint) {
@@ -346,7 +402,10 @@ func AcquireDirLockHandle(ctx context.Context, lockDir, actor string, leaseTTL t
 		case <-waitCtx.Done():
 			mu.Unlock()
 			return nil, formatWaitErr(waitCtx.Err())
-		case <-time.After(25 * time.Millisecond):
+		case <-time.After(pollWait):
+			if pollWait < 250*time.Millisecond {
+				pollWait += 50 * time.Millisecond
+			}
 		}
 	}
 

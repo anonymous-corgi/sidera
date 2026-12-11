@@ -11,9 +11,10 @@ Maintenance sessions can also edit, reorganize, or delete non-protected document
 
 ## 0. Continuous Reactive Mode (`sidera watch`)
 
-Calling `watch` without `--cursor` starts at the **present** (skipping earlier events). Always run one full pass of Steps 1–4 first, capture `next_cursor`, and then loop on `watch`:
+Calling `watch` without `--cursor` starts at the **present** (skipping earlier events). Always run one full pass of Steps 1–4 first (Steps 1–4 do not return a watch cursor), then call `watch` once without `--cursor` to capture the initial `next_cursor` and loop on `watch --cursor <next_cursor>`:
 
 ```bash
+{{SIDERA_BIN}} --config {{CONFIG_FILE}} watch --timeout 0
 {{SIDERA_BIN}} --config {{CONFIG_FILE}} watch --cursor <cursor> --timeout 0
 ```
 
@@ -42,7 +43,7 @@ Then sync proposals and check drift (note: `discover --check-drift` exits **0** 
 ```
 
 MCP: `sidera_discover` (`mode="sync_proposals"`, then `mode="check_drift"`, `include_untracked=true`).
-Stop and report to the human on unexpected out-of-band edits. If a killed `sidera write` left a modified document on disk with no DB record, drift reports it as `modified` and `<proposal_store>/snapshots/<proposal_id>--rev<N>.json` holds the pre-write `pre_content_b64` + `pre_sha` — decode `pre_content_b64` to restore the file if needed, or inspect and accept the edit after human confirmation:
+Stop and report to the human on unexpected out-of-band edits. If a killed `sidera write` left a modified or deleted document on disk with no DB record, drift reports it as `modified` or `missing` and `<proposal_store>/snapshots/<proposal_id>--rev<N>.json` (with empty `applied_at`) holds the pre-write `pre_content_b64` + `pre_sha` — decode `pre_content_b64` to restore the file if needed, remove abandoned uncommitted mirrors once resolved, or inspect and accept the edit after human confirmation:
 
 ```bash
 {{SIDERA_BIN}} --config {{CONFIG_FILE}} discover --actor {{MAINTENANCE_ACTOR}}
@@ -66,12 +67,14 @@ Revert wrong updates **newest first** (when `has_later_update` is true, revert t
 
 MCP: `sidera_resolve` (`proposal_id`, `decision="revert"`, `reason`).
 
-Audit recent cross-machine curation edits and restore any bad curation entry in one step:
+Audit recent cross-machine curation edits and restore any bad curation entry in one step (restoring an older change replaces the whole entry with its state before that change — rolling back later edits to other fields on that entry, while recording the previous state in the new `restore` record so the restore itself can be undone):
 
 ```bash
 {{SIDERA_BIN}} --config {{CONFIG_FILE}} catalog --view curation_history --limit 50
 {{SIDERA_BIN}} --config {{CONFIG_FILE}} discover curate --actor {{MAINTENANCE_ACTOR}} --restore <change_id>
 ```
+
+MCP: `sidera_catalog` (`view="curation_history"`, `limit=50`) and `sidera_discover` (`mode="restore_curation"`, `restore_change_id="<change_id>"`). Note: peer machines see new curation aliases/summaries in local recall after running bare `sidera discover` (`discover --sync-proposals` syncs proposals and file changes, not `curation.yaml`).
 
 ## 3. Review Pending Proposals
 
@@ -125,7 +128,7 @@ For a zero-hit query answered by an existing document, add an alias with `--add-
 {{SIDERA_BIN}} --config {{CONFIG_FILE}} recall "<query>" --skip-telemetry
 ```
 
-Clear handled signals and periodically fold old signal JSONL files into summary counts:
+Clear handled signals and periodically fold old signal JSONL files into summary counts (maintenance runs `compact-signals` periodically; it also prunes event shards older than 7 days even when no signal files exist and sweeps stale lock temp files):
 
 ```bash
 {{SIDERA_BIN}} --config {{CONFIG_FILE}} reflect feedback --actor {{MAINTENANCE_ACTOR}} --target-key {{ROOT_ID}}:<rel_path> --signal clear_misleading --note "<fix>"
@@ -133,7 +136,7 @@ Clear handled signals and periodically fold old signal JSONL files into summary 
 {{SIDERA_BIN}} --config {{CONFIG_FILE}} reflect compact-signals --actor {{MAINTENANCE_ACTOR}}
 ```
 
-MCP: `sidera_discover` (`mode="upsert_target"`), `sidera_recall` (`skip_telemetry=true`), `sidera_reflect` (`mode="feedback"`, `mode="dismiss"`, `mode="compact_signals"`).
+MCP: `sidera_discover` (`mode="upsert_target"`, `root_id`, `rel_path`, `enriched_summary`, `add_aliases`, `mark_enriched`), `sidera_recall` (`skip_telemetry=true`), `sidera_reflect` (`mode="feedback"`, `mode="dismiss"`, `mode="compact_signals"`).
 
 ## 5. Digest for the Human
 

@@ -37,6 +37,7 @@ type Options struct {
 	AdminActor  string               // Optional actor identity bound to AdminToken (sets IsHuman when matching IsHumanActor)
 	Principals  map[string]Principal // Optional per-token principal bindings (worker, permitted-actor, or human credentials)
 	Version     string
+	Commit      string
 	// IsHumanActor reports whether a per-call actor matches configured
 	// governance.human_actors. When nil and eng is *engine.CoreEngine,
 	// NewHandler falls back to eng.IsHumanActor automatically.
@@ -83,8 +84,9 @@ func isLoopbackHost(host string) bool {
 func NewHandler(eng memory.Engine, opts Options) http.Handler {
 	ver := opts.Version
 	if ver == "" {
-		ver = "0.1.0"
+		ver = "0.5.0"
 	}
+	commit := strings.TrimSpace(opts.Commit)
 	isHumanFn := opts.IsHumanActor
 	if isHumanFn == nil {
 		if ce, ok := eng.(*engine.CoreEngine); ok {
@@ -110,11 +112,15 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
+		body := map[string]any{
 			"status":  "ok",
 			"service": "sidera",
 			"version": ver,
-		})
+		}
+		if commit != "" {
+			body["commit"] = commit
+		}
+		writeJSON(w, http.StatusOK, body)
 	})
 
 	mountVerb(mux, "POST /v1/catalog", opts, isHumanFn, false, func(ctx context.Context, _ Principal, req memory.CatalogRequest) (memory.CatalogResponse, error) {
@@ -182,7 +188,7 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 				if strings.EqualFold(strings.TrimSpace(req.Mode), "register_root") {
 					return memory.DiscoverResponse{}, fmt.Errorf("%w: registering a new root over HTTP requires AdminToken", memory.ErrForbidden)
 				}
-				return memory.DiscoverResponse{}, fmt.Errorf("%w: target curation and root/metadata mutations over HTTP require AdminToken", memory.ErrForbidden)
+				return memory.DiscoverResponse{}, fmt.Errorf("%w: privileged root lifecycle, promotion_policy, or store marker mutations over HTTP require AdminToken", memory.ErrForbidden)
 			}
 		}
 		if strings.TrimSpace(req.Actor) == "" {
@@ -195,12 +201,27 @@ func NewHandler(eng memory.Engine, opts Options) http.Handler {
 			return memory.ReflectResponse{}, err
 		}
 		if !p.IsAdmin && engine.IsPrivilegedReflectRequest(req) {
-			return memory.ReflectResponse{}, fmt.Errorf("%w: privileged reflect mutations (dismiss, verified, clear_misleading) over HTTP require AdminToken", memory.ErrForbidden)
+			return memory.ReflectResponse{}, fmt.Errorf("%w: privileged reflect mutations (dismiss, compact_signals) over HTTP require AdminToken", memory.ErrForbidden)
 		}
 		if strings.TrimSpace(req.Actor) == "" {
 			req.Actor = defaultPrincipalActor(p)
 		}
 		return eng.Reflect(ctx, req)
+	})
+
+	// #252: Worker-accessible revert endpoint (credential-bound actor, matching /v1/write & MCP sidera_revert).
+	mountVerb(mux, "POST /v1/revert", opts, isHumanFn, false, func(ctx context.Context, p Principal, req memory.ResolveRequest) (memory.ResolveResponse, error) {
+		boundActor := defaultPrincipalActor(p)
+		if !p.IsHuman && isHumanName(boundActor) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: credential bound to human identity %q is not authorized as a human credential", memory.ErrForbidden, boundActor)
+		}
+		if reqActor := strings.TrimSpace(req.Actor); reqActor != "" && !strings.EqualFold(reqActor, boundActor) {
+			return memory.ResolveResponse{}, fmt.Errorf("%w: HTTP revert per-call actor %q differs from authenticated credential principal %q", memory.ErrForbidden, reqActor, boundActor)
+		}
+		req.Mode = "single"
+		req.Decision = "revert"
+		req.Actor = boundActor
+		return eng.Resolve(ctx, req)
 	})
 
 	mountVerb(mux, "POST /v1/resolve", opts, isHumanFn, true, func(ctx context.Context, p Principal, req memory.ResolveRequest) (memory.ResolveResponse, error) {

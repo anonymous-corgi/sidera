@@ -30,7 +30,6 @@ type InstallParams struct {
 	WorkerActor      string
 	MaintenanceActor string
 	HumanActor       string
-	HashesFile       string
 	Version          string
 	Commit           string
 	DryRun           bool
@@ -99,10 +98,6 @@ func Render(relPath string, raw []byte, p InstallParams) []byte {
 		// #227: Default to the policy file actually installed by install-base.
 		policyFile = filepath.Join(p.OutDir, "policies", "guardian-policy.yaml")
 	}
-	hashesFile := strings.TrimSpace(p.HashesFile)
-	if hashesFile == "" {
-		hashesFile = filepath.Join(p.OutDir, "sidera.sha256")
-	}
 	maintActor := strings.TrimSpace(p.MaintenanceActor)
 	if maintActor == "" {
 		maintActor = "guardian-agent"
@@ -125,7 +120,7 @@ func Render(relPath string, raw []byte, p InstallParams) []byte {
 	}
 	ver := strings.TrimSpace(p.Version)
 	if ver == "" {
-		ver = "0.4.0"
+		ver = "0.5.0"
 	}
 	commit := strings.TrimSpace(p.Commit)
 	if commit == "" {
@@ -149,7 +144,6 @@ func Render(relPath string, raw []byte, p InstallParams) []byte {
 		"{{WORKER_ACTOR}}", encode(workerActor),
 		"{{MAINTENANCE_ACTOR}}", encode(maintActor),
 		"{{HUMAN_ACTOR}}", encode(humanActor),
-		"{{HASHES_FILE}}", encode(hashesFile),
 		"{{WORKER_SKILL_PATH}}", encode(workerSkillPath),
 		"{{MAINTENANCE_SKILL_PATH}}", encode(maintSkillPath),
 		"{{SIDERA_VERSION}}", encode(ver),

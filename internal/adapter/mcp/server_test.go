@@ -465,4 +465,46 @@ func TestMCPServerWriteToolWorkerEnforcement(t *testing.T) {
 	if fbErr != nil || fbRes == nil || fbRes.IsError {
 		t.Fatalf("#237 MCP: expected named worker verified feedback to succeed, err=%v res=%+v", fbErr, fbRes)
 	}
+
+	// 5. #249 & #252: MCP server info includes version+commit, promotion_policy error does not mention curation.
+	srvVer := mcpadapter.NewServer(eng, mcpadapter.Options{
+		Version: "0.5.0", Commit: "deadbee", DefaultActor: "worker-1",
+	})
+	st2, ct2 := mcp.NewInMemoryTransports()
+	ss2, err := srvVer.Connect(ctx, st2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss2.Close()
+	cs2, err := mcp.NewClient(&mcp.Implementation{Name: "ver-client", Version: "0.5.0"}, nil).Connect(ctx, ct2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs2.Close()
+	initRes := cs2.InitializeResult()
+	if initRes == nil || initRes.ServerInfo == nil || !strings.Contains(initRes.ServerInfo.Version, "0.5.0") || !strings.Contains(initRes.ServerInfo.Version, "deadbee") {
+		t.Fatalf("#249 MCP: expected server version+commit in InitializeResult, got %+v", initRes)
+	}
+	ppRes, ppErr := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sidera_discover",
+		Arguments: map[string]any{
+			"mode":             "upsert_target",
+			"root_id":          "kb",
+			"rel_path":         "notes/existing.md",
+			"promotion_policy": "human_review",
+		},
+	})
+	if ppErr == nil && (ppRes == nil || !ppRes.IsError) {
+		t.Fatalf("#252 MCP: expected worker promotion_policy mutation refused")
+	}
+	errText := ""
+	if ppErr != nil {
+		errText = ppErr.Error()
+	} else if ppRes != nil {
+		b, _ := json.Marshal(ppRes.Content)
+		errText = string(b)
+	}
+	if strings.Contains(strings.ToLower(errText), "curation") {
+		t.Fatalf("#252 MCP: promotion_policy refusal should not mention curation, got %q", errText)
+	}
 }

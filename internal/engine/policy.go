@@ -235,8 +235,16 @@ func normalizePolicy(p *GovernancePolicy) {
 	if p.MaxDiffLinesDefault <= 0 {
 		p.MaxDiffLinesDefault = 200
 	}
+	// #249: When a policy file omits risk_classes altogether, preserve the
+	// built-in non-delete risk classes (fact_fix, pitfall, skill) so existing
+	// policy files referencing them continue to load. Never add a built-in
+	// "delete" class (#238).
 	if p.RiskClasses == nil {
-		p.RiskClasses = make(map[string]RiskRule)
+		p.RiskClasses = map[string]RiskRule{
+			"fact_fix": {MaxDiffLines: 120},
+			"pitfall":  {MaxDiffLines: 150},
+			"skill":    {MaxDiffLines: 200},
+		}
 	}
 	// #57: Normalize change_kind_floors keys to lowercase so "Add:" / "DELETE:"
 	// match ResolveRuleForChange lookups consistently.
@@ -445,9 +453,46 @@ func intersectActorPatterns(a, b []string) []string {
 	return out
 }
 
+// actorGlobsCanOverlap reports whether two lowercased actor glob patterns can
+// match at least one common actor name (#251). Checks literal prefixes before
+// the first wildcard and literal suffixes after the last wildcard so disjoint
+// globs like "team-a-*" vs "team-b-*" or "*-eng" vs "*-ops" are detected.
+func actorGlobsCanOverlap(p1, p2 string) bool {
+	a := strings.ToLower(strings.TrimSpace(p1))
+	b := strings.ToLower(strings.TrimSpace(p2))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == "*" || b == "*" || a == b {
+		return true
+	}
+	litPrefix := func(s string) string {
+		if idx := strings.IndexAny(s, "*?["); idx >= 0 {
+			return s[:idx]
+		}
+		return s
+	}
+	litSuffix := func(s string) string {
+		if idx := strings.LastIndexAny(s, "*?]"); idx >= 0 {
+			return s[idx+1:]
+		}
+		return s
+	}
+	preA, preB := litPrefix(a), litPrefix(b)
+	if preA != "" && preB != "" && !strings.HasPrefix(preA, preB) && !strings.HasPrefix(preB, preA) {
+		return false
+	}
+	sufA, sufB := litSuffix(a), litSuffix(b)
+	if sufA != "" && sufB != "" && !strings.HasSuffix(sufA, sufB) && !strings.HasSuffix(sufB, sufA) {
+		return false
+	}
+	return true
+}
+
 // actorPatternListsCanOverlap reports whether two non-empty actor pattern lists
 // can match at least one common actor name (including two glob patterns like
-// "corpagent-*" and "*-pm").
+// "corpagent-*" and "*-pm", while detecting provably disjoint globs like
+// "team-a-*" vs "team-b-*" — #251).
 func actorPatternListsCanOverlap(a, b []string) bool {
 	if len(a) == 0 || len(b) == 0 {
 		return false
@@ -458,10 +503,9 @@ func actorPatternListsCanOverlap(a, b []string) bool {
 	isGlob := func(s string) bool {
 		return strings.ContainsAny(s, "*?[")
 	}
-	// Two globs without literal subset containment may still share actors (e.g. "team-*" and "*-lead").
 	for _, pa := range a {
 		for _, pb := range b {
-			if isGlob(pa) && isGlob(pb) {
+			if isGlob(pa) && isGlob(pb) && actorGlobsCanOverlap(pa, pb) {
 				return true
 			}
 		}
@@ -527,6 +571,32 @@ func PolicyWarnings(p GovernancePolicy) []string {
 		}
 	}
 
+	type ruleReviewGate struct {
+		label   string
+		actors  []string
+		reasons []string
+	}
+	gatesForPathRule := func(pr PathRule) []ruleReviewGate {
+		var gates []ruleReviewGate
+		if pr.RequireReview {
+			gates = append(gates, ruleReviewGate{
+				label:   fmt.Sprintf("path_rule %q", pr.Glob),
+				actors:  pr.AllowActors,
+				reasons: pr.AllowDeclaredReasons,
+			})
+		}
+		if pr.RiskClass != "" {
+			if rc, ok := p.RiskClasses[pr.RiskClass]; ok && rc.RequireReview {
+				gates = append(gates, ruleReviewGate{
+					label:   fmt.Sprintf("path_rule %q (via risk_class %q)", pr.Glob, pr.RiskClass),
+					actors:  rc.AllowActors,
+					reasons: rc.AllowDeclaredReasons,
+				})
+			}
+		}
+		return gates
+	}
+
 	for i, pr := range p.PathRules {
 		if !pr.RequireReview && (len(pr.AllowActors) > 0 || len(pr.AllowDeclaredReasons) > 0) {
 			addWarn(fmt.Sprintf("path_rule %q sets allow_actors/allow_declared_reasons without require_review: true (lists are ignored; set require_review: true on the rule or move the lists to the review-requiring risk_class)", pr.Glob))
@@ -541,19 +611,28 @@ func PolicyWarnings(p GovernancePolicy) []string {
 				}
 			}
 		}
-		if !pr.RequireReview {
+		gates1 := gatesForPathRule(pr)
+		if len(gates1) == 0 {
 			continue
 		}
 		for j := i + 1; j < len(p.PathRules); j++ {
 			pr2 := p.PathRules[j]
-			if !pr2.RequireReview || !globsMayOverlap(pr.Glob, pr2.Glob) {
+			if !globsMayOverlap(pr.Glob, pr2.Glob) {
 				continue
 			}
-			if (len(pr.AllowActors) > 0 || len(pr2.AllowActors) > 0) && !actorPatternListsCanOverlap(pr.AllowActors, pr2.AllowActors) {
-				addWarn(fmt.Sprintf("overlapping require_review path_rules %q and %q have incompatible allow_actors (%v vs %v), cancelling allow_actors to empty on paths matching both", pr.Glob, pr2.Glob, pr.AllowActors, pr2.AllowActors))
+			gates2 := gatesForPathRule(pr2)
+			if len(gates2) == 0 {
+				continue
 			}
-			if (len(pr.AllowDeclaredReasons) > 0 || len(pr2.AllowDeclaredReasons) > 0) && len(intersectStringListsFold(pr.AllowDeclaredReasons, pr2.AllowDeclaredReasons)) == 0 {
-				addWarn(fmt.Sprintf("overlapping require_review path_rules %q and %q have incompatible allow_declared_reasons (%v vs %v), cancelling allow_declared_reasons to empty on paths matching both", pr.Glob, pr2.Glob, pr.AllowDeclaredReasons, pr2.AllowDeclaredReasons))
+			for _, g1 := range gates1 {
+				for _, g2 := range gates2 {
+					if (len(g1.actors) > 0 || len(g2.actors) > 0) && !actorPatternListsCanOverlap(g1.actors, g2.actors) {
+						addWarn(fmt.Sprintf("overlapping require_review rules %s and %s have incompatible allow_actors (%v vs %v), cancelling allow_actors to empty on paths matching both", g1.label, g2.label, g1.actors, g2.actors))
+					}
+					if (len(g1.reasons) > 0 || len(g2.reasons) > 0) && len(intersectStringListsFold(g1.reasons, g2.reasons)) == 0 {
+						addWarn(fmt.Sprintf("overlapping require_review rules %s and %s have incompatible allow_declared_reasons (%v vs %v), cancelling allow_declared_reasons to empty on paths matching both", g1.label, g2.label, g1.reasons, g2.reasons))
+					}
+				}
 			}
 		}
 	}
@@ -736,8 +815,10 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 	if merged.MaxRemovedLines == 0 && p.MaxRemovedLinesDefault > 0 {
 		merged.MaxRemovedLines = p.MaxRemovedLinesDefault
 	}
-	// #230: Record cancellation diagnostics when one matched review-requiring
-	// rule had a non-empty allow list that another matched rule cancelled out.
+	// #230 & #251: Record cancellation diagnostics when one matched
+	// review-requiring rule had a non-empty allow list that another matched rule
+	// cancelled out (either because the other rule omitted the list, or because
+	// two non-empty lists / glob patterns are provably disjoint).
 	if len(reviewSources) > 1 {
 		var hadActors, hadReasons []string
 		var emptyActors, emptyReasons []string
@@ -757,11 +838,33 @@ func (p GovernancePolicy) ResolveRuleForChangeStrict(relPath, declaredClass, cha
 			merged.CancellationNotes = append(merged.CancellationNotes,
 				fmt.Sprintf("allow_actors from %s cancelled to empty by %s (which sets require_review without allow_actors)",
 					strings.Join(hadActors, ", "), strings.Join(emptyActors, ", ")))
+		} else if len(hadActors) > 1 {
+			for i := 0; i < len(reviewSources); i++ {
+				for j := i + 1; j < len(reviewSources); j++ {
+					if len(reviewSources[i].actors) > 0 && len(reviewSources[j].actors) > 0 &&
+						!actorPatternListsCanOverlap(reviewSources[i].actors, reviewSources[j].actors) {
+						merged.CancellationNotes = append(merged.CancellationNotes,
+							fmt.Sprintf("allow_actors from %s (%v) and %s (%v) are disjoint and cancel to empty",
+								reviewSources[i].label, reviewSources[i].actors, reviewSources[j].label, reviewSources[j].actors))
+					}
+				}
+			}
 		}
 		if len(hadReasons) > 0 && len(emptyReasons) > 0 {
 			merged.CancellationNotes = append(merged.CancellationNotes,
 				fmt.Sprintf("allow_declared_reasons from %s cancelled to empty by %s (which sets require_review without allow_declared_reasons)",
 					strings.Join(hadReasons, ", "), strings.Join(emptyReasons, ", ")))
+		} else if len(hadReasons) > 1 && len(merged.AllowDeclaredReasons) == 0 {
+			for i := 0; i < len(reviewSources); i++ {
+				for j := i + 1; j < len(reviewSources); j++ {
+					if len(reviewSources[i].reasons) > 0 && len(reviewSources[j].reasons) > 0 &&
+						len(intersectStringListsFold(reviewSources[i].reasons, reviewSources[j].reasons)) == 0 {
+						merged.CancellationNotes = append(merged.CancellationNotes,
+							fmt.Sprintf("allow_declared_reasons from %s (%v) and %s (%v) are disjoint and cancel to empty",
+								reviewSources[i].label, reviewSources[i].reasons, reviewSources[j].label, reviewSources[j].reasons))
+					}
+				}
+			}
 		}
 	}
 	merged.RiskClass = primaryClass

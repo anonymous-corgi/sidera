@@ -3,6 +3,7 @@ package engine
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -20,11 +21,15 @@ import (
 )
 
 const (
-	machineIDMetaKey        = "machine_id"
-	pendingUsageSignalsKey  = "pending_usage_signals"
-	signalFileRotateBytes   = 256 * 1024 // rotate into next slot up to MaxSignalFilesPerMachine
-	maxEventFilesPerMachine = 8
-	watchCursorV2Prefix     = "v2:"
+	machineIDMetaKey          = "machine_id"
+	pendingUsageSignalsKey    = "pending_usage_signals"
+	pendingWatchEventsKey     = "pending_watch_events"
+	signalFileRotateBytes     = 256 * 1024 // rotate into next slot up to MaxSignalFilesPerMachine
+	maxEventFilesPerMachine   = 8
+	watchCursorV2Prefix       = "v2:"
+	syncSignalFlushTimeout    = 2 * time.Second
+	syncWatchEventFlushWindow = 2 * time.Second
+	watchEventImmediateWindow = 200 * time.Millisecond
 )
 
 // eventFileRotateBytes and eventRetentionDuration are vars so package-internal
@@ -104,19 +109,23 @@ func appendJSONLToMachineShard(ctx context.Context, lockDir, dir, machID string,
 	if maxFiles <= 0 {
 		maxFiles = 16
 	}
-	unlock, err := fsutil.AcquireDirLock(ctx, lockDir, machID, 20*time.Second)
+	unlock, err := fsutil.AcquireDirLock(ctx, lockDir, machID, fsutil.DefaultDirLockLease)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = unlock() }()
 
-	if err := fsutil.EnsureDir(dir, 0o755); err != nil {
-		return err
-	}
 	prefix := sanitizeFilePart(machID) + "--"
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		if errors.Is(err, os.ErrNotExist) {
+			if derr := fsutil.EnsureDir(dir, 0o755); derr != nil {
+				return derr
+			}
+			entries = nil
+		} else {
+			return err
+		}
 	}
 	type slotInfo struct {
 		slot int
@@ -215,24 +224,73 @@ const signalImmediateFlushTimeout = 200 * time.Millisecond
 
 const maxSummarySeenIDs = 5000
 
-// acquireSignalBufferLock serializes reads/writes/flushes of local SQLite's
-// pending_usage_signals across goroutines and processes on the same machine (#223).
+// acquireSignalBufferLock serializes ONLY local SQLite reads/writes of
+// pending_usage_signals (zero store I/O!) so 50 concurrent sessions never block
+// behind a slow or stuck store flush (#242 pt 1).
 func (e *CoreEngine) acquireSignalBufferLock(ctx context.Context) (func() error, error) {
 	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
-		return fsutil.AcquireFileLock(ctx, e.handles.Path+".sigflush.lock")
+		return fsutil.AcquireFileLock(ctx, e.handles.Path+".sigbuf.lock")
 	}
-	e.sigFlushMu.Lock()
+	e.sigBufMu.Lock()
 	return func() error {
-		e.sigFlushMu.Unlock()
+		e.sigBufMu.Unlock()
 		return nil
 	}, nil
 }
 
-// emitUsageSignalBestEffort durably records sig into local SQLite FIRST (never
-// reusing an expired store timeout), then attempts a strictly bounded fast flush
-// (<= 200ms) to <proposal_store>/signals/ + watch events (#223). If the store is
-// offline, slow, or locked, the signal stays durably buffered locally and is
-// flushed exactly once on the next discover --sync-proposals.
+// tryAcquireSignalFlushLock acquires the per-DB signal store-flush lock
+// without blocking so concurrent callers that already buffered locally return
+// immediately instead of queuing behind a slow/stuck store (#242 pts 1-2).
+func (e *CoreEngine) tryAcquireSignalFlushLock() (func() error, bool) {
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		u, ok, err := fsutil.TryAcquireFileLock(e.handles.Path + ".sigflush.lock")
+		if err != nil || !ok {
+			return nil, false
+		}
+		return u, true
+	}
+	if !e.sigFlushMu.TryLock() {
+		return nil, false
+	}
+	return func() error {
+		e.sigFlushMu.Unlock()
+		return nil
+	}, true
+}
+
+func (e *CoreEngine) acquireWatchEventBufferLock(ctx context.Context) (func() error, error) {
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		return fsutil.AcquireFileLock(ctx, e.handles.Path+".evbuf.lock")
+	}
+	e.evBufMu.Lock()
+	return func() error {
+		e.evBufMu.Unlock()
+		return nil
+	}, nil
+}
+
+func (e *CoreEngine) tryAcquireWatchEventFlushLock() (func() error, bool) {
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		u, ok, err := fsutil.TryAcquireFileLock(e.handles.Path + ".evflush.lock")
+		if err != nil || !ok {
+			return nil, false
+		}
+		return u, true
+	}
+	if !e.evFlushMu.TryLock() {
+		return nil, false
+	}
+	return func() error {
+		e.evFlushMu.Unlock()
+		return nil
+	}, true
+}
+
+// emitUsageSignalBestEffort durably records sig into local SQLite FIRST under a
+// fast local-only lock (zero store I/O), then attempts a non-blocking single-flight
+// flush strictly bounded to signalImmediateFlushTimeout (#223, #242). If another
+// session is already flushing or the store is slow/locked/offline, the signal
+// stays durably buffered locally and is flushed on the next sync_proposals.
 func (e *CoreEngine) emitUsageSignalBestEffort(ctx context.Context, sig memory.UsageSignal) {
 	_, _, _, _, enabled, err := e.resolveSignalsDir()
 	if err != nil || !enabled {
@@ -248,31 +306,33 @@ func (e *CoreEngine) emitUsageSignalBestEffort(ctx context.Context, sig memory.U
 		sig.CreatedAt = e.nowRFC3339Nano()
 	}
 
-	// Step 1: Durably buffer locally first using a fresh local context (independent
-	// of any store latency or caller cancellation).
+	// Step 1: Durably buffer locally first using a fast local-only lock
+	// (never waiting on any store flush or caller cancellation).
 	localCtx, localCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	buffered := e.bufferPendingUsageSignal(localCtx, sig)
 	localCancel()
 
-	// Step 2: Best-effort fast flush strictly bounded to signalImmediateFlushTimeout.
-	// If the local buffer failed (e.g. read-only handle), still try a direct bounded write.
+	// Step 2: Best-effort non-blocking flush strictly bounded to signalImmediateFlushTimeout.
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), signalImmediateFlushTimeout)
 	defer flushCancel()
 	if buffered {
 		_ = e.flushPendingUsageSignalsBounded(flushCtx)
 		return
 	}
-	if err := e.writeUsageSignalsToStore(flushCtx, []memory.UsageSignal{sig}); err == nil {
-		e.emitWatchEventsForSignals(flushCtx, []memory.UsageSignal{sig})
+	if err := e.writeUsageSignalsToStore(flushCtx, []memory.UsageSignal{sig}, false); err == nil {
+		if evs := e.watchEventsForSignals([]memory.UsageSignal{sig}); len(evs) > 0 {
+			_ = e.writeWatchEventsToStore(flushCtx, evs, true)
+		}
 	}
 }
 
-func (e *CoreEngine) emitWatchEventsForSignals(ctx context.Context, sigs []memory.UsageSignal) {
+func (e *CoreEngine) watchEventsForSignals(sigs []memory.UsageSignal) []memory.WatchEvent {
 	var events []memory.WatchEvent
 	for _, sig := range sigs {
 		switch {
 		case sig.Kind == "target_feedback" && sig.Signal == "misleading":
 			events = append(events, memory.WatchEvent{
+				EventID:   e.newID("ev"),
 				Kind:      "signal_misleading",
 				TargetRef: sig.TargetKey,
 				Actor:     sig.Actor,
@@ -281,6 +341,7 @@ func (e *CoreEngine) emitWatchEventsForSignals(ctx context.Context, sigs []memor
 			})
 		case sig.Kind == "zero_hit_query":
 			events = append(events, memory.WatchEvent{
+				EventID:   e.newID("ev"),
 				Kind:      "signal_zero_hit",
 				Actor:     sig.Actor,
 				Summary:   sig.Query,
@@ -288,12 +349,10 @@ func (e *CoreEngine) emitWatchEventsForSignals(ctx context.Context, sigs []memor
 			})
 		}
 	}
-	if len(events) > 0 {
-		e.emitWatchEventsBatchBestEffort(ctx, events)
-	}
+	return events
 }
 
-func (e *CoreEngine) writeUsageSignalsToStore(ctx context.Context, sigs []memory.UsageSignal) error {
+func (e *CoreEngine) writeUsageSignalsToStore(ctx context.Context, sigs []memory.UsageSignal, skipStoreCheck bool) error {
 	if len(sigs) == 0 {
 		return nil
 	}
@@ -301,8 +360,13 @@ func (e *CoreEngine) writeUsageSignalsToStore(ctx context.Context, sigs []memory
 	if err != nil || !enabled {
 		return err
 	}
-	if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
-		return err
+	if !skipStoreCheck {
+		if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
+			return err
+		}
+	}
+	if _, merr := e.ensureProposalStoreMarker(ctx, base); merr != nil {
+		return merr
 	}
 	machID := e.machineID(ctx)
 	lines := make([][]byte, 0, len(sigs))
@@ -386,62 +450,106 @@ func (e *CoreEngine) listPendingUsageSignals(ctx context.Context) []memory.Usage
 }
 
 // flushPendingUsageSignals sends any locally-buffered offline signals to the
-// shared store during sync_proposals, serialized across processes so each
-// buffered signal is written once and wakes any watcher (#223 pts 4–5).
+// shared store during sync_proposals within syncSignalFlushTimeout (#223, #242 pt 4).
 func (e *CoreEngine) flushPendingUsageSignals(ctx context.Context) (flushed int) {
-	return e.flushPendingUsageSignalsBounded(ctx)
+	fctx, cancel := context.WithTimeout(ctx, syncSignalFlushTimeout)
+	defer cancel()
+	return e.flushPendingUsageSignalsBounded(fctx)
 }
 
 func (e *CoreEngine) flushPendingUsageSignalsBounded(ctx context.Context) (flushed int) {
 	if e.handles == nil || e.handles.RW == nil {
 		return 0
 	}
-	unlock, err := e.acquireSignalBufferLock(ctx)
-	if err != nil {
+	_, propDir, _, _, enabled, err := e.resolveSignalsDir()
+	if err != nil || !enabled {
 		return 0
 	}
-	defer func() { _ = unlock() }()
+	flushUnlock, ok := e.tryAcquireSignalFlushLock()
+	if !ok {
+		return 0
+	}
+	defer func() { _ = flushUnlock() }()
 
-	pending := e.listPendingUsageSignals(ctx)
-	if len(pending) == 0 {
-		return 0
-	}
-	if err := e.writeUsageSignalsToStore(ctx, pending); err != nil {
-		return 0
-	}
-
-	// Clear flushed IDs using a fresh local context so a store timeout right at
-	// the boundary never leaves already-written signals stuck in the local buffer.
-	flushedIDs := make(map[string]bool, len(pending))
-	for _, s := range pending {
-		flushedIDs[s.SignalID] = true
-	}
-	clearCtx, clearCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer clearCancel()
-	if tx, terr := e.handles.RW.BeginTx(clearCtx, nil); terr == nil {
-		defer func() { _ = tx.Rollback() }()
-		var cur []memory.UsageSignal
-		var raw string
-		if tx.QueryRowContext(clearCtx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
-			_ = json.Unmarshal([]byte(raw), &cur)
+	storeChecked := false
+	totalFlushed := 0
+	// Single-flight drain loop: while this session holds .sigflush.lock, drain
+	// signals buffered concurrently by sibling sessions in batched writes until
+	// the buffer is empty or ctx runs out (#242 pt 1).
+	for pass := 0; pass < 4; pass++ {
+		if ctx.Err() != nil {
+			break
 		}
-		var rem []memory.UsageSignal
-		for _, s := range cur {
-			if !flushedIDs[s.SignalID] {
-				rem = append(rem, s)
+		readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var pending []memory.UsageSignal
+		if bufUnlock, berr := e.acquireSignalBufferLock(readCtx); berr == nil {
+			pending = e.listPendingUsageSignals(readCtx)
+			_ = bufUnlock()
+		}
+		readCancel()
+		if len(pending) == 0 {
+			break
+		}
+		if !storeChecked {
+			if serr := e.checkProposalStoreAvailable(ctx, propDir); serr != nil {
+				break
 			}
+			storeChecked = true
 		}
-		if len(rem) == 0 {
-			_, _ = tx.ExecContext(clearCtx, `DELETE FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey)
-		} else if data, merr := json.Marshal(rem); merr == nil {
-			_, _ = tx.ExecContext(clearCtx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingUsageSignalsKey, string(data))
+		if err := e.writeUsageSignalsToStore(ctx, pending, true); err != nil {
+			break
 		}
-		_ = tx.Commit()
+
+		// Atomically remove flushed signals from pending_usage_signals AND enqueue
+		// their watch events into pending_watch_events in the SAME SQLite tx (#242 pt 3)
+		// so a stuck event lock never drops watch events for signals already in the store.
+		flushedIDs := make(map[string]bool, len(pending))
+		for _, s := range pending {
+			flushedIDs[s.SignalID] = true
+		}
+		evs := e.watchEventsForSignals(pending)
+		clearCtx, clearCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if bufUnlock, berr := e.acquireSignalBufferLock(clearCtx); berr == nil {
+			var evUnlock func() error
+			var everr error
+			if len(evs) > 0 {
+				evUnlock, everr = e.acquireWatchEventBufferLock(clearCtx)
+			}
+			if tx, terr := e.handles.RW.BeginTx(clearCtx, nil); terr == nil {
+				var cur []memory.UsageSignal
+				var raw string
+				if tx.QueryRowContext(clearCtx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
+					_ = json.Unmarshal([]byte(raw), &cur)
+				}
+				var rem []memory.UsageSignal
+				for _, s := range cur {
+					if !flushedIDs[s.SignalID] {
+						rem = append(rem, s)
+					}
+				}
+				if len(rem) == 0 {
+					_, _ = tx.ExecContext(clearCtx, `DELETE FROM sidera_meta WHERE key = ?`, pendingUsageSignalsKey)
+				} else if data, merr := json.Marshal(rem); merr == nil {
+					_, _ = tx.ExecContext(clearCtx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingUsageSignalsKey, string(data))
+				}
+				if len(evs) > 0 && everr == nil {
+					_ = e.enqueueWatchEventsTx(clearCtx, tx, evs)
+				}
+				_ = tx.Commit()
+			}
+			if evUnlock != nil {
+				_ = evUnlock()
+			}
+			_ = bufUnlock()
+		}
+		clearCancel()
+		totalFlushed += len(pending)
 	}
 
-	// Wake any blocked maintenance watcher for flushed actionable signals (#223 pt 5).
-	e.emitWatchEventsForSignals(ctx, pending)
-	return len(pending)
+	if totalFlushed > 0 && ctx.Err() == nil {
+		_ = e.flushPendingWatchEventsBounded(ctx, storeChecked)
+	}
+	return totalFlushed
 }
 
 type signalsSummaryDisk struct {
@@ -531,9 +639,12 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 	// Include any local unsent signals so offline observations are visible locally too.
 	allRaw = append(allRaw, e.listPendingUsageSignals(ctx)...)
 
-	// Deduplicate by SignalID and track latest clear_misleading timestamp per target_key.
+	// Deduplicate by SignalID and track both causal clears (#242 pt 5: exact
+	// signal IDs cleared, immune to same-second and cross-machine clock skew)
+	// and legacy wall-clock clears from pre-0.5.0 binaries.
 	seen := make(map[string]bool)
-	clearedAtByTarget := make(map[string]string)
+	causallyClearedIDs := make(map[string]bool)
+	legacyClearedAtByTarget := make(map[string]string)
 	var dedup []memory.UsageSignal
 	for _, s := range allRaw {
 		if s.SignalID != "" {
@@ -543,8 +654,14 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 			seen[s.SignalID] = true
 		}
 		if s.Kind == "target_feedback" && s.Signal == "clear_misleading" && s.TargetKey != "" {
-			if s.CreatedAt > clearedAtByTarget[s.TargetKey] {
-				clearedAtByTarget[s.TargetKey] = s.CreatedAt
+			if s.CausalClear || len(s.ClearsSignalIDs) > 0 {
+				for _, cid := range s.ClearsSignalIDs {
+					if strings.TrimSpace(cid) != "" {
+						causallyClearedIDs[strings.TrimSpace(cid)] = true
+					}
+				}
+			} else if s.CreatedAt > legacyClearedAtByTarget[s.TargetKey] {
+				legacyClearedAtByTarget[s.TargetKey] = s.CreatedAt
 			}
 		}
 		dedup = append(dedup, s)
@@ -564,7 +681,10 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 			rep.ZeroHitQueries = append(rep.ZeroHitQueries, s)
 		case "target_feedback":
 			if s.Signal == "misleading" {
-				if cl := clearedAtByTarget[s.TargetKey]; cl != "" && cl >= s.CreatedAt {
+				if s.SignalID != "" && causallyClearedIDs[s.SignalID] {
+					continue
+				}
+				if cl := legacyClearedAtByTarget[s.TargetKey]; cl != "" && cl >= s.CreatedAt {
 					continue
 				}
 				rep.MisleadingFeedback = append(rep.MisleadingFeedback, s)
@@ -644,10 +764,22 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 	entries, rerr := os.ReadDir(sigDir)
 	if rerr != nil {
 		if errors.Is(rerr, os.ErrNotExist) {
+			// #243 pt 2: Still prune expired event shards and stale lock/marker
+			// temp files even when signals/ has never been created!
+			prunedEventFiles := e.pruneExpiredEventShards(ctx, actor)
+			cleanedTempFiles := cleanupStaleStoreTempFiles(base, e.now())
+			meta := map[string]any{
+				"folded_files":       0,
+				"folded_signals":     0,
+				"pruned_event_files": prunedEventFiles,
+			}
+			if cleanedTempFiles > 0 {
+				meta["cleaned_temp_files"] = cleanedTempFiles
+			}
 			return memory.ReflectResponse{
 				Mode:   "compact_signals",
 				Status: "ok",
-				Meta:   e.attachConfigMeta(map[string]any{"folded_files": 0, "folded_signals": 0}),
+				Meta:   e.attachConfigMeta(meta),
 			}, nil
 		}
 		return memory.ReflectResponse{}, rerr
@@ -819,26 +951,32 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 		foldedFiles += len(ungroupedFiles)
 	}
 
-	// #225 pt 2: Prune expired event shards older than eventRetentionDuration
-	// so ephemeral/rebuilt producer DBs never accumulate unbounded event files.
-	prunedEventFiles := e.pruneExpiredEventShards(ctx)
+	// #225 pt 2 & #243 pt 2: Prune expired event shards older than
+	// eventRetentionDuration (acquiring each producer's ev-<prod>.lockdir) and
+	// sweep stale lock probe / marker temp files (#247 pt 3).
+	prunedEventFiles := e.pruneExpiredEventShards(ctx, actor)
+	cleanedTempFiles := cleanupStaleStoreTempFiles(base, e.now())
 
+	respMeta := map[string]any{
+		"folded_files":       foldedFiles,
+		"folded_signals":     foldedSignals,
+		"pruned_event_files": prunedEventFiles,
+	}
+	if cleanedTempFiles > 0 {
+		respMeta["cleaned_temp_files"] = cleanedTempFiles
+	}
 	return memory.ReflectResponse{
 		Mode:   "compact_signals",
 		Status: "ok",
-		Meta: e.attachConfigMeta(map[string]any{
-			"folded_files":       foldedFiles,
-			"folded_signals":     foldedSignals,
-			"pruned_event_files": prunedEventFiles,
-		}),
+		Meta:   e.attachConfigMeta(respMeta),
 	}, nil
 }
 
-func (e *CoreEngine) pruneExpiredEventShards(ctx context.Context) int {
+func (e *CoreEngine) pruneExpiredEventShards(ctx context.Context, actor string) int {
 	if eventRetentionDuration <= 0 {
 		return 0
 	}
-	_, _, evDir, enabled, err := e.resolveEventsDir()
+	base, _, evDir, enabled, err := e.resolveEventsDir()
 	if err != nil || !enabled {
 		return 0
 	}
@@ -847,17 +985,50 @@ func (e *CoreEngine) pruneExpiredEventShards(ctx context.Context) int {
 		return 0
 	}
 	cutoff := e.now().Add(-eventRetentionDuration)
-	pruned := 0
+	byProd := make(map[string][]string)
+	var ungrouped []string
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".jsonl") {
 			continue
 		}
 		fi, ierr := ent.Info()
-		if ierr != nil {
+		if ierr != nil || !fi.ModTime().Before(cutoff) {
 			continue
 		}
-		if fi.ModTime().Before(cutoff) {
-			if os.Remove(filepath.Join(evDir, ent.Name())) == nil {
+		full := filepath.Join(evDir, ent.Name())
+		if prod, _, ok := parseWatchShardName(ent.Name()); ok {
+			byProd[prod] = append(byProd[prod], full)
+		} else {
+			ungrouped = append(ungrouped, full)
+		}
+	}
+
+	pruned := 0
+	prods := make([]string, 0, len(byProd))
+	for p := range byProd {
+		prods = append(prods, p)
+	}
+	sort.Strings(prods)
+	for _, prod := range prods {
+		// #243 pt 2: Acquire each producer's event lock before removing any of its
+		// expired shards, and re-stat under the lock so an active append is never unlinked.
+		lockDir := filepath.Join(base, ".locks", "ev-"+sanitizeFilePart(prod)+".lockdir")
+		pUnlock, lerr := fsutil.AcquireDirLock(ctx, lockDir, defaultActor(actor), fsutil.DefaultDirLockLease)
+		if lerr != nil {
+			continue
+		}
+		for _, full := range byProd[prod] {
+			if fi, serr := os.Stat(full); serr == nil && fi.ModTime().Before(cutoff) {
+				if os.Remove(full) == nil {
+					pruned++
+				}
+			}
+		}
+		_ = pUnlock()
+	}
+	for _, full := range ungrouped {
+		if fi, serr := os.Stat(full); serr == nil && fi.ModTime().Before(cutoff) {
+			if os.Remove(full) == nil {
 				pruned++
 			}
 		}
@@ -865,39 +1036,148 @@ func (e *CoreEngine) pruneExpiredEventShards(ctx context.Context) int {
 	return pruned
 }
 
+// cleanupStaleStoreTempFiles removes leftover .clock-*.tmp probes and
+// .sidera-tmp-marker-*.json temp files left by crashed processes (#247 pt 3).
+func cleanupStaleStoreTempFiles(baseDir string, now time.Time) int {
+	if strings.TrimSpace(baseDir) == "" {
+		return 0
+	}
+	cutoff := now.Add(-5 * time.Minute)
+	cleaned := 0
+	sweep := func(dir, prefix, suffix string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if !strings.HasPrefix(name, prefix) || (suffix != "" && !strings.HasSuffix(name, suffix)) {
+				continue
+			}
+			if fi, ierr := ent.Info(); ierr == nil && fi.ModTime().Before(cutoff) {
+				if os.Remove(filepath.Join(dir, name)) == nil {
+					cleaned++
+				}
+			}
+		}
+	}
+	sweep(filepath.Join(baseDir, ".locks"), ".clock-", ".tmp")
+	sweep(baseDir, ".sidera-tmp-marker-", ".json")
+	return cleaned
+}
+
 // ---------------------------------------------------------------------------
 // Blocking Event-Driven Watcher (sidera watch / sidera_watch)
 // ---------------------------------------------------------------------------
 
-// emitWatchEventBestEffort appends a lightweight WatchEvent with a monotonic
-// ULID EventID to <proposal_store>/events/<machine_id>--<slot>.jsonl so any
-// blocked maintenance session wakes up within one poll interval.
-func (e *CoreEngine) emitWatchEventBestEffort(ctx context.Context, ev memory.WatchEvent) {
-	e.emitWatchEventsBatchBestEffort(ctx, []memory.WatchEvent{ev})
+// enqueueWatchEventsTx appends events into sidera_meta[pending_watch_events]
+// inside an existing SQLite write transaction so a crash between SQLite commit
+// and event shard append (or a stuck event lock) never drops an event (#243 pt 3-4).
+func (e *CoreEngine) enqueueWatchEventsTx(ctx context.Context, tx queryExecer, events []memory.WatchEvent) error {
+	if len(events) == 0 || tx == nil {
+		return nil
+	}
+	var cur []memory.WatchEvent
+	var raw string
+	if tx.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingWatchEventsKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &cur)
+	}
+	seen := make(map[string]bool, len(cur))
+	for _, existing := range cur {
+		if existing.EventID != "" {
+			seen[existing.EventID] = true
+		}
+	}
+	for _, ev := range events {
+		if ev.EventID == "" {
+			ev.EventID = e.newID("ev")
+		}
+		if ev.CreatedAt == "" {
+			ev.CreatedAt = e.nowRFC3339Nano()
+		}
+		if seen[ev.EventID] {
+			continue
+		}
+		seen[ev.EventID] = true
+		cur = append(cur, ev)
+	}
+	if len(cur) > 2000 {
+		cur = cur[len(cur)-2000:]
+	}
+	data, err := json.Marshal(cur)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingWatchEventsKey, string(data))
+	return err
 }
 
-// emitWatchEventsBatchBestEffort appends one or more watch events in a single
-// shard write, honoring the caller's deadline when present (or defaulting to 2s).
-func (e *CoreEngine) emitWatchEventsBatchBestEffort(ctx context.Context, events []memory.WatchEvent) {
+type queryExecer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (e *CoreEngine) bufferPendingWatchEvents(ctx context.Context, events []memory.WatchEvent) bool {
+	if e.handles == nil || e.handles.RW == nil || len(events) == 0 {
+		return false
+	}
+	unlock, err := e.acquireWatchEventBufferLock(ctx)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unlock() }()
+
+	for attempt := 0; attempt < 5; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		tx, err := e.handles.RW.BeginTx(ctx, nil)
+		if err == nil {
+			if eerr := e.enqueueWatchEventsTx(ctx, tx, events); eerr == nil && tx.Commit() == nil {
+				return true
+			}
+			_ = tx.Rollback()
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Duration(10*(attempt+1)) * time.Millisecond):
+		}
+	}
+	return false
+}
+
+func (e *CoreEngine) listPendingWatchEvents(ctx context.Context) []memory.WatchEvent {
+	if e.handles == nil || e.handles.RO == nil {
+		return nil
+	}
+	var raw string
+	if e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingWatchEventsKey).Scan(&raw) != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []memory.WatchEvent
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func (e *CoreEngine) writeWatchEventsToStore(ctx context.Context, events []memory.WatchEvent, skipStoreCheck bool) error {
 	if len(events) == 0 {
-		return
+		return nil
 	}
 	base, propDir, evDir, enabled, err := e.resolveEventsDir()
 	if err != nil || !enabled {
-		return
+		return err
 	}
-	wctx := ctx
-	var cancel context.CancelFunc
-	if wctx == nil {
-		wctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
-	} else if _, hasDeadline := wctx.Deadline(); !hasDeadline {
-		wctx, cancel = context.WithTimeout(wctx, 2*time.Second)
+	if !skipStoreCheck {
+		if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
+			return err
+		}
 	}
-	if cancel != nil {
-		defer cancel()
-	}
-	if e.checkProposalStoreAvailable(wctx, propDir) != nil {
-		return
+	if _, merr := e.ensureProposalStoreMarker(ctx, base); merr != nil {
+		return merr
 	}
 	lines := make([][]byte, 0, len(events))
 	for _, ev := range events {
@@ -912,11 +1192,129 @@ func (e *CoreEngine) emitWatchEventsBatchBestEffort(ctx context.Context, events 
 		}
 	}
 	if len(lines) == 0 {
+		return nil
+	}
+	machID := e.machineID(ctx)
+	lockDir := filepath.Join(base, ".locks", "ev-"+sanitizeFilePart(machID)+".lockdir")
+	return appendJSONLToMachineShard(ctx, lockDir, evDir, machID, maxEventFilesPerMachine, eventFileRotateBytes, true, lines)
+}
+
+// flushPendingWatchEvents flushes any locally buffered watch events during
+// sync_proposals within syncWatchEventFlushWindow (#243 pt 3-4).
+func (e *CoreEngine) flushPendingWatchEvents(ctx context.Context) int {
+	fctx, cancel := context.WithTimeout(ctx, syncWatchEventFlushWindow)
+	defer cancel()
+	return e.flushPendingWatchEventsBounded(fctx, false)
+}
+
+func (e *CoreEngine) flushPendingWatchEventsBounded(ctx context.Context, storeAlreadyChecked bool) int {
+	if e.handles == nil || e.handles.RW == nil {
+		return 0
+	}
+	_, propDir, _, enabled, err := e.resolveEventsDir()
+	if err != nil || !enabled {
+		return 0
+	}
+	flushUnlock, ok := e.tryAcquireWatchEventFlushLock()
+	if !ok {
+		return 0
+	}
+	defer func() { _ = flushUnlock() }()
+
+	storeChecked := storeAlreadyChecked
+	totalFlushed := 0
+	for pass := 0; pass < 4; pass++ {
+		if ctx.Err() != nil {
+			break
+		}
+		readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var pending []memory.WatchEvent
+		if bufUnlock, berr := e.acquireWatchEventBufferLock(readCtx); berr == nil {
+			pending = e.listPendingWatchEvents(readCtx)
+			_ = bufUnlock()
+		}
+		readCancel()
+		if len(pending) == 0 {
+			break
+		}
+		if !storeChecked {
+			if serr := e.checkProposalStoreAvailable(ctx, propDir); serr != nil {
+				break
+			}
+			storeChecked = true
+		}
+		if err := e.writeWatchEventsToStore(ctx, pending, true); err != nil {
+			break
+		}
+		flushedIDs := make(map[string]bool, len(pending))
+		for _, ev := range pending {
+			flushedIDs[ev.EventID] = true
+		}
+		clearCtx, clearCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if bufUnlock, berr := e.acquireWatchEventBufferLock(clearCtx); berr == nil {
+			if tx, terr := e.handles.RW.BeginTx(clearCtx, nil); terr == nil {
+				var cur []memory.WatchEvent
+				var raw string
+				if tx.QueryRowContext(clearCtx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingWatchEventsKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
+					_ = json.Unmarshal([]byte(raw), &cur)
+				}
+				var rem []memory.WatchEvent
+				for _, ev := range cur {
+					if !flushedIDs[ev.EventID] {
+						rem = append(rem, ev)
+					}
+				}
+				if len(rem) == 0 {
+					_, _ = tx.ExecContext(clearCtx, `DELETE FROM sidera_meta WHERE key = ?`, pendingWatchEventsKey)
+				} else if data, merr := json.Marshal(rem); merr == nil {
+					_, _ = tx.ExecContext(clearCtx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingWatchEventsKey, string(data))
+				}
+				_ = tx.Commit()
+			}
+			_ = bufUnlock()
+		}
+		clearCancel()
+		totalFlushed += len(pending)
+	}
+	return totalFlushed
+}
+
+// emitWatchEventBestEffort durably buffers a WatchEvent locally and attempts a
+// bounded immediate flush (<= 200ms) so neither stuck event locks nor crashes
+// drop events (#243 pt 3).
+func (e *CoreEngine) emitWatchEventBestEffort(ctx context.Context, ev memory.WatchEvent) {
+	e.emitWatchEventsBatchBestEffort(ctx, []memory.WatchEvent{ev})
+}
+
+func (e *CoreEngine) emitWatchEventsBatchBestEffort(ctx context.Context, events []memory.WatchEvent) {
+	if len(events) == 0 {
 		return
 	}
-	machID := e.machineID(wctx)
-	lockDir := filepath.Join(base, ".locks", "ev-"+sanitizeFilePart(machID)+".lockdir")
-	_ = appendJSONLToMachineShard(wctx, lockDir, evDir, machID, maxEventFilesPerMachine, eventFileRotateBytes, true, lines)
+	_, _, _, enabled, err := e.resolveEventsDir()
+	if err != nil || !enabled {
+		return
+	}
+	prepared := make([]memory.WatchEvent, len(events))
+	for i, ev := range events {
+		if ev.EventID == "" {
+			ev.EventID = e.newID("ev")
+		}
+		if ev.CreatedAt == "" {
+			ev.CreatedAt = e.nowRFC3339Nano()
+		}
+		prepared[i] = ev
+	}
+	localCtx, localCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	buffered := e.bufferPendingWatchEvents(localCtx, prepared)
+	localCancel()
+
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), watchEventImmediateWindow)
+	defer flushCancel()
+	if buffered {
+		_ = e.flushPendingWatchEventsBounded(flushCtx, false)
+		return
+	}
+	_ = e.writeWatchEventsToStore(flushCtx, prepared, false)
 }
 
 // producerCursor tracks a durable per-producer publication position within
@@ -1227,12 +1625,20 @@ func (e *CoreEngine) scanWatchEventsVector(
 	for _, p := range producers {
 		activeSet[p] = true
 	}
-	// #225 pt 3: Prune producers whose event shards are completely gone from disk
-	// so the cursor never grows without bound across ephemeral DBs.
+	// #225 pt 3 & #243 pt 1: When a producer previously tracked in the cursor has
+	// zero shards left on disk (e.g., pruned by 7-day retention or cleared),
+	// report retention_gap ONCE for that producer and remove it from nextCur so
+	// the cursor never grows unbounded and the caller knows to do one full pass.
+	var goneProds []string
 	for prod := range nextCur.Producers {
 		if !activeSet[prod] {
-			delete(nextCur.Producers, prod)
+			goneProds = append(goneProds, prod)
 		}
+	}
+	sort.Strings(goneProds)
+	for _, prod := range goneProds {
+		delete(nextCur.Producers, prod)
+		retentionGaps = append(retentionGaps, prod)
 	}
 	if len(producers) == 0 {
 		return nil, nextCur, retentionGaps

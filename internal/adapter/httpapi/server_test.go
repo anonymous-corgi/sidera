@@ -528,3 +528,106 @@ path_rules:
 		t.Fatalf("expected human credential to approve protected rule, got status=%d resp=%+v", rHumanResolve.StatusCode, resOut)
 	}
 }
+
+// TestRound17_249_252_HTTPHealthzCommitWorkerRevertAndErrorMessages verifies:
+//  1. GET /healthz exposes version and commit (#249).
+//  2. POST /v1/revert lets a worker token revert non-human applies even when AdminToken is set (#252).
+//  3. /v1/reflect and /v1/discover error messages do not misname verified/clear_misleading or curation (#252).
+func TestRound17_249_252_HTTPHealthzCommitWorkerRevertAndErrorMessages(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "note.md"), []byte("# Note\nv1\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Database.Path = filepath.Join(tmp, "http.db")
+	cfg.ProposalStore.Dir = filepath.Join(tmp, "store")
+	cfg.Governance.HumanActors = []string{"alice-op"}
+	cfg.Lifecycle.GuardianLiveApply = true
+	cfg.WriteRoots = []config.RootConfig{{
+		ID: "kb", Path: wsDir, AccessMode: "read_write", PromotionPolicy: "guardian",
+	}}
+	eng, err := engine.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	_, _ = eng.Discover(ctx, memory.DiscoverRequest{Mode: "presaturate", Actor: "guardian-agent"})
+
+	srv := httptest.NewServer(httpapi.NewHandler(eng, httpapi.Options{
+		AuthToken:   "worker-tok",
+		WorkerActor: "worker-1",
+		AdminToken:  "admin-tok",
+		AdminActor:  "guardian-agent",
+		Version:     "0.5.0",
+		Commit:      "abc1234",
+	}))
+	defer srv.Close()
+
+	// 1. /healthz exposes version + commit.
+	hResp, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hBody map[string]any
+	_ = json.NewDecoder(hResp.Body).Decode(&hBody)
+	hResp.Body.Close()
+	if hBody["version"] != "0.5.0" || hBody["commit"] != "abc1234" {
+		t.Fatalf("#249: expected version=0.5.0 commit=abc1234 in /healthz, got %+v", hBody)
+	}
+
+	post := func(path, tok string, payload any) (int, []byte) {
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, out
+	}
+
+	// 2. Worker writes, then reverts via POST /v1/revert using worker-tok!
+	wCode, wRaw := post("/v1/write", "worker-tok", memory.WriteRequest{
+		TargetPath: "docs/added.md", Content: "# Added\nhello\n", Summary: "add doc",
+	})
+	var wOut memory.WriteResponse
+	_ = json.Unmarshal(wRaw, &wOut)
+	if wCode != http.StatusOK || wOut.Outcome != "applied" {
+		t.Fatalf("worker write failed: code=%d body=%s", wCode, string(wRaw))
+	}
+	// Mismatched per-call actor on /v1/revert is refused (403).
+	badCode, _ := post("/v1/revert", "worker-tok", memory.ResolveRequest{
+		ProposalID: wOut.ProposalID, Actor: "other-worker", Reason: "spoof",
+	})
+	if badCode != http.StatusForbidden {
+		t.Fatalf("#252: expected 403 for mismatched actor on /v1/revert, got %d", badCode)
+	}
+	// Matching/omitted actor reverts cleanly with worker-tok!
+	revCode, revRaw := post("/v1/revert", "worker-tok", memory.ResolveRequest{
+		ProposalID: wOut.ProposalID, Reason: "undo via http worker revert",
+	})
+	var revOut memory.ResolveResponse
+	_ = json.Unmarshal(revRaw, &revOut)
+	if revCode != http.StatusOK || revOut.Status != "reverted" {
+		t.Fatalf("#252: worker POST /v1/revert failed: code=%d body=%s", revCode, string(revRaw))
+	}
+
+	// 3. Error messages on /v1/reflect and /v1/discover do not mention verified/clear_misleading or curation.
+	refCode, refRaw := post("/v1/reflect", "worker-tok", memory.ReflectRequest{
+		Mode: "compact_signals",
+	})
+	if refCode != http.StatusForbidden || strings.Contains(string(refRaw), "verified") || strings.Contains(string(refRaw), "clear_misleading") {
+		t.Fatalf("#252: unexpected /v1/reflect 403 message: code=%d body=%s", refCode, string(refRaw))
+	}
+	discCode, discRaw := post("/v1/discover", "worker-tok", memory.DiscoverRequest{
+		Mode: "repair_store_marker",
+	})
+	if discCode != http.StatusForbidden || strings.Contains(strings.ToLower(string(discRaw)), "curation") {
+		t.Fatalf("#252: unexpected /v1/discover 403 message: code=%d body=%s", discCode, string(discRaw))
+	}
+}

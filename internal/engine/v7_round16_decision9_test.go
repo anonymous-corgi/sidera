@@ -821,8 +821,8 @@ func TestRound16_225_WatchStartAtPresentGapsAndTornLine(t *testing.T) {
 		t.Fatalf("#225 pt 1: expected retention_gap=true after cleared event files, got err=%v resp=%+v", err, wGap)
 	}
 
-	// Wrong store_id in cursor triggers retention_gap=true!
-	curWrong, _ := decodeWatchCursor(w1.NextCursor)
+	// Wrong store_id in cursor triggers retention_gap=true (starting from up-to-date wGap.NextCursor so ONLY store_id differs — #253)!
+	curWrong, _ := decodeWatchCursor(wGap.NextCursor)
 	curWrong.StoreID = "store_DIFFERENT"
 	wStoreGap, err := eng.Watch(ctx, memory.WatchRequest{Cursor: encodeWatchCursor(curWrong), TimeoutSeconds: 1, PollIntervalMs: 50})
 	if err != nil || !wStoreGap.RetentionGap {

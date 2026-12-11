@@ -47,7 +47,10 @@ type proposalFrontmatter struct {
 	AppliedBy        string   `yaml:"applied_by,omitempty"`
 	ResolvedAt       string   `yaml:"resolved_at,omitempty"`
 	ResolvedBy       string   `yaml:"resolved_by,omitempty"`
+	ResolutionNote   string   `yaml:"resolution_note,omitempty"`
 	OpID             string   `yaml:"op_id,omitempty"`
+	OpSeq            int64    `yaml:"op_seq,omitempty"`
+	PrevOpID         string   `yaml:"prev_op_id,omitempty"`
 	Created          string   `yaml:"created,omitempty"`
 }
 
@@ -256,15 +259,28 @@ func extractExtraPayload(payload map[string]any) map[string]any {
 	if len(payload) == 0 {
 		return nil
 	}
+	contentB64, _ := stringField(payload, "content_b64")
+	hasExactBytes := strings.TrimSpace(contentB64) != ""
 	var extra map[string]any
 	for k, v := range payload {
 		if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
+			continue
+		}
+		if k == "display_patch" && !hasExactBytes {
 			continue
 		}
 		if extra == nil {
 			extra = make(map[string]any)
 		}
 		extra[k] = v
+	}
+	if hasExactBytes {
+		if patchStr, ok := stringField(payload, "patch"); ok && strings.TrimSpace(patchStr) != "" {
+			if extra == nil {
+				extra = make(map[string]any)
+			}
+			extra["display_patch"] = patchStr
+		}
 	}
 	return extra
 }
@@ -289,6 +305,8 @@ func renderProposalMarkdown(p memory.Proposal) ([]byte, error) {
 		patchSHA = canonicalProposalPatchSHA(patchStr, contentB64)
 	}
 	opID, _ := stringField(p.Payload, "op_id")
+	opSeq := int64FromPayload(p.Payload, "op_seq")
+	prevOpID, _ := stringField(p.Payload, "prev_op_id")
 	fm := proposalFrontmatter{
 		ID:               p.ProposalID,
 		Kind:             fmKind,
@@ -313,7 +331,10 @@ func renderProposalMarkdown(p memory.Proposal) ([]byte, error) {
 		AppliedBy:        p.AppliedBy,
 		ResolvedAt:       p.ResolvedAt,
 		ResolvedBy:       p.ResolvedBy,
+		ResolutionNote:   p.ResolutionNote,
 		OpID:             opID,
+		OpSeq:            opSeq,
+		PrevOpID:         prevOpID,
 		Created:          p.CreatedAt,
 	}
 	if fm.Signature == "" {
@@ -338,7 +359,13 @@ func renderProposalMarkdown(p memory.Proposal) ([]byte, error) {
 	b.WriteString("\n\n")
 
 	b.WriteString(fmt.Sprintf("## Patch (rev %d)\n\n", localRev))
-	if strings.TrimSpace(patchStr) != "" {
+	// #249 pt 1: When exact bytes are carried via content_b64 (e.g. non-UTF-8),
+	// omit the display diff from ## Patch (storing it under ## Payload as
+	// "display_patch" instead) so pre-0.5.0 binaries that do not understand
+	// content_b64 cleanly refuse approval rather than writing lossy UTF-8 bytes.
+	if strings.TrimSpace(contentB64) != "" {
+		b.WriteString("_(exact-byte content_b64 payload; requires Sidera >= 0.5.0)_\n\n")
+	} else if strings.TrimSpace(patchStr) != "" {
 		patchBody := strings.TrimSuffix(strings.ReplaceAll(patchStr, "\r\n", "\n"), "\n")
 		fence := fenceForBlock(patchBody)
 		b.WriteString(fence + "diff\n")
@@ -579,17 +606,17 @@ func (e *CoreEngine) ensureProposalStoreMarker(ctx context.Context, baseDir stri
 	expectedID := e.loadRecordedStoreID(ctx, baseDir)
 	m, ok, err := readProposalStoreMarker(baseDir)
 	if err != nil {
-		return "", fmt.Errorf("%w: proposal_store unavailable: %v (run 'sidera discover --repair-store-marker' to repair a damaged marker)", memory.ErrConflict, err)
+		return "", fmt.Errorf("%w: proposal_store unavailable: %v (run 'sidera discover --repair-store-marker --actor <actor>' to repair a damaged marker)", memory.ErrConflict, err)
 	}
 	if ok {
 		if expectedID != "" && m.StoreID != expectedID {
-			return "", fmt.Errorf("%w: proposal_store identity mismatch at %q (expected store_id %q, found %q; if this store was intentionally restored, run 'sidera discover --repair-store-marker')", memory.ErrConflict, baseDir, expectedID, m.StoreID)
+			return "", fmt.Errorf("%w: proposal_store identity mismatch at %q (expected store_id %q, found %q; if this store was intentionally restored, run 'sidera discover --repair-store-marker --actor <actor>')", memory.ErrConflict, baseDir, expectedID, m.StoreID)
 		}
 		e.recordStoreID(ctx, baseDir, m.StoreID)
 		return m.StoreID, nil
 	}
 	if expectedID != "" {
-		return "", fmt.Errorf("%w: proposal_store unavailable: marker %s is missing in %q for previously observed store %q (remount the store, or run 'sidera discover --repair-store-marker' if the marker file was lost)", memory.ErrConflict, proposalStoreMarkerFile, baseDir, expectedID)
+		return "", fmt.Errorf("%w: proposal_store unavailable: marker %s is missing in %q for previously observed store %q (remount the store, or run 'sidera discover --repair-store-marker --actor <actor>' if the marker file was lost)", memory.ErrConflict, proposalStoreMarkerFile, baseDir, expectedID)
 	}
 	winnerID, cerr := e.createProposalStoreMarkerAtomic(ctx, baseDir, e.newID("store"))
 	if cerr != nil {
@@ -612,17 +639,17 @@ func (e *CoreEngine) validateProposalStoreMarkerHard(ctx context.Context, baseDi
 	expectedID := e.loadRecordedStoreID(ctx, baseDir)
 	m, ok, err := readProposalStoreMarker(baseDir)
 	if err != nil {
-		return fmt.Errorf("%w: proposal_store unavailable: %v (run 'sidera discover --repair-store-marker' to repair a damaged marker)", memory.ErrConflict, err)
+		return fmt.Errorf("%w: proposal_store unavailable: %v (run 'sidera discover --repair-store-marker --actor <actor>' to repair a damaged marker)", memory.ErrConflict, err)
 	}
 	if ok {
 		if expectedID != "" && m.StoreID != expectedID {
-			return fmt.Errorf("%w: proposal_store identity mismatch at %q (expected store_id %q, found %q; if this store was intentionally restored, run 'sidera discover --repair-store-marker')", memory.ErrConflict, baseDir, expectedID, m.StoreID)
+			return fmt.Errorf("%w: proposal_store identity mismatch at %q (expected store_id %q, found %q; if this store was intentionally restored, run 'sidera discover --repair-store-marker --actor <actor>')", memory.ErrConflict, baseDir, expectedID, m.StoreID)
 		}
 		return nil
 	}
 	if expectedID != "" {
 		if fi, serr := os.Stat(propDir); serr == nil && fi.IsDir() {
-			return fmt.Errorf("%w: proposal_store unavailable: marker %s is missing in %q for previously observed store %q (remount the store, or run 'sidera discover --repair-store-marker' if the marker file was lost)", memory.ErrConflict, proposalStoreMarkerFile, baseDir, expectedID)
+			return fmt.Errorf("%w: proposal_store unavailable: marker %s is missing in %q for previously observed store %q (remount the store, or run 'sidera discover --repair-store-marker --actor <actor>' if the marker file was lost)", memory.ErrConflict, proposalStoreMarkerFile, baseDir, expectedID)
 		}
 	}
 	return nil
@@ -649,13 +676,13 @@ func (e *CoreEngine) checkProposalStoreAvailableAt(ctx context.Context, baseDir,
 	expectedID := e.loadRecordedStoreID(ctx, baseDir)
 	m, markerOK, markerErr := readProposalStoreMarker(baseDir)
 	if markerErr != nil {
-		return fmt.Errorf("%w: proposal_store unavailable: %v (run 'sidera discover --repair-store-marker' to repair a damaged marker)", memory.ErrConflict, markerErr)
+		return fmt.Errorf("%w: proposal_store unavailable: %v (run 'sidera discover --repair-store-marker --actor <actor>' to repair a damaged marker)", memory.ErrConflict, markerErr)
 	}
 	if markerOK && expectedID != "" && m.StoreID != expectedID {
-		return fmt.Errorf("%w: proposal_store identity mismatch at %q (expected store_id %q, found %q; if this store was intentionally restored, run 'sidera discover --repair-store-marker')", memory.ErrConflict, baseDir, expectedID, m.StoreID)
+		return fmt.Errorf("%w: proposal_store identity mismatch at %q (expected store_id %q, found %q; if this store was intentionally restored, run 'sidera discover --repair-store-marker --actor <actor>')", memory.ErrConflict, baseDir, expectedID, m.StoreID)
 	}
 	if !markerOK && expectedID != "" {
-		return fmt.Errorf("%w: proposal_store unavailable: marker %s is missing in %q for previously observed store %q (remount the store, or run 'sidera discover --repair-store-marker' if the marker file was lost)", memory.ErrConflict, proposalStoreMarkerFile, baseDir, expectedID)
+		return fmt.Errorf("%w: proposal_store unavailable: marker %s is missing in %q for previously observed store %q (remount the store, or run 'sidera discover --repair-store-marker --actor <actor>' if the marker file was lost)", memory.ErrConflict, proposalStoreMarkerFile, baseDir, expectedID)
 	}
 
 	fi, err := os.Stat(propDir)
@@ -713,7 +740,7 @@ func (e *CoreEngine) discoverRepairStoreMarker(ctx context.Context, req memory.D
 	if e.handles == nil || e.handles.RW == nil {
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: engine is opened read-only", memory.ErrForbidden)
 	}
-	base, _, _, enabled, err := e.resolveProposalStoreDirs(req.ProposalStoreDir)
+	base, propDir, _, enabled, err := e.resolveProposalStoreDirs(req.ProposalStoreDir)
 	if err != nil {
 		return memory.DiscoverResponse{}, err
 	}
@@ -729,6 +756,7 @@ func (e *CoreEngine) discoverRepairStoreMarker(ctx context.Context, req memory.D
 	m, ok, merr := readProposalStoreMarker(base)
 	action := ""
 	finalID := ""
+	warning := ""
 	if merr == nil && ok {
 		// Valid marker on disk: bind this DB to its store_id (intentional restore/swap).
 		finalID = m.StoreID
@@ -739,10 +767,19 @@ func (e *CoreEngine) discoverRepairStoreMarker(ctx context.Context, req memory.D
 			action = "accepted_disk_store_id"
 		}
 	} else {
+		// #248 pt 3: Refuse creating a fresh marker on an empty directory (e.g.
+		// an unmounted mountpoint) unless --force is explicitly passed.
+		if merr == nil && !ok && !req.Force {
+			entries, rerr := os.ReadDir(base)
+			if rerr == nil && len(entries) == 0 {
+				return memory.DiscoverResponse{}, fmt.Errorf("%w: proposal_store directory %q is empty (may be an unmounted mountpoint); remount the store first or pass --force to initialize a marker", memory.ErrConflict, base)
+			}
+		}
 		// Missing or malformed marker: replace atomically with recorded ID (or fresh ID).
 		targetID := prevRecorded
 		if targetID == "" {
 			targetID = e.newID("store")
+			warning = "this DB had no previously recorded store_id and generated a new store_id; every other DB sharing this store must run 'sidera discover --repair-store-marker --actor <actor>' to bind to the new ID"
 		}
 		if merr != nil {
 			// Overwrite malformed marker atomically via temp+rename.
@@ -767,18 +804,29 @@ func (e *CoreEngine) discoverRepairStoreMarker(ctx context.Context, req memory.D
 		e.recordStoreID(ctx, base, finalID)
 	}
 
+	// #248 pt 3: Whenever binding this DB to a different store_id (e.g. a
+	// restored backup store), invalidate proposal_sync_cache so files with the
+	// same mtime/size/inode are re-ingested cleanly on the next sync.
+	if finalID != prevRecorded && propDir != "" {
+		_, _ = e.handles.RW.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, proposalSyncCacheMetaKey(propDir))
+	}
+
 	_ = e.logAudit(ctx, e.handles.RW, "store.repair_marker", "proposal_store", base, defaultActor(req.Actor),
 		map[string]any{"previous_store_id": prevRecorded},
 		map[string]any{"store_id": finalID, "action": action},
 	)
+	metaOut := map[string]any{
+		"store_dir":         base,
+		"store_id":          finalID,
+		"previous_store_id": prevRecorded,
+		"action":            action,
+	}
+	if warning != "" {
+		metaOut["warning"] = warning
+	}
 	return memory.DiscoverResponse{
 		Status: "ok",
-		Meta: map[string]any{
-			"store_dir":         base,
-			"store_id":          finalID,
-			"previous_store_id": prevRecorded,
-			"action":            action,
-		},
+		Meta:   metaOut,
 	}, nil
 }
 
@@ -1821,24 +1869,7 @@ func (e *CoreEngine) retryPendingWriteBacks(ctx context.Context, proposalIDs []s
 			warnings = append(warnings, fmt.Sprintf("retry markdown write-back for %q failed: %v", pid, werr))
 			continue
 		}
-		wasPendingWB, _ := p.Payload["_writeback_pending"].(bool)
 		e.clearProposalWriteBackPending(ctx, pid, mdPath)
-		if wasPendingWB && p.Status == "applied" {
-			if isDirect, _ := p.Payload["direct_apply"].(bool); isDirect {
-				directCase, _ := stringField(p.Payload, "direct_apply_case")
-				e.emitWatchEventBestEffort(ctx, memory.WatchEvent{
-					Kind:          "direct_apply",
-					ProposalID:    p.ProposalID,
-					TargetRef:     p.TargetRef,
-					ChangeKind:    p.ChangeKind,
-					Actor:         p.AppliedBy,
-					Case:          directCase,
-					Summary:       p.Summary,
-					AdvisoryNotes: stringSliceFromAny(p.Payload["advisory_notes"]),
-					CreatedAt:     p.ResolvedAt,
-				})
-			}
-		}
 		repaired++
 	}
 	return repaired, warnings
@@ -1914,6 +1945,24 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 		}
 		res.Warnings = append(res.Warnings, fmt.Sprintf("sync kept DB row for %q: disk patch_rev %d < DB patch_rev %d", p.ProposalID, incomingRev, existing.PatchRev))
 		return res
+	}
+
+	// #244 pt 3: NEVER downgrade an applied or reverted local row to a lower
+	// lifecycle status (even if another machine bumped patch_rev on disk!), and
+	// NEVER replace an applied/reverted row's diff or summary with an unapplied
+	// disk revision. Also preserve a local applied/reverted row whose Markdown
+	// write-back is still pending over any non-advancing disk state.
+	if hasExisting && (existing.Status == "applied" || existing.Status == "reverted") {
+		inRank := proposalStatusRank(p.Status)
+		exRank := proposalStatusRank(existing.Status)
+		wbPending, _ := existing.Payload["_writeback_pending"].(bool)
+		if inRank < exRank || (wbPending && inRank <= exRank) {
+			res.Prop = *existing
+			res.SkipUpdate = true
+			res.NeedsWriteBack = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("sync preserved %s DB row for %q over %q disk rev %d", existing.Status, p.ProposalID, p.Status, incomingRev))
+			return res
+		}
 	}
 
 	setMalformed := func(msg string) {
@@ -2062,23 +2111,31 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 		if p.ResolvedBy == "" {
 			p.ResolvedBy = existing.ResolvedBy
 		}
-		if p.ResolutionNote == "" {
+		// #241: Only inherit local ResolutionNote when status AND revision did not
+		// advance (e.g., syncing legacy Markdown lacking resolution_note at the same
+		// status). A status transition (such as applied -> reverted) replaces or
+		// clears the previous resolution_note instead of keeping direct_apply:direct.
+		if p.ResolutionNote == "" && p.Status == existing.Status && incomingRev == existing.PatchRev {
 			p.ResolutionNote = existing.ResolutionNote
 		}
-		// #47: Preserve non-internal existing payload keys (e.g. keep_id, supersede_ids,
-		// content) when syncing legacy Markdown files that omit a ## Payload section.
-		// Arch P1: Also preserve durable "_applied_binding" for applied/reverted rows
+		// #47 + #239: Preserve non-internal existing payload keys ONLY at the SAME
+		// patch_rev (for legacy Markdown files that omit a ## Payload section). Never
+		// copy revision-specific keys (content_b64, advisory_notes, unattributed, etc.)
+		// from an earlier revision into a newer revision!
+		// Arch P1: Always preserve durable "_applied_binding" for applied/reverted rows
 		// even when Markdown metadata (patch_rev or destination) was edited post-apply!
 		if len(existing.Payload) > 0 {
 			if p.Payload == nil {
 				p.Payload = make(map[string]any)
 			}
-			for k, v := range existing.Payload {
-				if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
-					continue
-				}
-				if _, present := p.Payload[k]; !present {
-					p.Payload[k] = v
+			if incomingRev == existing.PatchRev {
+				for k, v := range existing.Payload {
+					if k == "patch" || k == "source_file" || strings.HasPrefix(k, "_") {
+						continue
+					}
+					if _, present := p.Payload[k]; !present {
+						p.Payload[k] = v
+					}
 				}
 			}
 			if (existing.Status == "applied" || existing.Status == "reverted") &&
@@ -2098,12 +2155,18 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 
 type proposalSyncFileFingerprint struct {
 	MtimeUnixNano int64  `json:"m"`
+	CtimeUnixNano int64  `json:"c,omitempty"`
 	Size          int64  `json:"s"`
 	Inode         uint64 `json:"i"`
 	ProposalID    string `json:"p,omitempty"`
 	PatchRev      int    `json:"r,omitempty"`
 	Status        string `json:"st,omitempty"`
+	RowSig        string `json:"rs,omitempty"`
 	SnapshotID    string `json:"k,omitempty"`
+}
+
+func proposalDBRowSig(status string, patchRev int, patchSHA, summary, resolutionNote string) string {
+	return sha256Hex([]byte(status + "\x00" + strconv.Itoa(patchRev) + "\x00" + patchSHA + "\x00" + summary + "\x00" + resolutionNote))[:16]
 }
 
 type proposalSyncCache struct {
@@ -2183,6 +2246,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		path    string
 		name    string
 		mtime   int64
+		ctime   int64
 		size    int64
 		inode   uint64
 		modTime time.Time
@@ -2222,6 +2286,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				path:    fullPath,
 				name:    entry.Name(),
 				mtime:   fi.ModTime().UnixNano(),
+				ctime:   fsutil.FileCtimeNano(fi),
 				size:    fi.Size(),
 				inode:   fsutil.FileInode(fi),
 				modTime: fi.ModTime(),
@@ -2257,6 +2322,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				path:    fullPath,
 				name:    sf.Name(),
 				mtime:   fi.ModTime().UnixNano(),
+				ctime:   fsutil.FileCtimeNano(fi),
 				size:    fi.Size(),
 				inode:   fsutil.FileInode(fi),
 				modTime: fi.ModTime(),
@@ -2271,23 +2337,24 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	type dbPropBrief struct {
 		status           string
 		patchRev         int
+		rowSig           string
 		sourceFile       string
 		writeBackPending bool
 		malformed        bool
 	}
 	dbProps := make(map[string]dbPropBrief)
-	hasPendingWriteBacks := false
-	if pRows, perr := e.handles.RO.QueryContext(ctx, `SELECT proposal_id, status, patch_rev, payload_json FROM proposals`); perr == nil {
+	var pendingWriteBackIDs []string
+	if pRows, perr := e.handles.RO.QueryContext(ctx, `SELECT proposal_id, status, patch_rev, patch_sha, summary, COALESCE(resolution_note, ''), payload_json FROM proposals`); perr == nil {
 		for pRows.Next() {
-			var pid, st, pJSON string
+			var pid, st, pSHA, pSum, pNote, pJSON string
 			var rev int
-			if pRows.Scan(&pid, &st, &rev, &pJSON) == nil {
+			if pRows.Scan(&pid, &st, &rev, &pSHA, &pSum, &pNote, &pJSON) == nil {
 				pm := unmarshalMap(pJSON)
 				sf, _ := stringField(pm, "source_file")
 				wb, _ := pm["_writeback_pending"].(bool)
 				_, hasMal := pm["_malformed_source"]
 				if wb {
-					hasPendingWriteBacks = true
+					pendingWriteBackIDs = append(pendingWriteBackIDs, pid)
 				}
 				cleanSF := ""
 				if strings.TrimSpace(sf) != "" {
@@ -2296,6 +2363,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				dbProps[pid] = dbPropBrief{
 					status:           st,
 					patchRev:         rev,
+					rowSig:           proposalDBRowSig(st, rev, pSHA, pSum, pNote),
 					sourceFile:       cleanSF,
 					writeBackPending: wb,
 					malformed:        hasMal,
@@ -2304,6 +2372,8 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		}
 		pRows.Close()
 	}
+	sort.Strings(pendingWriteBackIDs)
+	hasPendingWriteBacks := len(pendingWriteBackIDs) > 0
 	dbSnaps := make(map[string]bool)
 	if sRows, serr := e.handles.RO.QueryContext(ctx, `SELECT snapshot_id FROM file_snapshots`); serr == nil {
 		for sRows.Next() {
@@ -2318,10 +2388,16 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	cache := e.loadProposalSyncCache(ctx, propDir)
 	cacheValid := cache != nil && cache.ContextSig == ctxSig
 
-	// Fast check: if propDir wasn't scanned and there are no snapshots or pending
-	// writebacks to flush, avoid opening an RW write transaction unnecessarily.
-	if !propDirScanned && len(snapStatList) == 0 && !hasPendingWriteBacks {
-		return rep, nil
+	// #244 pt 4: When proposals/ does not exist yet on an available/fresh store,
+	// still enqueue locally committed _writeback_pending proposals so
+	// retryPendingWriteBacks creates proposals/<pid>.md cleanly!
+	if !propDirScanned {
+		if hasPendingWriteBacks && e.checkProposalStoreAvailable(ctx, propDir) == nil {
+			rep.NeedsWriteBack = append(rep.NeedsWriteBack, pendingWriteBackIDs...)
+		}
+		if len(snapStatList) == 0 {
+			return rep, nil
+		}
 	}
 
 	// Fast path: 100% cache hit across all proposals and snapshots -> zero file
@@ -2331,12 +2407,12 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		cachedIDs := make(map[string]bool, len(propStatList))
 		for _, st := range propStatList {
 			ce, ok := cache.PropFiles[st.path]
-			if !ok || ce.MtimeUnixNano != st.mtime || ce.Size != st.size || ce.Inode != st.inode || nowWall.Sub(st.modTime) < racyGitWindow {
+			if !ok || ce.MtimeUnixNano != st.mtime || ce.CtimeUnixNano != st.ctime || ce.Size != st.size || ce.Inode != st.inode || nowWall.Sub(st.modTime) < racyGitWindow {
 				allHit = false
 				break
 			}
 			dbRow, exists := dbProps[ce.ProposalID]
-			if !exists || dbRow.patchRev != ce.PatchRev || dbRow.status != ce.Status || dbRow.malformed || dbRow.writeBackPending || dbRow.sourceFile != st.path {
+			if !exists || dbRow.patchRev != ce.PatchRev || dbRow.status != ce.Status || (ce.RowSig != "" && dbRow.rowSig != ce.RowSig) || dbRow.malformed || dbRow.writeBackPending || dbRow.sourceFile != st.path {
 				allHit = false
 				break
 			}
@@ -2345,7 +2421,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		if allHit {
 			for _, st := range snapStatList {
 				ce, ok := cache.SnapFiles[st.path]
-				if !ok || ce.MtimeUnixNano != st.mtime || ce.Size != st.size || ce.Inode != st.inode || nowWall.Sub(st.modTime) < racyGitWindow {
+				if !ok || ce.MtimeUnixNano != st.mtime || ce.CtimeUnixNano != st.ctime || ce.Size != st.size || ce.Inode != st.inode || nowWall.Sub(st.modTime) < racyGitWindow {
 					allHit = false
 					break
 				}
@@ -2394,9 +2470,9 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	for _, st := range propStatList {
 		if cacheValid {
 			if ce, ok := cache.PropFiles[st.path]; ok &&
-				ce.MtimeUnixNano == st.mtime && ce.Size == st.size && ce.Inode == st.inode &&
+				ce.MtimeUnixNano == st.mtime && ce.CtimeUnixNano == st.ctime && ce.Size == st.size && ce.Inode == st.inode &&
 				nowWall.Sub(st.modTime) >= racyGitWindow {
-				if dbRow, exists := dbProps[ce.ProposalID]; exists && dbRow.patchRev == ce.PatchRev && dbRow.status == ce.Status && !dbRow.malformed && !dbRow.writeBackPending && dbRow.sourceFile == st.path {
+				if dbRow, exists := dbProps[ce.ProposalID]; exists && dbRow.patchRev == ce.PatchRev && dbRow.status == ce.Status && (ce.RowSig == "" || dbRow.rowSig == ce.RowSig) && !dbRow.malformed && !dbRow.writeBackPending && dbRow.sourceFile == st.path {
 					seenProposalIDs[ce.ProposalID] = true
 					cachedPropByID[ce.ProposalID] = st
 					newPropCache[st.path] = ce
@@ -2501,7 +2577,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	for _, st := range snapStatList {
 		if cacheValid {
 			if ce, ok := cache.SnapFiles[st.path]; ok &&
-				ce.MtimeUnixNano == st.mtime && ce.Size == st.size && ce.Inode == st.inode &&
+				ce.MtimeUnixNano == st.mtime && ce.CtimeUnixNano == st.ctime && ce.Size == st.size && ce.Inode == st.inode &&
 				nowWall.Sub(st.modTime) >= racyGitWindow &&
 				!parsedPropIDSet[ce.ProposalID] &&
 				(ce.SnapshotID == "" || dbSnaps[ce.SnapshotID]) {
@@ -2580,7 +2656,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				applied_by = CASE WHEN excluded.applied_by != '' THEN excluded.applied_by ELSE proposals.applied_by END,
 				resolved_at = CASE WHEN excluded.resolved_at IS NOT NULL AND excluded.resolved_at != '' THEN excluded.resolved_at ELSE proposals.resolved_at END,
 				resolved_by = CASE WHEN excluded.resolved_by IS NOT NULL AND excluded.resolved_by != '' THEN excluded.resolved_by ELSE proposals.resolved_by END,
-				resolution_note = CASE WHEN excluded.resolution_note IS NOT NULL AND excluded.resolution_note != '' THEN excluded.resolution_note ELSE proposals.resolution_note END`,
+				resolution_note = excluded.resolution_note`,
 			p.ProposalID, p.Kind, p.ChangeKind, p.RiskClass, p.Scope, p.TargetRef, p.TargetPath,
 			p.BaseSHA, p.PatchRev, p.PatchSHA, p.Signature, p.Summary, p.Rationale,
 			marshalJSONString(p.Payload, "{}"), marshalJSONString(p.EvidenceIDs, "[]"),
@@ -2597,11 +2673,13 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			if _, hasMal := p.Payload["_malformed_source"]; !hasMal {
 				newPropCache[item.path] = proposalSyncFileFingerprint{
 					MtimeUnixNano: item.stat.mtime,
+					CtimeUnixNano: item.stat.ctime,
 					Size:          item.stat.size,
 					Inode:         item.stat.inode,
 					ProposalID:    p.ProposalID,
 					PatchRev:      p.PatchRev,
 					Status:        p.Status,
+					RowSig:        proposalDBRowSig(p.Status, p.PatchRev, p.PatchSHA, p.Summary, p.ResolutionNote),
 				}
 			}
 		}
@@ -2670,6 +2748,21 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			for _, pid := range toDelete {
 				_, _ = tx.ExecContext(ctx, `DELETE FROM proposals WHERE proposal_id = ?`, pid)
 			}
+			// #252: Deleting a pruned proposal cascade-deletes its file_snapshots row;
+			// clear SnapshotID on any cached mirror entry for that proposal so the
+			// next sync hits the zero-write fast path immediately.
+			if len(toDelete) > 0 {
+				delSet := make(map[string]bool, len(toDelete))
+				for _, pid := range toDelete {
+					delSet[pid] = true
+				}
+				for sp, ce := range newSnapCache {
+					if delSet[ce.ProposalID] && ce.SnapshotID != "" {
+						ce.SnapshotID = ""
+						newSnapCache[sp] = ce
+					}
+				}
+			}
 		}
 	}
 
@@ -2701,6 +2794,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 			// do not disable the incremental sync fast path permanently.
 			newSnapCache[item.stat.path] = proposalSyncFileFingerprint{
 				MtimeUnixNano: item.stat.mtime,
+				CtimeUnixNano: item.stat.ctime,
 				Size:          item.stat.size,
 				Inode:         item.stat.inode,
 				ProposalID:    snap.ProposalID,
@@ -2726,6 +2820,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 		)
 		newSnapCache[item.stat.path] = proposalSyncFileFingerprint{
 			MtimeUnixNano: item.stat.mtime,
+			CtimeUnixNano: item.stat.ctime,
 			Size:          item.stat.size,
 			Inode:         item.stat.inode,
 			ProposalID:    snap.ProposalID,
@@ -2906,6 +3001,11 @@ func (e *CoreEngine) loadProposalReadOnly(ctx context.Context, proposalID string
 			// is present and readable (matching syncProposalsFromMarkdown's propDirScanned),
 			// so an offline store or empty unmounted mountpoint preserves dbProp.
 			if hasDB {
+				// #244 pt 6: Match live sync — never treat a _writeback_pending row
+				// as pruned just because its Markdown file has not been written yet.
+				if wb, _ := dbProp.Payload["_writeback_pending"].(bool); wb {
+					return dbProp, nil
+				}
 				if st, pErr := os.Stat(propDir); pErr == nil && st.IsDir() {
 					if sf, ok := stringField(dbProp.Payload, "source_file"); ok {
 						cleanSF := filepath.Clean(sf)
@@ -3082,7 +3182,7 @@ func (e *CoreEngine) syncSingleProposalFromDisk(ctx context.Context, proposalID 
 				applied_by = CASE WHEN excluded.applied_by != '' THEN excluded.applied_by ELSE proposals.applied_by END,
 				resolved_at = CASE WHEN excluded.resolved_at IS NOT NULL AND excluded.resolved_at != '' THEN excluded.resolved_at ELSE proposals.resolved_at END,
 				resolved_by = CASE WHEN excluded.resolved_by IS NOT NULL AND excluded.resolved_by != '' THEN excluded.resolved_by ELSE proposals.resolved_by END,
-				resolution_note = CASE WHEN excluded.resolution_note IS NOT NULL AND excluded.resolution_note != '' THEN excluded.resolution_note ELSE proposals.resolution_note END`,
+				resolution_note = excluded.resolution_note`,
 			mp.ProposalID, mp.Kind, mp.ChangeKind, mp.RiskClass, mp.Scope, mp.TargetRef, mp.TargetPath,
 			mp.BaseSHA, mp.PatchRev, mp.PatchSHA, mp.Signature, mp.Summary, mp.Rationale,
 			marshalJSONString(mp.Payload, "{}"), marshalJSONString(mp.EvidenceIDs, "[]"),
@@ -3246,8 +3346,18 @@ func parseProposalMarkdownBytes(path string, raw []byte, fallbackNow string) (me
 	if strings.TrimSpace(fm.OpID) != "" {
 		payload["op_id"] = strings.TrimSpace(fm.OpID)
 	}
+	if fm.OpSeq > 0 {
+		payload["op_seq"] = fm.OpSeq
+	}
+	if strings.TrimSpace(fm.PrevOpID) != "" {
+		payload["prev_op_id"] = strings.TrimSpace(fm.PrevOpID)
+	}
 	if patchText != "" {
 		payload["patch"] = patchText
+	} else if dp, ok := stringField(payload, "display_patch"); ok && strings.TrimSpace(dp) != "" {
+		// #249 pt 1: Restore display diff stored in ## Payload for content_b64 proposals.
+		patchText = dp
+		payload["patch"] = dp
 	}
 	// #99b / #75 / #218: Always recompute patch_sha from the actual patch body
 	// (and any exact-byte content_b64 payload) rather than trusting frontmatter
@@ -3303,6 +3413,7 @@ func parseProposalMarkdownBytes(path string, raw []byte, fallbackNow string) (me
 		CreatedAt:        created,
 		ResolvedAt:       resolvedAt,
 		ResolvedBy:       strings.TrimSpace(fm.ResolvedBy),
+		ResolutionNote:   strings.TrimSpace(fm.ResolutionNote),
 	}, nil
 }
 

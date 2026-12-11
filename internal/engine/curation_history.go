@@ -11,13 +11,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/pkg/memory"
 )
 
 const (
-	curationHistorySubdir       = "curation-history"
-	maxCurationHistoryFiles     = 16
-	curationHistoryRotateBytes  = 256 * 1024
+	curationHistorySubdir          = "curation-history"
+	pendingCurationHistoryKey      = "pending_curation_history"
+	maxCurationHistoryFiles        = 16
+	curationHistoryRotateBytes     = 256 * 1024
+	curationHistoryImmediateWindow = 500 * time.Millisecond
+	curationHistorySyncFlushWindow = 2 * time.Second
 )
 
 func curationEntryToState(ce CurationEntry) *memory.TargetCurationState {
@@ -92,6 +96,51 @@ func stateToCurationEntry(st *memory.TargetCurationState) CurationEntry {
 	}
 }
 
+func cloneCurationEntry(ce CurationEntry) CurationEntry {
+	out := ce
+	if ce.AuthorityWeight != nil {
+		v := *ce.AuthorityWeight
+		out.AuthorityWeight = &v
+	}
+	if len(ce.Tags) > 0 {
+		out.Tags = append([]string(nil), ce.Tags...)
+	}
+	if len(ce.Aliases) > 0 {
+		out.Aliases = append([]string(nil), ce.Aliases...)
+	}
+	return out
+}
+
+// acquireCurationOverlayLock serializes read-modify-write updates to
+// curation.yaml across ALL local DBs and remote machines sharing the same
+// curation file (#240 pt 1). It uses an atomic mkdir lock directory placed
+// alongside curation.yaml (checking store availability first when curation.yaml
+// resides inside proposal_store.dir so an outage never recreates the store dir).
+func (e *CoreEngine) acquireCurationOverlayLock(ctx context.Context, actor string) (unlock func() error, verify func() error, err error) {
+	curPath, perr := e.curationFilePath()
+	if perr != nil {
+		return nil, nil, perr
+	}
+	if curPath == "" {
+		u, lerr := e.acquireDBLock(ctx)
+		if lerr != nil {
+			return nil, nil, lerr
+		}
+		return u, func() error { return nil }, nil
+	}
+	if err := e.checkPathUnderStoreAvailable(ctx, curPath); err != nil {
+		return nil, nil, err
+	}
+	lockDir := filepath.Join(filepath.Dir(curPath), ".sidera-"+sanitizeFilePart(filepath.Base(curPath))+".lockdir")
+	waitCtx, cancel := context.WithTimeout(ctx, fsutil.DefaultDirLockWait)
+	defer cancel()
+	dl, lerr := fsutil.AcquireDirLockHandle(waitCtx, lockDir, defaultActor(actor), fsutil.DefaultDirLockLease)
+	if lerr != nil {
+		return nil, nil, fmt.Errorf("acquire curation overlay lock: %w", lerr)
+	}
+	return dl.Unlock, dl.VerifyOwnership, nil
+}
+
 func (e *CoreEngine) resolveCurationHistoryDir() (base, propDir, histDir string, enabled bool, err error) {
 	base, propDir, _, enabled, err = e.resolveProposalStoreDirs("")
 	if err != nil || !enabled {
@@ -100,15 +149,221 @@ func (e *CoreEngine) resolveCurationHistoryDir() (base, propDir, histDir string,
 	return base, propDir, filepath.Join(base, curationHistorySubdir), true, nil
 }
 
-// recordCurationChange records a curation mutation with full before/after state
-// into both local SQLite audit_events and the shared <proposal_store>/curation-history/
-// JSONL stream (plus a curation_updated watch event) so maintenance on any
-// machine can inspect worker curation changes and restore earlier values (#236).
+func (e *CoreEngine) acquireCurationHistoryBufLock(ctx context.Context) (func() error, error) {
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		return fsutil.AcquireFileLock(ctx, e.handles.Path+".curhistbuf.lock")
+	}
+	e.curHistBufMu.Lock()
+	return func() error {
+		e.curHistBufMu.Unlock()
+		return nil
+	}, nil
+}
+
+func (e *CoreEngine) tryAcquireCurationHistoryFlushLock() (func() error, bool) {
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		u, ok, err := fsutil.TryAcquireFileLock(e.handles.Path + ".curhistflush.lock")
+		if err != nil || !ok {
+			return nil, false
+		}
+		return u, true
+	}
+	if !e.curHistFlushMu.TryLock() {
+		return nil, false
+	}
+	return func() error {
+		e.curHistFlushMu.Unlock()
+		return nil
+	}, true
+}
+
+func (e *CoreEngine) readPendingCurationHistory(ctx context.Context) []memory.CurationChangeRecord {
+	if e.handles == nil || e.handles.RO == nil {
+		return nil
+	}
+	var raw string
+	if e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingCurationHistoryKey).Scan(&raw) != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var pending []memory.CurationChangeRecord
+	_ = json.Unmarshal([]byte(raw), &pending)
+	return pending
+}
+
+func (e *CoreEngine) bufferPendingCurationHistory(ctx context.Context, rec memory.CurationChangeRecord) bool {
+	if e.handles == nil || e.handles.RW == nil {
+		return false
+	}
+	unlock, err := e.acquireCurationHistoryBufLock(ctx)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unlock() }()
+
+	tx, err := e.handles.RW.BeginTx(ctx, nil)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var raw string
+	var pending []memory.CurationChangeRecord
+	if tx.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingCurationHistoryKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &pending)
+	}
+	pending = append(pending, rec)
+	if len(pending) > 2000 {
+		pending = pending[len(pending)-2000:]
+	}
+	data, err := json.Marshal(pending)
+	if err != nil {
+		return false
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingCurationHistoryKey, string(data)); err != nil {
+		return false
+	}
+	return tx.Commit() == nil
+}
+
+func (e *CoreEngine) isCurationChangePending(ctx context.Context, changeID string) bool {
+	if changeID == "" {
+		return false
+	}
+	for _, r := range e.readPendingCurationHistory(ctx) {
+		if r.ChangeID == changeID {
+			return true
+		}
+	}
+	return false
+}
+
+// flushPendingCurationHistory flushes any locally buffered curation history
+// records into <proposal_store>/curation-history/ within curationHistorySyncFlushWindow (#240 pt 2).
+func (e *CoreEngine) flushPendingCurationHistory(ctx context.Context) int {
+	fctx, cancel := context.WithTimeout(ctx, curationHistorySyncFlushWindow)
+	defer cancel()
+	return e.flushPendingCurationHistoryBounded(fctx)
+}
+
+func (e *CoreEngine) flushPendingCurationHistoryBounded(ctx context.Context) int {
+	if e.handles == nil || e.handles.RW == nil {
+		return 0
+	}
+	base, propDir, histDir, enabled, err := e.resolveCurationHistoryDir()
+	if err != nil || !enabled {
+		return 0
+	}
+	flushUnlock, ok := e.tryAcquireCurationHistoryFlushLock()
+	if !ok {
+		return 0
+	}
+	defer func() { _ = flushUnlock() }()
+
+	bufCtx, bufCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	bufUnlock, berr := e.acquireCurationHistoryBufLock(bufCtx)
+	var pending []memory.CurationChangeRecord
+	if berr == nil {
+		pending = e.readPendingCurationHistory(bufCtx)
+		_ = bufUnlock()
+	}
+	bufCancel()
+	if len(pending) == 0 {
+		return 0
+	}
+
+	if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
+		return 0
+	}
+	if _, merr := e.ensureProposalStoreMarker(ctx, base); merr != nil {
+		return 0
+	}
+	machID := e.machineID(ctx)
+	lines := make([][]byte, 0, len(pending))
+	for _, rec := range pending {
+		cp := rec
+		cp.Pending = false
+		if data, merr := json.Marshal(cp); merr == nil {
+			lines = append(lines, data)
+		}
+	}
+	if len(lines) == 0 {
+		return 0
+	}
+	lockDir := filepath.Join(base, ".locks", "curhist-"+sanitizeFilePart(machID)+".lockdir")
+	if err := appendJSONLToCappedMachineShard(ctx, lockDir, histDir, machID, maxCurationHistoryFiles, curationHistoryRotateBytes, lines); err != nil {
+		return 0
+	}
+
+	flushedIDs := make(map[string]bool, len(pending))
+	for _, r := range pending {
+		flushedIDs[r.ChangeID] = true
+	}
+
+	var evs []memory.WatchEvent
+	for _, rec := range pending {
+		evs = append(evs, memory.WatchEvent{
+			EventID:   e.newID("ev"),
+			Kind:      "curation_updated",
+			TargetRef: rec.TargetKey,
+			Actor:     rec.Actor,
+			Summary:   fmt.Sprintf("curation %s on %s (%s)", rec.Op, rec.TargetKey, rec.ChangeID),
+			CreatedAt: rec.CreatedAt,
+		})
+	}
+
+	clearCtx, clearCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer clearCancel()
+	if bufUnlock, berr := e.acquireCurationHistoryBufLock(clearCtx); berr == nil {
+		var evUnlock func() error
+		var everr error
+		if len(evs) > 0 {
+			evUnlock, everr = e.acquireWatchEventBufferLock(clearCtx)
+		}
+		if tx, terr := e.handles.RW.BeginTx(clearCtx, nil); terr == nil {
+			var raw string
+			var cur []memory.CurationChangeRecord
+			if tx.QueryRowContext(clearCtx, `SELECT value FROM sidera_meta WHERE key = ?`, pendingCurationHistoryKey).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
+				_ = json.Unmarshal([]byte(raw), &cur)
+			}
+			var remaining []memory.CurationChangeRecord
+			for _, r := range cur {
+				if !flushedIDs[r.ChangeID] {
+					remaining = append(remaining, r)
+				}
+			}
+			if len(remaining) == 0 {
+				_, _ = tx.ExecContext(clearCtx, `DELETE FROM sidera_meta WHERE key = ?`, pendingCurationHistoryKey)
+			} else if data, merr := json.Marshal(remaining); merr == nil {
+				_, _ = tx.ExecContext(clearCtx, `INSERT OR REPLACE INTO sidera_meta (key, value) VALUES (?, ?)`, pendingCurationHistoryKey, string(data))
+			}
+			if len(evs) > 0 && everr == nil {
+				_ = e.enqueueWatchEventsTx(clearCtx, tx, evs)
+			}
+			_ = tx.Commit()
+		}
+		if evUnlock != nil {
+			_ = evUnlock()
+		}
+		_ = bufUnlock()
+	}
+
+	if len(evs) > 0 && ctx.Err() == nil {
+		_ = e.flushPendingWatchEventsBounded(ctx, true)
+	}
+	return len(pending)
+}
+
+// recordCurationChange durably records a curation mutation with full before/after
+// state into local SQLite audit_events and (when proposal_store is enabled) buffers
+// it in local SQLite before attempting a bounded immediate flush to
+// <proposal_store>/curation-history/ (#236, #240 pt 2).
+// Returns (changeID, historyPending).
 func (e *CoreEngine) recordCurationChange(
 	ctx context.Context,
 	op, targetKey, newTargetKey, actor string,
-	before, after, destBefore *CurationEntry,
-) string {
+	before, after, destBefore, destAfter *CurationEntry,
+	affectedBefore, affectedAfter map[string]CurationEntry,
+) (string, bool) {
 	changeID := e.newID("cur")
 	nowStr := e.nowRFC3339Nano()
 	machID := e.machineID(ctx)
@@ -130,6 +385,21 @@ func (e *CoreEngine) recordCurationChange(
 	if destBefore != nil {
 		rec.DestBefore = curationEntryToState(*destBefore)
 	}
+	if destAfter != nil {
+		rec.DestAfter = curationEntryToState(*destAfter)
+	}
+	if len(affectedBefore) > 0 {
+		rec.AffectedBefore = make(map[string]*memory.TargetCurationState, len(affectedBefore))
+		for k, v := range affectedBefore {
+			rec.AffectedBefore[k] = curationEntryToState(v)
+		}
+	}
+	if len(affectedAfter) > 0 {
+		rec.AffectedAfter = make(map[string]*memory.TargetCurationState, len(affectedAfter))
+		for k, v := range affectedAfter {
+			rec.AffectedAfter[k] = curationEntryToState(v)
+		}
+	}
 
 	if e.handles != nil && e.handles.RW != nil {
 		_ = e.logAudit(ctx, e.handles.RW, "curation.history", "curation", changeID, rec.Actor,
@@ -138,47 +408,65 @@ func (e *CoreEngine) recordCurationChange(
 		)
 	}
 
-	base, propDir, histDir, enabled, err := e.resolveCurationHistoryDir()
-	if err == nil && enabled {
-		wctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if e.checkProposalStoreAvailable(wctx, propDir) == nil {
-			if data, merr := json.Marshal(rec); merr == nil {
+	_, _, _, enabled, err := e.resolveCurationHistoryDir()
+	if err != nil || !enabled {
+		return changeID, false
+	}
+
+	localCtx, localCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	buffered := e.bufferPendingCurationHistory(localCtx, rec)
+	localCancel()
+
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), curationHistoryImmediateWindow)
+	defer flushCancel()
+	if buffered {
+		_ = e.flushPendingCurationHistoryBounded(flushCtx)
+		return changeID, e.isCurationChangePending(context.Background(), changeID)
+	}
+
+	// Fallback if local buffer failed (e.g. read-only handle).
+	base, propDir, histDir, _, _ := e.resolveCurationHistoryDir()
+	if e.checkProposalStoreAvailable(flushCtx, propDir) == nil {
+		if _, merr := e.ensureProposalStoreMarker(flushCtx, base); merr == nil {
+			if data, jerr := json.Marshal(rec); jerr == nil {
 				lockDir := filepath.Join(base, ".locks", "curhist-"+sanitizeFilePart(machID)+".lockdir")
-				_ = appendJSONLToCappedMachineShard(wctx, lockDir, histDir, machID, maxCurationHistoryFiles, curationHistoryRotateBytes, [][]byte{data})
+				if appendJSONLToCappedMachineShard(flushCtx, lockDir, histDir, machID, maxCurationHistoryFiles, curationHistoryRotateBytes, [][]byte{data}) == nil {
+					e.emitWatchEventBestEffort(flushCtx, memory.WatchEvent{
+						Kind:      "curation_updated",
+						TargetRef: targetKey,
+						Actor:     rec.Actor,
+						Summary:   fmt.Sprintf("curation %s on %s (%s)", op, targetKey, changeID),
+						CreatedAt: nowStr,
+					})
+					return changeID, false
+				}
 			}
-			e.emitWatchEventBestEffort(wctx, memory.WatchEvent{
-				Kind:      "curation_updated",
-				TargetRef: targetKey,
-				Actor:     rec.Actor,
-				Summary:   fmt.Sprintf("curation %s on %s (%s)", op, targetKey, changeID),
-				CreatedAt: nowStr,
-			})
 		}
 	}
-	return changeID
+	return changeID, true
 }
 
 // listCurationHistory returns cross-machine curation change records from
-// <proposal_store>/curation-history/ (or local audit_events when no store is
-// configured), newest first, optionally filtered by targetKey (#236).
-func (e *CoreEngine) listCurationHistory(ctx context.Context, targetKeyFilter string, limit int) ([]memory.CurationChangeRecord, error) {
+// <proposal_store>/curation-history/ merged with any locally buffered pending
+// records (and falls back to local pending + audit records with a warning when
+// the store is temporarily unavailable), newest first (#236, #240 pt 2).
+func (e *CoreEngine) listCurationHistory(ctx context.Context, targetKeyFilter string, limit int) ([]memory.CurationChangeRecord, string, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	filter := strings.TrimSpace(targetKeyFilter)
 	byID := make(map[string]memory.CurationChangeRecord)
+	storeWarning := ""
 
 	_, propDir, histDir, enabled, err := e.resolveCurationHistoryDir()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	readFromStore := false
 	if enabled {
 		if serr := e.checkProposalStoreAvailable(ctx, propDir); serr != nil {
-			return nil, serr
-		}
-		if entries, rerr := os.ReadDir(histDir); rerr == nil {
+			storeWarning = serr.Error()
+		} else if entries, rerr := os.ReadDir(histDir); rerr == nil {
 			readFromStore = true
 			for _, ent := range entries {
 				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".jsonl") {
@@ -197,6 +485,7 @@ func (e *CoreEngine) listCurationHistory(ctx context.Context, targetKeyFilter st
 					}
 					var rec memory.CurationChangeRecord
 					if json.Unmarshal([]byte(line), &rec) == nil && rec.ChangeID != "" {
+						rec.Pending = false
 						byID[rec.ChangeID] = rec
 					}
 				}
@@ -204,6 +493,20 @@ func (e *CoreEngine) listCurationHistory(ctx context.Context, targetKeyFilter st
 			}
 		} else if errorsIsNotExist(rerr) {
 			readFromStore = true
+		} else {
+			storeWarning = rerr.Error()
+		}
+	}
+
+	// Always include locally buffered pending curation changes so this machine
+	// sees and can restore them even before they flush to the shared store (#240 pt 2).
+	for _, rec := range e.readPendingCurationHistory(ctx) {
+		if rec.ChangeID == "" {
+			continue
+		}
+		if _, exists := byID[rec.ChangeID]; !exists {
+			rec.Pending = true
+			byID[rec.ChangeID] = rec
 		}
 	}
 
@@ -218,7 +521,9 @@ func (e *CoreEngine) listCurationHistory(ctx context.Context, targetKeyFilter st
 				if rows.Scan(&raw) == nil && raw != "" {
 					var rec memory.CurationChangeRecord
 					if json.Unmarshal([]byte(raw), &rec) == nil && rec.ChangeID != "" {
-						byID[rec.ChangeID] = rec
+						if _, exists := byID[rec.ChangeID]; !exists {
+							byID[rec.ChangeID] = rec
+						}
 					}
 				}
 			}
@@ -229,7 +534,9 @@ func (e *CoreEngine) listCurationHistory(ctx context.Context, targetKeyFilter st
 	out := make([]memory.CurationChangeRecord, 0, len(byID))
 	for _, rec := range byID {
 		if filter != "" && rec.TargetKey != filter && rec.NewTargetKey != filter {
-			continue
+			if _, ok := rec.AffectedBefore[filter]; !ok {
+				continue
+			}
 		}
 		out = append(out, rec)
 	}
@@ -242,7 +549,7 @@ func (e *CoreEngine) listCurationHistory(ctx context.Context, targetKeyFilter st
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out, storeWarning, nil
 }
 
 func errorsIsNotExist(err error) bool {
@@ -250,7 +557,9 @@ func errorsIsNotExist(err error) bool {
 }
 
 // discoverRestoreCuration restores the earlier curation value recorded by
-// req.RestoreChangeID across machines (#236).
+// req.RestoreChangeID across machines (#236, #240 pt 1/2/4). Restoring a rename
+// undoes the target move AND all superseded_by rewrites; restoring a restore
+// restores the exact state right before that restore.
 func (e *CoreEngine) discoverRestoreCuration(ctx context.Context, req memory.DiscoverRequest) (memory.DiscoverResponse, error) {
 	if isAdapterDefaultActor(req.Actor) {
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: restore_curation requires an explicit non-default actor (got %q)", memory.ErrForbidden, req.Actor)
@@ -260,7 +569,7 @@ func (e *CoreEngine) discoverRestoreCuration(ctx context.Context, req memory.Dis
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: restore_change_id is required for restore_curation", memory.ErrInvalidInput)
 	}
 
-	records, err := e.listCurationHistory(ctx, "", 10000)
+	records, storeWarn, err := e.listCurationHistory(ctx, "", 10000)
 	if err != nil {
 		return memory.DiscoverResponse{}, err
 	}
@@ -273,10 +582,13 @@ func (e *CoreEngine) discoverRestoreCuration(ctx context.Context, req memory.Dis
 		}
 	}
 	if found == nil {
+		if storeWarn != "" {
+			return memory.DiscoverResponse{}, fmt.Errorf("%w: curation change %q not found in local history (shared store unavailable: %s)", memory.ErrNotFound, changeID, storeWarn)
+		}
 		return memory.DiscoverResponse{}, fmt.Errorf("%w: curation change %q not found in curation history", memory.ErrNotFound, changeID)
 	}
 
-	unlock, lerr := e.acquireDBLock(ctx)
+	unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, req.Actor)
 	if lerr != nil {
 		return memory.DiscoverResponse{}, fmt.Errorf("acquire curation restore lock: %w", lerr)
 	}
@@ -286,25 +598,65 @@ func (e *CoreEngine) discoverRestoreCuration(ctx context.Context, req memory.Dis
 		return memory.DiscoverResponse{}, oerr
 	}
 
-	curBefore := ov.Targets[found.TargetKey]
+	nowStr := e.nowRFC3339()
+	actor := defaultActor(req.Actor)
+
+	curBefore := cloneCurationEntry(ov.Targets[found.TargetKey])
 	var restoredAfter CurationEntry
 	if found.Before == nil {
 		delete(ov.Targets, found.TargetKey)
 	} else {
 		restoredAfter = stateToCurationEntry(found.Before)
-		restoredAfter.UpdatedAt = e.nowRFC3339()
-		restoredAfter.UpdatedBy = defaultActor(req.Actor)
+		restoredAfter.UpdatedAt = nowStr
+		restoredAfter.UpdatedBy = actor
 		ov.Targets[found.TargetKey] = restoredAfter
 	}
-	if found.Op == "rename" && found.NewTargetKey != "" {
+
+	var curDestBeforePtr, curDestAfterPtr *CurationEntry
+	if found.NewTargetKey != "" {
+		curDestBefore := cloneCurationEntry(ov.Targets[found.NewTargetKey])
+		curDestBeforePtr = &curDestBefore
+		var destAfter CurationEntry
 		if found.DestBefore == nil {
 			delete(ov.Targets, found.NewTargetKey)
 		} else {
-			destRestored := stateToCurationEntry(found.DestBefore)
-			ov.Targets[found.NewTargetKey] = destRestored
+			destAfter = stateToCurationEntry(found.DestBefore)
+			destAfter.UpdatedAt = nowStr
+			destAfter.UpdatedBy = actor
+			ov.Targets[found.NewTargetKey] = destAfter
+		}
+		curDestAfterPtr = &destAfter
+	}
+
+	var curAffectedBefore, curAffectedAfter map[string]CurationEntry
+	var affectedKeys []string
+	if len(found.AffectedBefore) > 0 {
+		curAffectedBefore = make(map[string]CurationEntry, len(found.AffectedBefore))
+		curAffectedAfter = make(map[string]CurationEntry, len(found.AffectedBefore))
+		for k := range found.AffectedBefore {
+			affectedKeys = append(affectedKeys, k)
+		}
+		sort.Strings(affectedKeys)
+		for _, k := range affectedKeys {
+			prevSt := found.AffectedBefore[k]
+			curAffectedBefore[k] = cloneCurationEntry(ov.Targets[k])
+			if prevSt == nil {
+				delete(ov.Targets, k)
+				curAffectedAfter[k] = CurationEntry{}
+			} else {
+				restored := stateToCurationEntry(prevSt)
+				restored.UpdatedAt = nowStr
+				restored.UpdatedBy = actor
+				ov.Targets[k] = restored
+				curAffectedAfter[k] = restored
+			}
 		}
 	}
 
+	if verr := verifyLock(); verr != nil {
+		_ = unlock()
+		return memory.DiscoverResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
+	}
 	if serr := e.saveCurationOverlay(ov); serr != nil {
 		_ = unlock()
 		return memory.DiscoverResponse{}, serr
@@ -320,15 +672,18 @@ func (e *CoreEngine) discoverRestoreCuration(ctx context.Context, req memory.Dis
 		}
 		root, rerr := e.getRootByID(ctx, parts[0])
 		if rerr != nil {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE target_key = ?`, entry.SupersededBy, nowStr, tk)
 			return
 		}
 		rel := cleanRelPath(parts[1])
 		confined, cerr := confinedPath(root.AbsPath, rel, false)
 		if cerr != nil {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE target_key = ?`, entry.SupersededBy, nowStr, tk)
 			return
 		}
 		meta, hashHex, merr := extractFileMetadata(confined, rel, root)
 		if merr != nil {
+			_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE target_key = ?`, entry.SupersededBy, nowStr, tk)
 			return
 		}
 		effectiveHash := hashHex
@@ -349,20 +704,37 @@ func (e *CoreEngine) discoverRestoreCuration(ctx context.Context, req memory.Dis
 		}
 	}
 	refreshKey(found.TargetKey, restoredAfter)
-	if found.Op == "rename" && found.NewTargetKey != "" {
+	if found.NewTargetKey != "" {
 		refreshKey(found.NewTargetKey, ov.Targets[found.NewTargetKey])
 	}
+	for _, k := range affectedKeys {
+		refreshKey(k, ov.Targets[k])
+	}
 
-	newChangeID := e.recordCurationChange(ctx, "restore", found.TargetKey, found.NewTargetKey, req.Actor, &curBefore, &restoredAfter, nil)
+	newChangeID, historyPending := e.recordCurationChange(
+		ctx, "restore", found.TargetKey, found.NewTargetKey, req.Actor,
+		&curBefore, &restoredAfter, curDestBeforePtr, curDestAfterPtr,
+		curAffectedBefore, curAffectedAfter,
+	)
 
+	respMeta := map[string]any{
+		"restored_change_id": changeID,
+		"new_change_id":      newChangeID,
+		"target_key":         found.TargetKey,
+		"curation_file":      e.CurationFilePath(),
+	}
+	if found.NewTargetKey != "" {
+		respMeta["new_target_key"] = found.NewTargetKey
+	}
+	if len(affectedKeys) > 0 {
+		respMeta["restored_affected_keys"] = affectedKeys
+	}
+	if historyPending {
+		respMeta["history_pending"] = true
+	}
 	return memory.DiscoverResponse{
 		Status:  "ok",
 		Targets: refreshedTargets,
-		Meta: map[string]any{
-			"restored_change_id": changeID,
-			"new_change_id":      newChangeID,
-			"target_key":         found.TargetKey,
-			"curation_file":      e.CurationFilePath(),
-		},
+		Meta:    respMeta,
 	}, nil
 }

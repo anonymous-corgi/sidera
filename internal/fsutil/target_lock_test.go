@@ -238,3 +238,107 @@ func TestDirLockCorruptOwnerTimeoutOwnershipAndRenewal(t *testing.T) {
 		}
 	})
 }
+
+// TestRound17_247_253_LockLeaseWaitStrayFileUnlockAndTakeoverGuards verifies #247 & #253 lock invariants:
+//  1. DefaultDirLockLease < DefaultDirLockWait.
+//  2. Unlock with a stray file inside lockDir never leaves an ownerless lockDir.
+//  3. tryReclaimStaleDirLock respects .reclaim guard and fingerprint re-check.
+//  4. Background lease renewal keeps a short-lease lock alive beyond leaseTTL.
+//  5. DefaultDirLockWait bounds context.Background() callers.
+func TestRound17_247_253_LockLeaseWaitStrayFileUnlockAndTakeoverGuards(t *testing.T) {
+	if DefaultDirLockLease >= DefaultDirLockWait {
+		t.Fatalf("#247 pt 1: DefaultDirLockLease (%v) must be strictly less than DefaultDirLockWait (%v)", DefaultDirLockLease, DefaultDirLockWait)
+	}
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. #247 pt 4: Stray file inside lockDir must NOT prevent clean Unlock().
+	lock1 := filepath.Join(tmp, "stray.lockdir")
+	h1, err := AcquireDirLockHandle(ctx, lock1, "worker-1", 5*time.Second)
+	if err != nil {
+		t.Fatalf("acquire lock1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(lock1, "stray-temp-file.txt"), []byte("leftover"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := h1.Unlock(); err != nil {
+		t.Fatalf("#247 pt 4: unlock with stray file failed: %v", err)
+	}
+	if _, err := os.Stat(lock1); !os.IsNotExist(err) {
+		t.Fatalf("#247 pt 4: lockDir still exists after Unlock with stray file: err=%v", err)
+	}
+	start := time.Now()
+	h2, err := AcquireDirLockHandle(ctx, lock1, "worker-2", 5*time.Second)
+	if err != nil {
+		t.Fatalf("#247 pt 4: immediate re-acquire failed: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("#247 pt 4: re-acquire stalled for %v after unlock", time.Since(start))
+	}
+	_ = h2.Unlock()
+
+	// 2. #253: Takeover .reclaim guard blocks concurrent reclaim; wrong fingerprint refuses reclaim.
+	lock2 := filepath.Join(tmp, "guard.lockdir")
+	if err := os.MkdirAll(lock2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	owner2 := filepath.Join(lock2, "owner.json")
+	oldTime := time.Now().Add(-10 * time.Minute)
+	_ = os.WriteFile(owner2, []byte(`{"token":"deadtok","pid":999,"lease_ms":100}`), 0o600)
+	_ = os.Chtimes(owner2, oldTime, oldTime)
+	_ = os.Chtimes(lock2, oldTime, oldTime)
+
+	reclaimGuard := lock2 + ".reclaim"
+	if err := os.Mkdir(reclaimGuard, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if tryReclaimStaleDirLock(lock2, owner2, 100*time.Millisecond, "tok:deadtok") {
+		t.Fatalf("#253: expected reclaim to fail while active .reclaim guard exists")
+	}
+	if _, err := os.Stat(lock2); err != nil {
+		t.Fatalf("#253: lock2 should remain intact while guarded: %v", err)
+	}
+	_ = os.RemoveAll(reclaimGuard)
+
+	if tryReclaimStaleDirLock(lock2, owner2, 100*time.Millisecond, "tok:DIFFERENT") {
+		t.Fatalf("#253: expected reclaim to fail on fingerprint mismatch")
+	}
+	if _, err := os.Stat(lock2); err != nil {
+		t.Fatalf("#253: lock2 should remain intact on fingerprint mismatch: %v", err)
+	}
+	if !tryReclaimStaleDirLock(lock2, owner2, 100*time.Millisecond, "tok:deadtok") {
+		t.Fatalf("#253: expected reclaim to succeed with matching fingerprint")
+	}
+
+	// 3. #253: Background lease renewal keeps a short-lease lock alive past leaseTTL.
+	lockRenew := filepath.Join(tmp, "renew.lockdir")
+	hr, err := AcquireDirLockHandle(ctx, lockRenew, "renew-holder", 240*time.Millisecond)
+	if err != nil {
+		t.Fatalf("acquire renew lock: %v", err)
+	}
+	time.Sleep(450 * time.Millisecond)
+	if err := hr.VerifyOwnership(); err != nil {
+		t.Fatalf("#253: expected active renewed lock to stay owned past leaseTTL: %v", err)
+	}
+	insp := inspectDirLock(lockRenew, filepath.Join(lockRenew, "owner.json"), 240*time.Millisecond, probeFilesystemNow(tmp))
+	if insp.stale {
+		t.Fatalf("#253: expected renewed lock NOT to be stale after 450ms")
+	}
+	_ = hr.Unlock()
+
+	// 4. #253: DefaultDirLockWait bounds context.Background() callers.
+	origWait := DefaultDirLockWait
+	DefaultDirLockWait = 300 * time.Millisecond
+	t.Cleanup(func() { DefaultDirLockWait = origWait })
+	lock3 := filepath.Join(tmp, "bound.lockdir")
+	_ = os.MkdirAll(lock3, 0o700)
+	_ = os.WriteFile(filepath.Join(lock3, "owner.json"), []byte(`{"token":"live","pid":1,"lease_ms":60000}`), 0o600)
+	t0 := time.Now()
+	if _, err := AcquireDirLockHandle(context.Background(), lock3, "waiter", 5*time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("#253: expected DefaultDirLockWait DeadlineExceeded, got %v", err)
+	}
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("#253: wait exceeded bound: %v", elapsed)
+	}
+}

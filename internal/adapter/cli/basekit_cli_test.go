@@ -201,6 +201,24 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 				if cnt != 1 {
 					t.Fatalf("%s: resolve requires exactly one of --approve/--reject/--revert in %v", source, toks)
 				}
+			case "sidera discover":
+				modeCount := 0
+				for _, f := range []string{"sync-proposals", "check-drift", "recompute-ranks", "repair-store-marker"} {
+					if b, _ := sub.Flags().GetBool(f); b {
+						modeCount++
+					}
+				}
+				for _, f := range []string{"register-root", "retire-root"} {
+					if s, _ := sub.Flags().GetString(f); strings.TrimSpace(s) != "" {
+						modeCount++
+					}
+				}
+				if ps, _ := sub.Flags().GetStringSlice("presaturate"); len(ps) > 0 {
+					modeCount++
+				}
+				if modeCount > 1 {
+					t.Fatalf("%s: discover combines mutually exclusive mode flags in %v", source, toks)
+				}
 			case "sidera discover curate":
 				restoreID, _ := sub.Flags().GetString("restore")
 				rid, _ := sub.Flags().GetString("root-id")
@@ -263,7 +281,26 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 	inlineCmdRe := regexp.MustCompile("`((?:\\{\\{SIDERA_BIN\\}\\}|sidera) [^`]+)`")
 	mcpToolNameRe := regexp.MustCompile(`\bsidera_[a-z_]+\b`)
 	mcpCallArgsRe := regexp.MustCompile("`(sidera_[a-z_]+)`\\s*\\(([^)]+)\\)")
+	mcpWithArgsRe := regexp.MustCompile("`(sidera_[a-z_]+)`\\s+with\\s+(.+)")
+	backtickFragRe := regexp.MustCompile("`([^`]+)`")
 	identRe := regexp.MustCompile(`\b([a-z][a-z0-9_]*)\b`)
+	validateMCPArgFrags := func(path string, lineNum int, toolName, argSpec string) {
+		props := mcpToolProps[toolName]
+		for _, bt := range backtickFragRe.FindAllStringSubmatch(argSpec, -1) {
+			frag := strings.TrimSpace(bt[1])
+			if idx := strings.IndexByte(frag, '='); idx > 0 {
+				frag = strings.TrimSpace(frag[:idx])
+			}
+			if frag == "" || strings.Contains(frag, " ") || strings.Contains(frag, "-") {
+				continue
+			}
+			if idm := identRe.FindString(frag); idm == frag {
+				if !props[idm] {
+					t.Fatalf("%s:%d: unknown MCP argument %q for tool %q", path, lineNum+1, idm, toolName)
+				}
+			}
+		}
+	}
 
 	checked := 0
 	mcpRefsChecked := 0
@@ -343,26 +380,13 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 					}
 					mcpRefsChecked++
 				}
-				// Validate argument names in `sidera_<tool>` (`arg1`, `arg2`, ...) snippets.
+				// Validate argument names in BOTH `sidera_<tool>` (`arg1`, `arg2`, ...)
+				// AND `sidera_<tool>` with `arg1` ... snippets (#229, #253).
 				for _, m := range mcpCallArgsRe.FindAllStringSubmatch(rawLine, -1) {
-					toolName := m[1]
-					argSpec := m[2]
-					props := mcpToolProps[toolName]
-					// Extract backticked arg names like `proposal_id` or `mode="sync_proposals"`.
-					for _, bt := range regexp.MustCompile("`([^`]+)`").FindAllStringSubmatch(argSpec, -1) {
-						frag := strings.TrimSpace(bt[1])
-						if idx := strings.IndexByte(frag, '='); idx > 0 {
-							frag = strings.TrimSpace(frag[:idx])
-						}
-						if frag == "" || strings.Contains(frag, " ") || strings.Contains(frag, "-") {
-							continue
-						}
-						if idm := identRe.FindString(frag); idm == frag {
-							if !props[idm] {
-								t.Fatalf("%s:%d: unknown MCP argument %q for tool %q", path, lineNum+1, idm, toolName)
-							}
-						}
-					}
+					validateMCPArgFrags(path, lineNum, m[1], m[2])
+				}
+				for _, m := range mcpWithArgsRe.FindAllStringSubmatch(rawLine, -1) {
+					validateMCPArgFrags(path, lineNum, m[1], m[2])
 				}
 			}
 		}

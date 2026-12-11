@@ -108,11 +108,18 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		resp.Truncated = resp.ProposalsTruncated
 		return resp, nil
 	case "curation_history":
-		hist, err := e.listCurationHistory(ctx, req.EntityID, limit)
+		hist, warn, err := e.listCurationHistory(ctx, req.EntityID, limit)
 		if err != nil {
 			return resp, err
 		}
 		resp.CurationHistory = hist
+		if warn != "" {
+			if resp.Meta == nil {
+				resp.Meta = map[string]any{}
+			}
+			resp.Meta["warning"] = warn
+			resp.Meta["source"] = "local_fallback"
+		}
 		return resp, nil
 	case "audit":
 		events, err := e.listAuditEvents(ctx, req.EntityID, limit)
@@ -122,7 +129,7 @@ func (e *CoreEngine) Catalog(ctx context.Context, req memory.CatalogRequest) (me
 		resp.AuditEvents = events
 		return resp, nil
 	default:
-		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, index, roots, targets, sources, proposals, or audit)", view)
+		return resp, fmt.Errorf("unsupported catalog view %q (expected l0, index, roots, targets, sources, proposals, curation_history, or audit)", view)
 	}
 }
 
