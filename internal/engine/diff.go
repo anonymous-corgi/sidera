@@ -803,6 +803,25 @@ func isUniformEOL(b []byte) bool {
 	return !hasBareCR(b) && !hasMixedEOL(b)
 }
 
+func mergeAdvisoryNotes(baseNotes, extraNotes []string) []string {
+	if len(baseNotes) == 0 && len(extraNotes) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(baseNotes)+len(extraNotes))
+	out := make([]string, 0, len(baseNotes)+len(extraNotes))
+	for _, list := range [][]string{baseNotes, extraNotes} {
+		for _, n := range list {
+			n = strings.TrimSpace(n)
+			if n == "" || seen[n] {
+				continue
+			}
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func eolLabel(eol string) string {
 	if eol == "\r\n" {
 		return "CRLF"

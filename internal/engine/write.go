@@ -54,25 +54,136 @@ func (e *CoreEngine) acquireCrossMachineTargetLockHandle(ctx context.Context, ro
 	return nil, nil
 }
 
+// acquireCrossMachineProposalLockHandle acquires a per-proposal atomic mkdir
+// lock so cross-machine / cross-DB transitions on the same proposal (revise,
+// direct-apply revise, approve, reject, revert) are strictly serialized (#258).
+// Global lock order: ALWAYS acquire targetLock BEFORE proposalLock (never reverse).
+func (e *CoreEngine) acquireCrossMachineProposalLockHandle(ctx context.Context, proposalID, actor string) (*fsutil.DirLock, error) {
+	pid := strings.TrimSpace(proposalID)
+	if pid == "" {
+		return nil, nil
+	}
+	base, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil {
+		return nil, err
+	}
+	lockName := "prop-" + sanitizeFilePart(pid) + ".lockdir"
+	if enabled {
+		if err := e.checkProposalStoreAvailable(ctx, propDir); err != nil {
+			return nil, err
+		}
+		lockDir := filepath.Join(base, ".locks", lockName)
+		return fsutil.AcquireDirLockHandle(ctx, lockDir, actor, fsutil.DefaultDirLockLease)
+	}
+	if e.handles != nil && e.handles.Path != "" && e.handles.Path != ":memory:" && !strings.HasPrefix(e.handles.Path, "file::memory:") {
+		lockDir := filepath.Join(filepath.Dir(e.handles.Path), ".sidera-locks", lockName)
+		return fsutil.AcquireDirLockHandle(ctx, lockDir, actor, fsutil.DefaultDirLockLease)
+	}
+	return nil, nil
+}
+
 type targetOpSeqState struct {
 	Seq  int64  `json:"seq"`
 	OpID string `json:"op_id,omitempty"`
 }
 
+func targetOpSeqFileName(rootID, relPath string) string {
+	key := strings.TrimSpace(rootID) + ":" + cleanRelPath(relPath)
+	return sha256Hex([]byte(key))[:24] + ".seq"
+}
+
+// maxRecordedOpSeqForTarget scans proposals in proposal_store (and local SQLite
+// via qe when provided) to recover the highest op_seq already recorded for
+// (rootID, relPath) — including across root_id adoptions — when the sequence
+// file is missing or was lost (#260).
+func (e *CoreEngine) maxRecordedOpSeqForTarget(ctx context.Context, qe queryExecer, propDir, rootID, relPath string) int64 {
+	cleanRel := cleanRelPath(relPath)
+	targetRef := strings.TrimSpace(rootID) + ":" + cleanRel
+	adoptedPairs := e.loadAdoptedRootPairs(ctx)
+	matchesTarget := func(pRef, pRel string) bool {
+		if strings.TrimSpace(pRef) == targetRef {
+			return true
+		}
+		if cleanRelPath(pRel) != cleanRel {
+			if _, r, ok := splitTargetRef(memory.Proposal{TargetRef: pRef}); !ok || cleanRelPath(r) != cleanRel {
+				return false
+			}
+		}
+		if pr, _, ok := splitTargetRef(memory.Proposal{TargetRef: pRef}); ok {
+			if pr == rootID {
+				return true
+			}
+			if _, adopted := adoptedPairs[[2]string{pr, rootID}]; adopted {
+				return true
+			}
+		}
+		return false
+	}
+
+	var maxSeq int64
+	if strings.TrimSpace(propDir) != "" {
+		if entries, rerr := os.ReadDir(propDir); rerr == nil {
+			fallbackNow := e.nowRFC3339()
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
+					continue
+				}
+				dp, perr := parseProposalMarkdown(filepath.Join(propDir, ent.Name()), fallbackNow)
+				if perr != nil {
+					continue
+				}
+				if !matchesTarget(dp.TargetRef, dp.TargetPath) {
+					continue
+				}
+				if s := int64FromPayload(dp.Payload, "op_seq"); s > maxSeq {
+					maxSeq = s
+				}
+			}
+		}
+	}
+	if e.handles != nil && e.handles.RO != nil {
+		if rows, qerr := e.handles.RO.QueryContext(ctx, `SELECT target_ref, target_path, payload_json FROM proposals`); qerr == nil {
+			for rows.Next() {
+				var tr, tp, pj string
+				if rows.Scan(&tr, &tp, &pj) == nil && matchesTarget(tr, tp) {
+					if s := int64FromPayload(unmarshalMap(pj), "op_seq"); s > maxSeq {
+						maxSeq = s
+					}
+				}
+			}
+			rows.Close()
+		}
+	}
+	return maxSeq
+}
+
 // allocateTargetOpSeq allocates a strictly monotonic per-target operation
 // sequence number and records the preceding op_id while the caller ALREADY holds
-// the exclusive targetLock for (rootID, relPath) (#246). Ordering operations by
-// op_seq makes cross-machine convergence immune to wall-clock skew of any magnitude.
-// When called inside an open SQLite write tx on a store-less DB, pass tx so the
-// update runs on the same RW connection without waiting on MaxOpenConns(1).
+// the exclusive targetLock for (rootID, relPath) (#246, #260). Sequence files
+// live in <proposal_store>/seq/ (separate from ephemeral .locks/) and self-heal
+// from existing proposal files if lost or after root_id adoption.
 func (e *CoreEngine) allocateTargetOpSeq(ctx context.Context, tx queryExecer, rootID, relPath, opID string) (int64, string) {
 	key := strings.TrimSpace(rootID) + ":" + cleanRelPath(relPath)
-	base, _, _, enabled, err := e.resolveProposalStoreDirs("")
+	base, propDir, _, enabled, err := e.resolveProposalStoreDirs("")
 	if err == nil && enabled {
-		seqPath := filepath.Join(base, ".locks", sha256Hex([]byte(key))[:24]+".seq")
+		fname := targetOpSeqFileName(rootID, relPath)
+		seqPath := filepath.Join(base, "seq", fname)
 		var st targetOpSeqState
 		if raw, rerr := os.ReadFile(seqPath); rerr == nil {
 			_ = json.Unmarshal(raw, &st)
+		} else {
+			// Seamless upgrade from pre-Round-18 .locks/<hash>.seq if present.
+			if legacyRaw, lerr := os.ReadFile(filepath.Join(base, ".locks", fname)); lerr == nil {
+				_ = json.Unmarshal(legacyRaw, &st)
+			}
+		}
+		// #260: If sequence file was missing (e.g. store restored without seq/ or
+		// root adopted under a new ID), seed from the max op_seq already present
+		// in proposals/ so the next number is ALWAYS strictly higher.
+		if st.Seq == 0 {
+			if healed := e.maxRecordedOpSeqForTarget(ctx, tx, propDir, rootID, relPath); healed > st.Seq {
+				st.Seq = healed
+			}
 		}
 		prevOp := st.OpID
 		st.Seq++
@@ -226,7 +337,7 @@ func (e *CoreEngine) findActorLatestOpenProposal(ctx context.Context, actor, tar
 			// proposal already rejected/applied/reverted on another machine is
 			// NOT superseded (keeping dry-run and live calls consistent).
 			if diskProp, lerr := e.loadProposalReadOnly(ctx, p.ProposalID, true); lerr == nil {
-				if isTerminalProposalStatus(diskProp.Status) {
+				if isTerminalProposalStatus(diskProp.Status) || diskProp.Status == "approved" {
 					continue
 				}
 				p = diskProp
@@ -411,7 +522,7 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 		if perr != nil {
 			return refused(fmt.Errorf("%w: canonical delete diff failed validation: %v", memory.ErrInvalidInput, perr))
 		}
-		if utf8.Valid(curBytes) {
+		if utf8.Valid(curBytes) && !hasBareCR(curBytes) {
 			_, deleted, _, rerr := ApplyUnifiedDiff(curBytes, true, pdCanonical, actualBaseSHA)
 			if rerr != nil || !deleted {
 				return refused(fmt.Errorf("%w: delete diff failed round-trip verification: %v", memory.ErrInvalidInput, rerr))
@@ -437,7 +548,9 @@ func (e *CoreEngine) Write(ctx context.Context, req memory.WriteRequest) (memory
 		if existed && !hasMixedEOL(curBytes) && isUniformEOL(newBytes) {
 			curCRLF, curLF := countEOLs(curBytes)
 			newCRLF, newLF := countEOLs(newBytes)
-			if (curCRLF+curLF) > 0 && (newCRLF+newLF) > 0 {
+			if (curCRLF+curLF) == 0 && newCRLF > 0 {
+				eolNotes = append(eolNotes, "line_endings: added CRLF line endings to file without prior line endings")
+			} else if (curCRLF+curLF) > 0 && (newCRLF+newLF) > 0 {
 				curDom := detectDominantEOL(curBytes)
 				newDom := detectDominantEOL(newBytes)
 				if curDom != newDom {
@@ -771,23 +884,38 @@ func (e *CoreEngine) directApplyWrite(
 
 	// Revise newest open non-delete file_patch proposal by the same actor if one exists.
 	var existing *memory.Proposal
+	var propLock *fsutil.DirLock
 	if !isDelete {
 		existing, err = e.findActorLatestOpenProposal(ctx, actor, targetRef)
 		if err != nil {
 			return "", "", false, err
 		}
 		if existing != nil {
-			// #244 pt 2: Refresh existing proposal from disk so expectedRev matches
-			// both SQLite and proposal_store before conditional update.
-			if serr := e.syncSingleProposalFromDisk(ctx, existing.ProposalID); serr == nil {
-				if refreshed, gerr := e.getProposalByID(ctx, existing.ProposalID); gerr == nil {
-					if refreshed.Status == "pending" || refreshed.Status == "contested" {
-						existing = &refreshed
-					} else {
-						existing = nil
-					}
-				}
+			expectedRev := existing.PatchRev
+			if e.testHookBeforeProposalLock != nil {
+				e.testHookBeforeProposalLock()
 			}
+			// #258 pt 1: Serialize cross-machine / cross-DB transitions on existing
+			// proposal under proposalLock (strict order: targetLock -> proposalLock)
+			// and re-read from disk BEFORE mutating the target file or proposal file.
+			var plerr error
+			propLock, plerr = e.acquireCrossMachineProposalLockHandle(ctx, existing.ProposalID, actor)
+			if plerr != nil {
+				return "", "", false, fmt.Errorf("%w: acquire proposal lock for %q: %v", memory.ErrConflict, existing.ProposalID, plerr)
+			}
+			defer func() { _ = propLock.Unlock() }()
+
+			if serr := e.syncSingleProposalFromDisk(ctx, existing.ProposalID); serr != nil {
+				return "", "", false, fmt.Errorf("sync proposal %q under lock: %w", existing.ProposalID, serr)
+			}
+			refreshed, gerr := e.getProposalByID(ctx, existing.ProposalID)
+			if gerr != nil {
+				return "", "", false, gerr
+			}
+			if (refreshed.Status != "pending" && refreshed.Status != "contested") || refreshed.PatchRev != expectedRev {
+				return "", "", false, fmt.Errorf("%w: proposal %q was decided or revised concurrently (now status=%q rev=%d, expected open rev %d)", memory.ErrConflict, existing.ProposalID, refreshed.Status, refreshed.PatchRev, expectedRev)
+			}
+			existing = &refreshed
 		}
 	}
 
@@ -836,45 +964,75 @@ func (e *CoreEngine) directApplyWrite(
 			return "", "", false, fmt.Errorf("create proposals dir: %w", derr)
 		}
 	}
-	mirror := fileSnapshotDisk{
-		SnapshotID:    snapID,
-		ProposalID:    pid,
-		PatchRev:      patchRev,
-		PatchSHA:      patchSHA,
-		RootID:        root.RootID,
-		RelPath:       relPath,
-		Existed:       existed,
-		PreSHA:        baseSHA,
-		PostSHA:       postSHA,
-		PreContentB64: base64.StdEncoding.EncodeToString(preBytes),
-		CreatedAt:     nowStr,
-	}
-	mirrorPath, err := e.writeSnapshotMirror(mirror)
-	if err != nil && errors.Is(err, ErrSnapshotMirrorExists) {
-		// #217 pt 4 & #244 pt 1: Only treat an existing unapplied mirror as
-		// safely replaceable when disk STILL matches BOTH the old mirror's
-		// PreSHA/Existed AND our current baseSHA/existed (meaning the earlier
-		// write died BEFORE mutating disk). If the old mirror holds earlier bytes
-		// that differ from disk, NEVER remove it!
-		if oldMirror, mpath, lerr := e.loadSnapshotMirrorExactRevWithPath(pid, patchRev); lerr == nil && oldMirror != nil && strings.TrimSpace(oldMirror.AppliedAt) == "" {
-			latestBytes, lrerr := os.ReadFile(confined)
-			diskMatchesOldPre := (lrerr == nil && oldMirror.Existed && strings.EqualFold(sha256Hex(latestBytes), oldMirror.PreSHA)) ||
-				(errors.Is(lrerr, os.ErrNotExist) && !oldMirror.Existed)
-			diskMatchesOurBase := (lrerr == nil && existed && strings.EqualFold(sha256Hex(latestBytes), baseSHA)) ||
-				(errors.Is(lrerr, os.ErrNotExist) && !existed)
-			if diskMatchesOldPre && diskMatchesOurBase {
-				_ = os.Remove(mpath)
-				mirrorPath, err = e.writeSnapshotMirror(mirror)
-			} else {
-				return "", "", false, fmt.Errorf("%w: existing pre-apply snapshot mirror %q holds earlier bytes (pre_sha=%q, existed=%v); refusing to overwrite mirror %q", memory.ErrConflict, oldMirror.SnapshotID, oldMirror.PreSHA, oldMirror.Existed, mpath)
+	reconcileKilledMirror := false
+	var mirrorPath string
+	for slotAttempt := 0; slotAttempt < 8; slotAttempt++ {
+		mirror := fileSnapshotDisk{
+			SnapshotID:    snapID,
+			ProposalID:    pid,
+			PatchRev:      patchRev,
+			PatchSHA:      patchSHA,
+			RootID:        root.RootID,
+			RelPath:       relPath,
+			Existed:       existed,
+			PreSHA:        baseSHA,
+			PostSHA:       postSHA,
+			PreContentB64: base64.StdEncoding.EncodeToString(preBytes),
+			CreatedAt:     nowStr,
+		}
+		mirrorPath, err = e.writeSnapshotMirror(mirror)
+		if err == nil || !errors.Is(err, ErrSnapshotMirrorExists) {
+			break
+		}
+		// #217 pt 4, #244 pt 1, #258 pt 6: Handle an existing mirror at (pid, patchRev):
+		//  1. Unapplied & disk still matches BOTH oldMirror.PreSHA and our baseSHA
+		//     -> earlier run died BEFORE writing disk; safe to replace mirror.
+		//  2. Unapplied & disk matches oldMirror.PostSHA AND exact same patch/post
+		//     -> complete/reconcile the killed direct apply using oldMirror (keeps v1!).
+		//  3. Unapplied & disk matches oldMirror.PostSHA == our baseSHA (actor wrote
+		//     new content on top of the post-crash disk bytes)
+		//     -> leave oldMirror intact (preserving v1!) and advance to patchRev+1.
+		//  4. Otherwise refuse without touching oldMirror (caller can run
+		//     `sidera resolve <pid> --revert` to drop the half-done apply cleanly).
+		oldMirror, mpath, lerr := e.loadSnapshotMirrorExactRevWithPath(pid, patchRev)
+		if lerr != nil || oldMirror == nil {
+			break
+		}
+		if strings.TrimSpace(oldMirror.AppliedAt) != "" {
+			patchRev++
+			continue
+		}
+		latestBytes, lrerr := os.ReadFile(confined)
+		diskMatchesOldPre := (lrerr == nil && oldMirror.Existed && strings.EqualFold(sha256Hex(latestBytes), oldMirror.PreSHA)) ||
+			(errors.Is(lrerr, os.ErrNotExist) && !oldMirror.Existed)
+		diskMatchesOurBase := (lrerr == nil && existed && strings.EqualFold(sha256Hex(latestBytes), baseSHA)) ||
+			(errors.Is(lrerr, os.ErrNotExist) && !existed)
+		diskMatchesOldPost := (lrerr == nil && oldMirror.PostSHA != "" && strings.EqualFold(sha256Hex(latestBytes), oldMirror.PostSHA)) ||
+			(errors.Is(lrerr, os.ErrNotExist) && oldMirror.PostSHA == "")
+		if diskMatchesOldPre && diskMatchesOurBase {
+			_ = os.Remove(mpath)
+			mirrorPath, err = e.writeSnapshotMirror(mirror)
+			break
+		}
+		if diskMatchesOldPost && oldMirror.PatchSHA == patchSHA && strings.EqualFold(oldMirror.PostSHA, postSHA) {
+			if decodedPre, derr := decodeAndVerifySnapshotMirror(*oldMirror); derr == nil {
+				snapID = oldMirror.SnapshotID
+				preBytes = decodedPre
+				existed = oldMirror.Existed
+				baseSHA = oldMirror.PreSHA
+				mirrorPath = mpath
+				reconcileKilledMirror = true
+				err = nil
+				break
 			}
 		}
+		return "", "", false, fmt.Errorf("%w: existing pre-apply snapshot mirror %q holds earlier bytes (pre_sha=%q, existed=%v); run 'sidera resolve %s --revert --actor <actor>' to drop the half-done apply and restore earlier bytes", memory.ErrConflict, oldMirror.SnapshotID, oldMirror.PreSHA, oldMirror.Existed, pid)
 	}
 	if err != nil {
 		return "", "", false, fmt.Errorf("mirror pre-apply snapshot: %w", err)
 	}
 	cleanupMirror := func() {
-		if mirrorPath != "" {
+		if mirrorPath != "" && !reconcileKilledMirror {
 			_ = os.Remove(mirrorPath)
 		}
 	}
@@ -891,28 +1049,33 @@ func (e *CoreEngine) directApplyWrite(
 		cleanupMirror()
 		return "", "", false, fmt.Errorf("%w: %v", memory.ErrConflict, oerr)
 	}
-	if verr := e.revalidateTargetBeforeMutation(root, relPath, confined, existed, baseSHA, true, root.PromotionPolicy == "guardian"); verr != nil {
-		cleanupMirror()
-		return "", "", false, verr
-	}
+	if !reconcileKilledMirror {
+		if verr := e.revalidateTargetBeforeMutation(root, relPath, confined, existed, baseSHA, true, root.PromotionPolicy == "guardian"); verr != nil {
+			cleanupMirror()
+			return "", "", false, verr
+		}
 
-	// 2. Atomically mutate or delete target file on disk.
-	if isDelete {
-		if err := os.Remove(confined); err != nil && !errors.Is(err, os.ErrNotExist) {
-			cleanupMirror()
-			return "", "", false, fmt.Errorf("delete target %q: %w", relPath, err)
-		}
-	} else {
-		if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
-			cleanupMirror()
-			return "", "", false, fmt.Errorf("create target parent dir for %q: %w", relPath, err)
-		}
-		if err := atomicWriteFile(confined, newBytes, perm); err != nil {
-			cleanupMirror()
-			return "", "", false, fmt.Errorf("write target %q: %w", relPath, err)
+		// 2. Atomically mutate or delete target file on disk.
+		if isDelete {
+			if err := os.Remove(confined); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanupMirror()
+				return "", "", false, fmt.Errorf("delete target %q: %w", relPath, err)
+			}
+		} else {
+			if err := fsutil.EnsureDir(filepath.Dir(confined), 0o755); err != nil {
+				cleanupMirror()
+				return "", "", false, fmt.Errorf("create target parent dir for %q: %w", relPath, err)
+			}
+			if err := atomicWriteFile(confined, newBytes, perm); err != nil {
+				cleanupMirror()
+				return "", "", false, fmt.Errorf("write target %q: %w", relPath, err)
+			}
 		}
 	}
 	rollbackDisk := func() {
+		if reconcileKilledMirror {
+			return
+		}
 		var restoreErr error
 		if existed {
 			if derr := fsutil.EnsureDir(filepath.Dir(confined), 0o755); derr != nil {
@@ -1060,7 +1223,8 @@ func (e *CoreEngine) directApplyWrite(
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO file_snapshots (snapshot_id, proposal_id, root_id, rel_path, existed, pre_sha, post_sha, pre_content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(snapshot_id) DO NOTHING`,
 		snapID, pid, root.RootID, relPath, existedInt, baseSHA, postSHA, preBytes, nowStr,
 	); err != nil {
 		rollbackDisk()
@@ -1190,15 +1354,20 @@ func proposalOpOrderKey(status, resolvedAt, fallbackCreated string, payload map[
 	return opSeq, ns, strings.TrimSpace(opID), strings.TrimSpace(proposalID)
 }
 
+// opOrderAfter defines a strictly transitive total order over operations on a
+// target (#246, #260):
+//  1. Any numbered operation (op_seq > 0, Sidera >= 0.5.0) strictly follows any
+//     unnumbered legacy operation (op_seq == 0, pre-0.5.0).
+//  2. Two numbered operations compare by op_seq (immune to wall-clock skew).
+//  3. Ties (or two legacy operations) compare by (timestampNano, opID, proposalID).
 func opOrderAfter(aSeq, aNS int64, aOp, aPID string, bSeq, bNS int64, bOp, bPID string) bool {
-	if aSeq > 0 && bSeq > 0 && aSeq != bSeq {
-		return aSeq > bSeq
+	aHas := aSeq > 0
+	bHas := bSeq > 0
+	if aHas != bHas {
+		return aHas
 	}
-	if aOp != "" && bOp != "" && aOp != bOp {
-		if aNS != bNS {
-			return aNS > bNS
-		}
-		return aOp > bOp
+	if aHas && aSeq != bSeq {
+		return aSeq > bSeq
 	}
 	if aNS != bNS {
 		return aNS > bNS
@@ -1275,19 +1444,24 @@ func (e *CoreEngine) buildDirectAppliesReport(ctx context.Context, scopePrefix, 
 			rows.Close()
 		}
 	} else if e.handles != nil && e.handles.RO != nil {
-		// #252: Even when proposal_store is readable, include any local direct
-		// applies whose Markdown write-back is still pending (_writeback_pending)
-		// so they are never invisible on their own machine.
-		seenIDs := make(map[string]bool, len(allProps))
-		for _, p := range allProps {
-			seenIDs[p.ProposalID] = true
+		// #252 & #258 pt 5: Even when proposal_store is readable, include any local
+		// direct applies whose Markdown write-back is still pending (_writeback_pending)
+		// — replacing an older non-terminal disk .md (e.g. a revised open proposal)
+		// so every local apply is visible on its own machine.
+		idxByID := make(map[string]int, len(allProps))
+		for i, p := range allProps {
+			idxByID[p.ProposalID] = i
 		}
 		if rows, qerr := e.handles.RO.QueryContext(ctx, `SELECT `+proposalSelectCols+` FROM proposals WHERE status IN ('applied', 'reverted')`); qerr == nil {
 			for rows.Next() {
 				if p, serr := scanProposal(rows); serr == nil {
-					if wb, _ := p.Payload["_writeback_pending"].(bool); wb && !seenIDs[p.ProposalID] {
-						allProps = append(allProps, p)
-						seenIDs[p.ProposalID] = true
+					if wb, _ := p.Payload["_writeback_pending"].(bool); wb {
+						if idx, exists := idxByID[p.ProposalID]; !exists {
+							idxByID[p.ProposalID] = len(allProps)
+							allProps = append(allProps, p)
+						} else if allProps[idx].Status != "applied" && allProps[idx].Status != "reverted" {
+							allProps[idx] = p
+						}
 					}
 				}
 			}

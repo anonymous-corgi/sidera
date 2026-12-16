@@ -221,7 +221,7 @@ func NewRootCmd() *cobra.Command {
 			})
 		},
 	}
-	mcpCmd.Flags().BoolVar(&enableResolve, "enable-resolve", false, "Opt into exposing sidera_resolve and privileged curation over MCP (off by default for worker safety)")
+	mcpCmd.Flags().BoolVar(&enableResolve, "enable-resolve", false, "Opt into exposing sidera_resolve, sidera_watch, and maintenance-only operations over MCP (off by default for worker safety)")
 	mcpCmd.Flags().BoolVar(&disableResolve, "disable-resolve", false, "Explicitly disable sidera_resolve over MCP (default behavior; kept for backwards compatibility)")
 	mcpCmd.Flags().StringVar(&mcpActor, "actor", "", "Default session caller identity for MCP requests omitting actor (e.g. worker-1; defaults to $SIDERA_ACTOR or mcp)")
 	rootCmd.AddCommand(mcpCmd)

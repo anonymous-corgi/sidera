@@ -226,12 +226,16 @@ func canonicalProposalPatchSHA(raw, contentB64 string) string {
 // open (pending/contested/approved) < applied < reverted/rejected.
 func proposalStatusRank(status string) int {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "pending", "contested", "approved":
+	case "pending", "contested":
 		return 1
-	case "applied":
+	case "approved":
 		return 2
-	case "reverted", "rejected":
+	case "rejected":
 		return 3
+	case "applied":
+		return 4
+	case "reverted":
+		return 5
 	default:
 		return 0
 	}
@@ -860,11 +864,27 @@ func (e *CoreEngine) writeProposalMarkdown(p memory.Proposal) (string, error) {
 				return "", fmt.Errorf("refusing to overwrite malformed proposal file %q: %w", dest, uerr)
 			}
 			diskRev := max(diskFM.PatchRev, 1)
-			if diskRev > localRev {
-				return "", fmt.Errorf("refusing to overwrite %q: disk patch_rev %d > local patch_rev %d", dest, diskRev, localRev)
-			}
-			if diskRev == localRev && proposalStatusRank(diskFM.Status) > proposalStatusRank(p.Status) {
-				return "", fmt.Errorf("refusing to downgrade %q status from %q to %q at rev %d", dest, diskFM.Status, p.Status, localRev)
+			localAppliedOrReverted := p.Status == "applied" || p.Status == "reverted"
+			diskAppliedOrReverted := diskFM.Status == "applied" || diskFM.Status == "reverted"
+			if localAppliedOrReverted && !diskAppliedOrReverted {
+				// #258 pt 2: An already-committed applied/reverted disk mutation ALWAYS
+				// dominates an unapplied disk status (pending/contested/approved/rejected),
+				// even if another machine bumped patch_rev while write-back was pending.
+				// Bump rendered (and local DB) patch_rev to max(localRev, diskRev) so
+				// every peer converges cleanly to applied/reverted matching disk!
+				if diskRev > localRev {
+					p.PatchRev = diskRev
+					if e.handles != nil && e.handles.RW != nil {
+						_, _ = e.handles.RW.ExecContext(context.Background(), `UPDATE proposals SET patch_rev = ? WHERE proposal_id = ?`, diskRev, p.ProposalID)
+					}
+				}
+			} else {
+				if diskRev > localRev {
+					return "", fmt.Errorf("refusing to overwrite %q: disk patch_rev %d > local patch_rev %d", dest, diskRev, localRev)
+				}
+				if diskRev == localRev && proposalStatusRank(diskFM.Status) > proposalStatusRank(p.Status) {
+					return "", fmt.Errorf("refusing to downgrade %q status from %q to %q at rev %d", dest, diskFM.Status, p.Status, localRev)
+				}
 			}
 		}
 	} else if !errors.Is(rerr, os.ErrNotExist) {
@@ -1580,6 +1600,47 @@ func (e *CoreEngine) writePreRevertSnapshotMirror(snap fileSnapshotDisk) (string
 	return dest, nil
 }
 
+// findMatchingPreRevertMirror looks for an existing pre-revert safety snapshot
+// mirror created by an earlier interrupted revert of proposalID (#254 pt 2).
+func (e *CoreEngine) findMatchingPreRevertMirror(proposalID, expectedPreSHA, expectedPostSHA string) (*fileSnapshotDisk, string) {
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled || strings.TrimSpace(snapDir) == "" {
+		return nil, ""
+	}
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return nil, ""
+	}
+	prefix := sanitizeFilePart(proposalID) + "--pre-revert-"
+	var best *fileSnapshotDisk
+	var bestPath string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(strings.ToLower(name), ".json") {
+			continue
+		}
+		full := filepath.Join(snapDir, name)
+		snap, lerr := e.loadSnapshotMirrorAtPath(full)
+		if lerr != nil || snap == nil {
+			continue
+		}
+		if snap.ProposalID != proposalID {
+			continue
+		}
+		if !strings.EqualFold(snap.PreSHA, expectedPreSHA) || !strings.EqualFold(snap.PostSHA, expectedPostSHA) {
+			continue
+		}
+		if best == nil || snap.CreatedAt > best.CreatedAt {
+			best = snap
+			bestPath = full
+		}
+	}
+	return best, bestPath
+}
+
 func (e *CoreEngine) loadSnapshotMirrorAtPath(p string) (*fileSnapshotDisk, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
@@ -1813,6 +1874,48 @@ func (e *CoreEngine) loadSnapshotMirrorForProposal(proposalID string, patchRev i
 	return nil, nil
 }
 
+// findUnappliedMirrorForProposal searches <store>/snapshots for an unapplied
+// pre-apply snapshot mirror (AppliedAt == "") for proposalID at patch_rev >= minRev
+// (newest rev first). Used to recover/drop half-done revised direct applies (#258 pt 6).
+func (e *CoreEngine) findUnappliedMirrorForProposal(proposalID string, minRev int) (*fileSnapshotDisk, string) {
+	_, _, snapDir, enabled, err := e.resolveProposalStoreDirs("")
+	if err != nil || !enabled || strings.TrimSpace(snapDir) == "" {
+		return nil, ""
+	}
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return nil, ""
+	}
+	prefix := sanitizeFilePart(proposalID) + "--rev"
+	var best *fileSnapshotDisk
+	var bestPath string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(strings.ToLower(name), ".json") {
+			continue
+		}
+		full := filepath.Join(snapDir, name)
+		snap, lerr := e.loadSnapshotMirrorAtPath(full)
+		if lerr != nil || snap == nil || snap.ProposalID != proposalID {
+			continue
+		}
+		if strings.TrimSpace(snap.AppliedAt) != "" {
+			continue
+		}
+		if max(snap.PatchRev, 1) < minRev {
+			continue
+		}
+		if best == nil || snap.PatchRev > best.PatchRev || (snap.PatchRev == best.PatchRev && snap.CreatedAt > best.CreatedAt) {
+			best = snap
+			bestPath = full
+		}
+	}
+	return best, bestPath
+}
+
 // markSnapshotMirrorApplied atomically stamps durable applied proof (applied_at,
 // applied_by) onto the exact pre-apply snapshot mirror after the SQLite apply
 // transaction commits (Arch P1). It verifies both snapshot_id and payload digest
@@ -1947,11 +2050,10 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 		return res
 	}
 
-	// #244 pt 3: NEVER downgrade an applied or reverted local row to a lower
-	// lifecycle status (even if another machine bumped patch_rev on disk!), and
-	// NEVER replace an applied/reverted row's diff or summary with an unapplied
-	// disk revision. Also preserve a local applied/reverted row whose Markdown
-	// write-back is still pending over any non-advancing disk state.
+	// #244 pt 3 & #258 pt 2/4: NEVER downgrade an applied or reverted local row
+	// to any unapplied status (including rejected or a higher-rev pending!), and
+	// NEVER downgrade a committed local approved row with _writeback_pending back
+	// to pending/contested at the same rev.
 	if hasExisting && (existing.Status == "applied" || existing.Status == "reverted") {
 		inRank := proposalStatusRank(p.Status)
 		exRank := proposalStatusRank(existing.Status)
@@ -1961,6 +2063,18 @@ func mergeDiskProposal(disk memory.Proposal, existing *memory.Proposal, singleWr
 			res.SkipUpdate = true
 			res.NeedsWriteBack = true
 			res.Warnings = append(res.Warnings, fmt.Sprintf("sync preserved %s DB row for %q over %q disk rev %d", existing.Status, p.ProposalID, p.Status, incomingRev))
+			return res
+		}
+	}
+	if hasExisting && existing.Status == "approved" && incomingRev == existing.PatchRev {
+		inRank := proposalStatusRank(p.Status)
+		exRank := proposalStatusRank(existing.Status)
+		wbPending, _ := existing.Payload["_writeback_pending"].(bool)
+		if inRank < exRank || (wbPending && inRank <= exRank) {
+			res.Prop = *existing
+			res.SkipUpdate = true
+			res.NeedsWriteBack = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("sync preserved approved DB row for %q over %q disk rev %d", p.ProposalID, p.Status, incomingRev))
 			return res
 		}
 	}
@@ -2165,8 +2279,8 @@ type proposalSyncFileFingerprint struct {
 	SnapshotID    string `json:"k,omitempty"`
 }
 
-func proposalDBRowSig(status string, patchRev int, patchSHA, summary, resolutionNote string) string {
-	return sha256Hex([]byte(status + "\x00" + strconv.Itoa(patchRev) + "\x00" + patchSHA + "\x00" + summary + "\x00" + resolutionNote))[:16]
+func proposalDBRowSig(status string, patchRev int, patchSHA, summary, resolutionNote, snapshotID, resolvedAt, resolvedBy string) string {
+	return sha256Hex([]byte(status + "\x00" + strconv.Itoa(patchRev) + "\x00" + patchSHA + "\x00" + summary + "\x00" + resolutionNote + "\x00" + snapshotID + "\x00" + resolvedAt + "\x00" + resolvedBy))[:16]
 }
 
 type proposalSyncCache struct {
@@ -2344,11 +2458,11 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 	}
 	dbProps := make(map[string]dbPropBrief)
 	var pendingWriteBackIDs []string
-	if pRows, perr := e.handles.RO.QueryContext(ctx, `SELECT proposal_id, status, patch_rev, patch_sha, summary, COALESCE(resolution_note, ''), payload_json FROM proposals`); perr == nil {
+	if pRows, perr := e.handles.RO.QueryContext(ctx, `SELECT proposal_id, status, patch_rev, patch_sha, summary, COALESCE(resolution_note, ''), COALESCE(snapshot_id, ''), COALESCE(resolved_at, ''), COALESCE(resolved_by, ''), payload_json FROM proposals`); perr == nil {
 		for pRows.Next() {
-			var pid, st, pSHA, pSum, pNote, pJSON string
+			var pid, st, pSHA, pSum, pNote, pSnap, pResAt, pResBy, pJSON string
 			var rev int
-			if pRows.Scan(&pid, &st, &rev, &pSHA, &pSum, &pNote, &pJSON) == nil {
+			if pRows.Scan(&pid, &st, &rev, &pSHA, &pSum, &pNote, &pSnap, &pResAt, &pResBy, &pJSON) == nil {
 				pm := unmarshalMap(pJSON)
 				sf, _ := stringField(pm, "source_file")
 				wb, _ := pm["_writeback_pending"].(bool)
@@ -2363,7 +2477,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 				dbProps[pid] = dbPropBrief{
 					status:           st,
 					patchRev:         rev,
-					rowSig:           proposalDBRowSig(st, rev, pSHA, pSum, pNote),
+					rowSig:           proposalDBRowSig(st, rev, pSHA, pSum, pNote, pSnap, pResAt, pResBy),
 					sourceFile:       cleanSF,
 					writeBackPending: wb,
 					malformed:        hasMal,
@@ -2679,7 +2793,7 @@ func (e *CoreEngine) syncProposalsFromMarkdown(ctx context.Context, overrideDir 
 					ProposalID:    p.ProposalID,
 					PatchRev:      p.PatchRev,
 					Status:        p.Status,
-					RowSig:        proposalDBRowSig(p.Status, p.PatchRev, p.PatchSHA, p.Summary, p.ResolutionNote),
+					RowSig:        proposalDBRowSig(p.Status, p.PatchRev, p.PatchSHA, p.Summary, p.ResolutionNote, p.SnapshotID, p.ResolvedAt, p.ResolvedBy),
 				}
 			}
 		}

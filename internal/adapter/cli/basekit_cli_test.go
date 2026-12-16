@@ -263,19 +263,55 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 		t.Fatal(err)
 	}
 	mcpToolProps := make(map[string]map[string]bool)
+	var collectSchemaProps func(prefix string, obj map[string]any, dst map[string]bool)
+	collectSchemaProps = func(prefix string, obj map[string]any, dst map[string]bool) {
+		rawProps, _ := obj["properties"].(map[string]any)
+		for k, v := range rawProps {
+			full := k
+			if prefix != "" {
+				full = prefix + "." + k
+			}
+			dst[full] = true
+			if sub, ok := v.(map[string]any); ok {
+				collectSchemaProps(full, sub, dst)
+			}
+		}
+	}
 	for _, tool := range listed.Tools {
 		props := make(map[string]bool)
 		if b, merr := json.Marshal(tool.InputSchema); merr == nil {
-			var sch struct {
-				Properties map[string]any `json:"properties"`
-			}
+			var sch map[string]any
 			if json.Unmarshal(b, &sch) == nil {
-				for k := range sch.Properties {
-					props[k] = true
-				}
+				collectSchemaProps("", sch, props)
 			}
 		}
 		mcpToolProps[tool.Name] = props
+	}
+
+	// #264 & #265: Verify MCP schemas expose repair_store_marker, clear_misleading,
+	// and curation_updated, and verify CLI `revert --declared-reason` and `doctor` commit.
+	schemaTextByTool := make(map[string]string, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		if b, merr := json.Marshal(tool.InputSchema); merr == nil {
+			schemaTextByTool[tool.Name] = string(b)
+		}
+	}
+	if !strings.Contains(schemaTextByTool["sidera_discover"], "repair_store_marker") {
+		t.Fatalf("#264: sidera_discover MCP schema missing repair_store_marker")
+	}
+	if !strings.Contains(schemaTextByTool["sidera_reflect"], "clear_misleading") {
+		t.Fatalf("#264: sidera_reflect MCP schema missing clear_misleading")
+	}
+	if !strings.Contains(schemaTextByTool["sidera_watch"], "curation_updated") {
+		t.Fatalf("#265: sidera_watch MCP schema missing curation_updated")
+	}
+	if revCmd, _, rerr := NewRootCmd().Find([]string{"revert"}); rerr != nil || revCmd.Flags().Lookup("declared-reason") == nil {
+		t.Fatalf("#265: sidera revert CLI missing --declared-reason flag")
+	}
+	if mcpHelpCmd, _, merr := NewRootCmd().Find([]string{"mcp"}); merr != nil {
+		t.Fatal(merr)
+	} else if f := mcpHelpCmd.Flags().Lookup("enable-resolve"); f == nil || strings.Contains(strings.ToLower(f.Usage), "privileged curation") {
+		t.Fatalf("#264: mcp --enable-resolve help should not say privileged curation: %v", f)
 	}
 
 	inlineCmdRe := regexp.MustCompile("`((?:\\{\\{SIDERA_BIN\\}\\}|sidera) [^`]+)`")
@@ -283,7 +319,7 @@ func TestBasekitAllCLICommandsAndFlagsValid(t *testing.T) {
 	mcpCallArgsRe := regexp.MustCompile("`(sidera_[a-z_]+)`\\s*\\(([^)]+)\\)")
 	mcpWithArgsRe := regexp.MustCompile("`(sidera_[a-z_]+)`\\s+with\\s+(.+)")
 	backtickFragRe := regexp.MustCompile("`([^`]+)`")
-	identRe := regexp.MustCompile(`\b([a-z][a-z0-9_]*)\b`)
+	identRe := regexp.MustCompile(`\b([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?)\b`)
 	validateMCPArgFrags := func(path string, lineNum int, toolName, argSpec string) {
 		props := mcpToolProps[toolName]
 		for _, bt := range backtickFragRe.FindAllStringSubmatch(argSpec, -1) {

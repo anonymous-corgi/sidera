@@ -600,6 +600,37 @@ func (e *CoreEngine) adoptRootID(
 	// in sidera_meta for automatic retry on later Open / sync_proposals.
 	_, _ = e.flushPendingRootAdoptions(ctx, "")
 
+	// #260: Migrate per-target operation sequence files under <store>/seq/ (or
+	// legacy .locks/) so adopted roots keep strictly monotonic op_seq values.
+	if base, _, _, enabled, serr := e.resolveProposalStoreDirs(""); serr == nil && enabled {
+		for _, item := range toUpdate {
+			oldName := targetOpSeqFileName(oldID, item.relPath)
+			newName := targetOpSeqFileName(newID, item.relPath)
+			if oldName == newName {
+				continue
+			}
+			var oldSt, newSt targetOpSeqState
+			if raw, rerr := os.ReadFile(filepath.Join(base, "seq", oldName)); rerr == nil {
+				_ = json.Unmarshal(raw, &oldSt)
+			} else if raw, rerr := os.ReadFile(filepath.Join(base, ".locks", oldName)); rerr == nil {
+				_ = json.Unmarshal(raw, &oldSt)
+			}
+			if oldSt.Seq <= 0 {
+				continue
+			}
+			newPath := filepath.Join(base, "seq", newName)
+			if raw, rerr := os.ReadFile(newPath); rerr == nil {
+				_ = json.Unmarshal(raw, &newSt)
+			}
+			if oldSt.Seq > newSt.Seq {
+				if data, merr := json.Marshal(oldSt); merr == nil {
+					_ = os.MkdirAll(filepath.Dir(newPath), 0o755)
+					_ = atomicWriteFile(newPath, data, 0o644)
+				}
+			}
+		}
+	}
+
 	// Best-effort rekey matching entries in curation.yaml as well.
 	if curPath := e.CurationFilePath(); curPath != "" {
 		if unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, actor); lerr == nil {
@@ -868,7 +899,8 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 		// #211 point 4 + #224 point 3: A root that this DB has never full-scanned
 		// takes disk as its initial baseline (even if an earlier write inserted a
 		// single row). Once full-scanned, only privileged actors accept out-of-band edits.
-		acceptBaseline := !e.isRootFullScanned(ctx, root.RootID) || e.canAcceptDriftBaseline(req.Actor, req)
+		hadFullScanBefore := e.isRootFullScanned(ctx, root.RootID)
+		acceptBaseline := !hadFullScanBefore || e.canAcceptDriftBaseline(req.Actor, req)
 
 		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -1043,6 +1075,11 @@ func (e *CoreEngine) discoverPresaturate(ctx context.Context, req memory.Discove
 			}
 			// #224 pt 3: Record full-scan completion for this root in sidera_meta.
 			e.markRootFullScanned(ctx, root.RootID)
+		} else if !hadFullScanBefore {
+			// #262: Subdirectory or filtered presaturate on a fresh root MUST mark
+			// root_partial_only so the first recall or sync_proposals indexes the
+			// rest of the root while preserving #245 for pre-0.5.0 DBs.
+			e.markRootPartialOnly(ctx, root.RootID)
 		}
 	}
 
@@ -1168,6 +1205,7 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	var beforeEntry CurationEntry
 	var curationChangeID string
 	var curationHistoryPending bool
+	var curationHistoryWarning string
 	if hasCuration {
 		unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, req.Actor)
 		if lerr != nil {
@@ -1277,13 +1315,17 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 			_ = unlock()
 			return memory.DiscoverResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
 		}
+		overlayEntry = cur
+		stagedRec, stagedBuf := e.stageCurationChange(ctx, "upsert", targetKey, "", req.Actor, &beforeEntry, &overlayEntry, nil, nil, nil, nil)
 		if serr := e.saveCurationOverlay(ov); serr != nil {
+			if stagedBuf {
+				e.unstagePendingCurationHistory(ctx, stagedRec.ChangeID)
+			}
 			_ = unlock()
 			return memory.DiscoverResponse{}, serr
 		}
 		_ = unlock()
-		overlayEntry = cur
-		curationChangeID, curationHistoryPending = e.recordCurationChange(ctx, "upsert", targetKey, "", req.Actor, &beforeEntry, &overlayEntry, nil, nil, nil, nil)
+		curationChangeID, curationHistoryPending, curationHistoryWarning = e.finalizeCurationChange(ctx, stagedRec, stagedBuf)
 	} else {
 		ov, oerr := e.loadCurationOverlay()
 		if oerr == nil {
@@ -1354,6 +1396,9 @@ func (e *CoreEngine) discoverUpsertTarget(ctx context.Context, req memory.Discov
 	if curationHistoryPending {
 		respMeta["history_pending"] = true
 	}
+	if curationHistoryWarning != "" {
+		respMeta["history_warning"] = curationHistoryWarning
+	}
 	// #144: Warn when --superseded-by names no active live target.
 	if hasCuration && strings.TrimSpace(req.SupersededBy) != "" {
 		sb := strings.TrimSpace(req.SupersededBy)
@@ -1395,6 +1440,8 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 		return memory.DiscoverResponse{}, oerr
 	}
 	beforeEntry, existedInOverlay := ov.Targets[targetKey]
+	var stagedRec memory.CurationChangeRecord
+	var stagedBuf bool
 	if existedInOverlay {
 		beforeEntry = cloneCurationEntry(beforeEntry)
 		delete(ov.Targets, targetKey)
@@ -1402,7 +1449,11 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 			_ = unlock()
 			return memory.DiscoverResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
 		}
+		stagedRec, stagedBuf = e.stageCurationChange(ctx, "remove", targetKey, "", req.Actor, &beforeEntry, nil, nil, nil, nil, nil)
 		if serr := e.saveCurationOverlay(ov); serr != nil {
+			if stagedBuf {
+				e.unstagePendingCurationHistory(ctx, stagedRec.ChangeID)
+			}
 			_ = unlock()
 			return memory.DiscoverResponse{}, serr
 		}
@@ -1410,8 +1461,9 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 	_ = unlock()
 	changeID := ""
 	historyPending := false
+	historyWarning := ""
 	if existedInOverlay {
-		changeID, historyPending = e.recordCurationChange(ctx, "remove", targetKey, "", req.Actor, &beforeEntry, nil, nil, nil, nil, nil)
+		changeID, historyPending, historyWarning = e.finalizeCurationChange(ctx, stagedRec, stagedBuf)
 	}
 
 	// Refresh DB row if target exists on disk (preserving drift baseline for
@@ -1459,6 +1511,9 @@ func (e *CoreEngine) discoverRemoveCuration(ctx context.Context, req memory.Disc
 	}
 	if historyPending {
 		metaOut["history_pending"] = true
+	}
+	if historyWarning != "" {
+		metaOut["history_warning"] = historyWarning
 	}
 	return memory.DiscoverResponse{
 		Status:  "ok",
@@ -1561,12 +1616,16 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 		_ = unlock()
 		return memory.DiscoverResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
 	}
+	stagedRec, stagedBuf := e.stageCurationChange(ctx, "rename", oldKey, newKey, req.Actor, &origEntry, nil, destBeforePtr, &entry, affectedBefore, affectedAfter)
 	if serr := e.saveCurationOverlay(ov); serr != nil {
+		if stagedBuf {
+			e.unstagePendingCurationHistory(ctx, stagedRec.ChangeID)
+		}
 		_ = unlock()
 		return memory.DiscoverResponse{}, serr
 	}
 	_ = unlock()
-	changeID, historyPending := e.recordCurationChange(ctx, "rename", oldKey, newKey, req.Actor, &origEntry, nil, destBeforePtr, &entry, affectedBefore, affectedAfter)
+	changeID, historyPending, historyWarning := e.finalizeCurationChange(ctx, stagedRec, stagedBuf)
 
 	// Mark old DB row missing if old file is gone, rewrite DB superseded_by, and re-index new file if present.
 	_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET superseded_by = ?, updated_at = ? WHERE superseded_by = ?`, newKey, nowStr, oldKey)
@@ -1621,6 +1680,9 @@ func (e *CoreEngine) discoverRenameCuration(ctx context.Context, req memory.Disc
 	}
 	if historyPending {
 		renameMeta["history_pending"] = true
+	}
+	if historyWarning != "" {
+		renameMeta["history_warning"] = historyWarning
 	}
 	return memory.DiscoverResponse{
 		Status:       "ok",

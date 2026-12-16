@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -551,7 +552,21 @@ path_rules:
 	if err != nil || w2.Outcome != "applied" {
 		t.Fatalf("write v3: err=%v resp=%+v", err, w2)
 	}
-	// Simulate crash right after restoring disk bytes to v1 and before SQLite commit.
+	// Simulate crash right after writing the pre-revert safety mirror & restoring
+	// disk bytes to v1, and before SQLite commit (#241 pt 2, #254 pt 2).
+	if _, err := engA.writePreRevertSnapshotMirror(fileSnapshotDisk{
+		SnapshotID:    "snap_prerev_killed",
+		ProposalID:    w2.ProposalID,
+		RootID:        "kb",
+		RelPath:       "docs/a.md",
+		Existed:       true,
+		PreSHA:        w2.PostSHA,
+		PostSHA:       testSHA256("# A\nv1\n"),
+		PreContentB64: base64.StdEncoding.EncodeToString([]byte("# A\nv3\n")),
+		CreatedAt:     engA.nowRFC3339Nano(),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.WriteFile(docA, []byte("# A\nv1\n"), 0o644)
 	resResume, err := engB.Resolve(ctx, memory.ResolveRequest{
 		ProposalID: w2.ProposalID, Decision: "revert", Actor: "worker-2", Reason: "finish interrupted revert",
@@ -656,10 +671,16 @@ func TestRound17_242_SignalConcurrencyBoundAndCausalClear(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := engW.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := engM.Reflect(ctx, memory.ReflectRequest{
 		Mode: "feedback", Actor: "guardian-agent",
 		Feedback: &memory.TargetFeedbackInput{TargetKey: "kb:docs/sig.md", Signal: "clear_misleading", Note: "fixed old"},
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engM.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
 		t.Fatal(err)
 	}
 	// Now W (clock at baseTime + 2s, STILL 3s behind M's clear timestamp!) reports a new misleading!
@@ -668,6 +689,9 @@ func TestRound17_242_SignalConcurrencyBoundAndCausalClear(t *testing.T) {
 		Mode: "feedback", Actor: "worker-2",
 		Feedback: &memory.TargetFeedbackInput{TargetKey: "kb:docs/sig.md", Signal: "misleading", Note: "new issue after skewed clear"},
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engW.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
 		t.Fatal(err)
 	}
 	diag, err := engM.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"shared_signals"}})
@@ -696,11 +720,17 @@ func TestRound17_242_SignalConcurrencyBoundAndCausalClear(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := engM.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+			t.Fatal(err)
+		}
 		note := fmt.Sprintf("same-sec-misleading-%d", trial)
 		if _, err := engW.Reflect(ctx, memory.ReflectRequest{
 			Mode: "feedback", Actor: "worker-same-sec",
 			Feedback: &memory.TargetFeedbackInput{TargetKey: "kb:docs/sig.md", Signal: "misleading", Note: note},
 		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engW.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
 			t.Fatal(err)
 		}
 		d, derr := engM.Reflect(ctx, memory.ReflectRequest{Mode: "diagnose", Tasks: []string{"shared_signals"}})
@@ -837,10 +867,11 @@ func TestRound17_244_RevisedOpenDirectApplyMirrorsAndSyncGuards(t *testing.T) {
 
 	// 2. Interleaved reject between directApplyWrite's read of open proposal and its commit:
 	//    direct apply MUST roll back disk and return ErrConflict without overwriting reject!
+	//    (Simulate the DB-level race directly inside the hook since proposalLock now
+	//    serializes live Resolve("reject") calls; cross-machine concurrent races are
+	//    tested separately in TestRound18_258.)
 	engA.testHookBeforeDirectApplyWrite = func() {
-		_, _ = engA.Resolve(ctx, memory.ResolveRequest{
-			ProposalID: pOpen.Proposal.ProposalID, Decision: "reject", Actor: "guardian-agent", Reason: "rejected in between", SkipSync: true,
-		})
+		_, _ = engA.handles.RW.ExecContext(ctx, `UPDATE proposals SET status = 'rejected', resolved_by = 'guardian-agent', resolution_note = 'rejected in between' WHERE proposal_id = ?`, pOpen.Proposal.ProposalID)
 	}
 	_, err = engA.Write(ctx, memory.WriteRequest{
 		Actor: "worker-1", TargetPath: "docs/m.md", Content: v2, BaseSHA: testSHA256(v1), Summary: "raced apply",

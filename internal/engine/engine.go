@@ -27,6 +27,11 @@ type CoreEngine struct {
 	ulidMu      sync.Mutex
 	ulidEntropy *ulid.MonotonicEntropy
 
+	// machIDMu / cachedMachID stabilize machineID() per CoreEngine instance so
+	// concurrent sessions on a loaded DB never mint transient unpersisted IDs (#256 pt 4).
+	machIDMu     sync.Mutex
+	cachedMachID string
+
 	// testHookAfterAdoptionFlushIO is an optional package-internal test hook
 	// invoked after flushPendingRootAdoptions finishes disk I/O and before it
 	// acknowledges completed transition IDs in SQLite (Arch P2 #2 concurrency test).
@@ -46,6 +51,11 @@ type CoreEngine struct {
 	// invoked after directApplyWrite writes the snapshot mirror and before the
 	// final pre-mutation destination/base-state revalidation (Arch P1 #1 test).
 	testHookBeforeDirectApplyWrite func()
+
+	// testHookBeforeProposalLock is an optional package-internal test hook
+	// invoked after directApplyWrite reads an existing open proposal and before
+	// it acquires proposalLock (#258 pt 1 cross-machine race test).
+	testHookBeforeProposalLock func()
 }
 
 var _ memory.Engine = (*CoreEngine)(nil)
@@ -80,6 +90,8 @@ func Open(ctx context.Context, cfg config.Config) (*CoreEngine, error) {
 		_ = handles.Close()
 		return nil, fmt.Errorf("sync config seeds: %w", err)
 	}
+	// Eagerly persist & cache this DB's stable machine_id before concurrent callers start (#256 pt 4).
+	_ = eng.machineID(ctx)
 	return eng, nil
 }
 

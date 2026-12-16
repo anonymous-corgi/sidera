@@ -247,6 +247,10 @@ func TestPhase4_212_CrossMachineSignalsAndCompaction(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// #256 pt 1: Signals are buffered locally (0 store calls) and flushed on sync_proposals.
+	if _, err := engWorker.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Maintenance machine lists shared_signals (read-only) and sees both with actor & timestamp!
 	diag, err := engMaint.Reflect(ctx, memory.ReflectRequest{
@@ -276,6 +280,10 @@ func TestPhase4_212_CrossMachineSignalsAndCompaction(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	// #256 pt 1 & #265: Flush worker's local signal buffer to the shared store.
+	if _, err := engWorker.Discover(ctx, memory.DiscoverRequest{Mode: "sync_proposals"}); err != nil {
+		t.Fatal(err)
+	}
 
 	diag2, err := engMaint.Reflect(ctx, memory.ReflectRequest{
 		Mode: "diagnose", Tasks: []string{"shared_signals"}, Actor: "guardian-agent",

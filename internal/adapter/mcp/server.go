@@ -26,7 +26,8 @@ Follow progressive disclosure:
 type Options struct {
 	Version string
 	Commit  string
-	// EnableResolve opts into exposing sidera_resolve and privileged curation
+	// EnableResolve opts into exposing sidera_resolve, sidera_watch, and
+	// maintenance-only operations over MCP (off by default for worker safety).
 	// writes over MCP (#97b). Default is false (safe for worker sessions).
 	EnableResolve bool
 	// DisableResolve explicitly disables sidera_resolve (backwards compatible;

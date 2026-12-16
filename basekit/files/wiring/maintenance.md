@@ -4,7 +4,7 @@ Follow `{{MAINTENANCE_SKILL_PATH}}` in either continuous reactive mode (`sidera 
 
 ## CLI (Recommended for Persistent Background `watch`)
 
-Starting `watch` without `--cursor` begins at the present (skipping earlier events). Run one initial sync + reflect pass first, capture `next_cursor`, then loop on `--cursor <next_cursor>`:
+Starting `watch` without `--cursor` begins at the present (skipping earlier events). Run one initial sync + reflect pass first, then run `watch --timeout 0` to capture `next_cursor`, and loop on `--cursor <next_cursor>`:
 
 ```bash
 export SIDERA_REQUIRE_CONFIG=1

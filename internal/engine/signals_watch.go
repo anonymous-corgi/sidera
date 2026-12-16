@@ -35,32 +35,66 @@ const (
 // eventFileRotateBytes and eventRetentionDuration are vars so package-internal
 // tests can exercise shard rotation and retention pruning deterministically.
 var (
-	eventFileRotateBytes   int64 = 512 * 1024
-	eventRetentionDuration       = 7 * 24 * time.Hour
-	maxSummaryEntries            = 500
+	eventFileRotateBytes  int64 = 512 * 1024
+	eventRetentionDuration      = 7 * 24 * time.Hour
+	maxSummaryEntries           = 500
+	maxPendingWatchEvents       = 2000
 )
 
 // machineID returns a stable, non-PII machine identifier persisted in local
 // SQLite sidera_meta so each machine writes its own signal/event shard files.
+// Cached in memory and retried across transient SQLite busy errors so a loaded
+// machine never mints an unpersisted fallback ID (#256 pt 4).
 func (e *CoreEngine) machineID(ctx context.Context) string {
-	if e.handles != nil && e.handles.RO != nil {
-		var id string
-		if err := e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, machineIDMetaKey).Scan(&id); err == nil && strings.TrimSpace(id) != "" {
-			return strings.TrimSpace(id)
-		}
+	e.machIDMu.Lock()
+	defer e.machIDMu.Unlock()
+	if e.cachedMachID != "" {
+		return e.cachedMachID
 	}
-	id := "m_" + strings.ToLower(e.newID("host"))
-	if len(id) > 20 {
-		id = id[:20]
+
+	readStored := func(qctx context.Context) (string, error) {
+		if e.handles == nil || e.handles.RO == nil {
+			return "", sql.ErrNoRows
+		}
+		var id string
+		err := e.handles.RO.QueryRowContext(qctx, `SELECT value FROM sidera_meta WHERE key = ?`, machineIDMetaKey).Scan(&id)
+		return strings.TrimSpace(id), err
+	}
+
+	qctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Retry reads across transient SQLITE_BUSY under 50-way load before creating a new ID.
+	for attempt := 0; attempt < 10; attempt++ {
+		id, err := readStored(qctx)
+		if err == nil && id != "" {
+			e.cachedMachID = id
+			return id
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+	}
+
+	candidate := "m_" + strings.ToLower(e.newID("host"))
+	if len(candidate) > 20 {
+		candidate = candidate[:20]
 	}
 	if e.handles != nil && e.handles.RW != nil {
-		_, _ = e.handles.RW.ExecContext(ctx, `INSERT OR IGNORE INTO sidera_meta (key, value) VALUES (?, ?)`, machineIDMetaKey, id)
-		var stored string
-		if err := e.handles.RO.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, machineIDMetaKey).Scan(&stored); err == nil && strings.TrimSpace(stored) != "" {
-			return strings.TrimSpace(stored)
+		for attempt := 0; attempt < 10; attempt++ {
+			_, ierr := e.handles.RW.ExecContext(qctx, `INSERT OR IGNORE INTO sidera_meta (key, value) VALUES (?, ?)`, machineIDMetaKey, candidate)
+			if ierr == nil {
+				if stored, rerr := readStored(qctx); rerr == nil && stored != "" {
+					e.cachedMachID = stored
+					return stored
+				}
+			}
+			time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
 		}
 	}
-	return id
+	e.cachedMachID = candidate
+	return candidate
 }
 
 func (e *CoreEngine) resolveSignalsDir() (base, propDir, sigDir string, maxFiles int, enabled bool, err error) {
@@ -286,11 +320,10 @@ func (e *CoreEngine) tryAcquireWatchEventFlushLock() (func() error, bool) {
 	}, true
 }
 
-// emitUsageSignalBestEffort durably records sig into local SQLite FIRST under a
-// fast local-only lock (zero store I/O), then attempts a non-blocking single-flight
-// flush strictly bounded to signalImmediateFlushTimeout (#223, #242). If another
-// session is already flushing or the store is slow/locked/offline, the signal
-// stays durably buffered locally and is flushed on the next sync_proposals.
+// emitUsageSignalBestEffort durably records sig into local SQLite ONLY under a
+// fast local-only lock (0 store calls, 0 store fsyncs — #256 pt 1). Buffered
+// signals are flushed to <proposal_store>/signals/ on the next sync_proposals
+// (and included locally by diagnose shared_signals in the meantime).
 func (e *CoreEngine) emitUsageSignalBestEffort(ctx context.Context, sig memory.UsageSignal) {
 	_, _, _, _, enabled, err := e.resolveSignalsDir()
 	if err != nil || !enabled {
@@ -306,24 +339,9 @@ func (e *CoreEngine) emitUsageSignalBestEffort(ctx context.Context, sig memory.U
 		sig.CreatedAt = e.nowRFC3339Nano()
 	}
 
-	// Step 1: Durably buffer locally first using a fast local-only lock
-	// (never waiting on any store flush or caller cancellation).
 	localCtx, localCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	buffered := e.bufferPendingUsageSignal(localCtx, sig)
+	_ = e.bufferPendingUsageSignal(localCtx, sig)
 	localCancel()
-
-	// Step 2: Best-effort non-blocking flush strictly bounded to signalImmediateFlushTimeout.
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), signalImmediateFlushTimeout)
-	defer flushCancel()
-	if buffered {
-		_ = e.flushPendingUsageSignalsBounded(flushCtx)
-		return
-	}
-	if err := e.writeUsageSignalsToStore(flushCtx, []memory.UsageSignal{sig}, false); err == nil {
-		if evs := e.watchEventsForSignals([]memory.UsageSignal{sig}); len(evs) > 0 {
-			_ = e.writeWatchEventsToStore(flushCtx, evs, true)
-		}
-	}
 }
 
 func (e *CoreEngine) watchEventsForSignals(sigs []memory.UsageSignal) []memory.WatchEvent {
@@ -553,10 +571,26 @@ func (e *CoreEngine) flushPendingUsageSignalsBounded(ctx context.Context) (flush
 }
 
 type signalsSummaryDisk struct {
-	UpdatedAt string                     `json:"updated_at"`
-	Queries   []memory.FoldedQueryCount  `json:"queries,omitempty"`
-	Targets   []memory.FoldedTargetCount `json:"targets,omitempty"`
-	SeenIDs   []string                   `json:"seen_ids,omitempty"`
+	UpdatedAt        string                     `json:"updated_at"`
+	Queries          []memory.FoldedQueryCount  `json:"queries,omitempty"`
+	Targets          []memory.FoldedTargetCount `json:"targets,omitempty"`
+	SeenIDs          []string                   `json:"seen_ids,omitempty"`
+	ClearedSignalIDs []string                   `json:"cleared_signal_ids,omitempty"`
+	LegacyClearedAt  map[string]string          `json:"legacy_cleared_at,omitempty"`
+}
+
+func parseRFC3339Time(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
 }
 
 func readJSONLSignals(path string) []memory.UsageSignal {
@@ -601,6 +635,8 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 
 	rep := &memory.SharedSignalsReport{}
 	var allRaw []memory.UsageSignal
+	causallyClearedIDs := make(map[string]bool)
+	legacyClearedAtByTarget := make(map[string]time.Time)
 
 	_, propDir, sigDir, _, enabled, err := e.resolveSignalsDir()
 	if err != nil {
@@ -625,6 +661,20 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 						if json.Unmarshal(data, &sum) == nil {
 							rep.FoldedQueries = sum.Queries
 							rep.FoldedTargets = sum.Targets
+							// #256 pt 5: Keep cleared signal IDs & legacy clear times
+							// across compactions so a re-flushed signal stays cleared.
+							for _, cid := range sum.ClearedSignalIDs {
+								if strings.TrimSpace(cid) != "" {
+									causallyClearedIDs[strings.TrimSpace(cid)] = true
+								}
+							}
+							for tk, ts := range sum.LegacyClearedAt {
+								if parsed, ok := parseRFC3339Time(ts); ok {
+									if prev, exists := legacyClearedAtByTarget[tk]; !exists || parsed.After(prev) {
+										legacyClearedAtByTarget[tk] = parsed
+									}
+								}
+							}
 						}
 					}
 					continue
@@ -641,10 +691,8 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 
 	// Deduplicate by SignalID and track both causal clears (#242 pt 5: exact
 	// signal IDs cleared, immune to same-second and cross-machine clock skew)
-	// and legacy wall-clock clears from pre-0.5.0 binaries.
+	// and legacy wall-clock clears from pre-0.5.0 binaries compared as time.Time (#256 pt 5).
 	seen := make(map[string]bool)
-	causallyClearedIDs := make(map[string]bool)
-	legacyClearedAtByTarget := make(map[string]string)
 	var dedup []memory.UsageSignal
 	for _, s := range allRaw {
 		if s.SignalID != "" {
@@ -660,8 +708,10 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 						causallyClearedIDs[strings.TrimSpace(cid)] = true
 					}
 				}
-			} else if s.CreatedAt > legacyClearedAtByTarget[s.TargetKey] {
-				legacyClearedAtByTarget[s.TargetKey] = s.CreatedAt
+			} else if parsed, ok := parseRFC3339Time(s.CreatedAt); ok {
+				if prev, exists := legacyClearedAtByTarget[s.TargetKey]; !exists || parsed.After(prev) {
+					legacyClearedAtByTarget[s.TargetKey] = parsed
+				}
 			}
 		}
 		dedup = append(dedup, s)
@@ -672,7 +722,7 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 			continue
 		}
 		if hasSince {
-			if st, serr := time.Parse(time.RFC3339Nano, s.CreatedAt); serr == nil && st.UTC().Before(sinceTime) {
+			if st, ok := parseRFC3339Time(s.CreatedAt); ok && st.Before(sinceTime) {
 				continue
 			}
 		}
@@ -684,8 +734,10 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 				if s.SignalID != "" && causallyClearedIDs[s.SignalID] {
 					continue
 				}
-				if cl := legacyClearedAtByTarget[s.TargetKey]; cl != "" && cl >= s.CreatedAt {
-					continue
+				if clTime, hasCl := legacyClearedAtByTarget[s.TargetKey]; hasCl {
+					if st, ok := parseRFC3339Time(s.CreatedAt); ok && !st.After(clTime) {
+						continue
+					}
 				}
 				rep.MisleadingFeedback = append(rep.MisleadingFeedback, s)
 			}
@@ -694,6 +746,11 @@ func (e *CoreEngine) buildSharedSignalsReport(ctx context.Context, scopePrefix, 
 
 	sortSignals := func(list []memory.UsageSignal) {
 		sort.Slice(list, func(i, j int) bool {
+			ti, oki := parseRFC3339Time(list[i].CreatedAt)
+			tj, okj := parseRFC3339Time(list[j].CreatedAt)
+			if oki && okj && !ti.Equal(tj) {
+				return ti.After(tj)
+			}
 			if list[i].CreatedAt != list[j].CreatedAt {
 				return list[i].CreatedAt > list[j].CreatedAt
 			}
@@ -760,14 +817,31 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 			seenOrder = append(seenOrder, id)
 		}
 	}
+	clearedIDs := make(map[string]bool, len(sum.ClearedSignalIDs))
+	clearedOrder := make([]string, 0, len(sum.ClearedSignalIDs))
+	for _, cid := range sum.ClearedSignalIDs {
+		cid = strings.TrimSpace(cid)
+		if cid != "" && !clearedIDs[cid] {
+			clearedIDs[cid] = true
+			clearedOrder = append(clearedOrder, cid)
+		}
+	}
+	legacyCleared := make(map[string]string, len(sum.LegacyClearedAt))
+	for tk, ts := range sum.LegacyClearedAt {
+		if tk != "" && ts != "" {
+			legacyCleared[tk] = ts
+		}
+	}
 
+	extraSweepDirs := e.extraLockSweepDirs()
 	entries, rerr := os.ReadDir(sigDir)
 	if rerr != nil {
 		if errors.Is(rerr, os.ErrNotExist) {
-			// #243 pt 2: Still prune expired event shards and stale lock/marker
-			// temp files even when signals/ has never been created!
+			// #243 pt 2, #255 pt 6, #263: Still prune expired event shards and
+			// stale lock/marker/releasing/reclaim leftovers even when signals/
+			// has never been created!
 			prunedEventFiles := e.pruneExpiredEventShards(ctx, actor)
-			cleanedTempFiles := cleanupStaleStoreTempFiles(base, e.now())
+			cleanedTempFiles := cleanupStaleStoreTempFiles(base, extraSweepDirs, e.now())
 			meta := map[string]any{
 				"folded_files":       0,
 				"folded_signals":     0,
@@ -852,6 +926,24 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 						cur.LastNote = s.Note
 					}
 				}
+				// #256 pt 5: Persist causal clear IDs & legacy clear timestamps in
+				// summary.json so cleared misleading signals stay cleared after compaction.
+				if s.Signal == "clear_misleading" {
+					if s.CausalClear || len(s.ClearsSignalIDs) > 0 {
+						for _, cid := range s.ClearsSignalIDs {
+							cid = strings.TrimSpace(cid)
+							if cid != "" && !clearedIDs[cid] {
+								clearedIDs[cid] = true
+								clearedOrder = append(clearedOrder, cid)
+							}
+						}
+					} else if parsed, ok := parseRFC3339Time(s.CreatedAt); ok {
+						prev, prevOK := parseRFC3339Time(legacyCleared[s.TargetKey])
+						if !prevOK || parsed.After(prev) {
+							legacyCleared[s.TargetKey] = parsed.Format(time.RFC3339Nano)
+						}
+					}
+				}
 			}
 		}
 		return added
@@ -887,10 +979,19 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 		if len(seenOrder) > maxSummarySeenIDs {
 			seenOrder = seenOrder[len(seenOrder)-maxSummarySeenIDs:]
 		}
+		if len(clearedOrder) > maxSummarySeenIDs {
+			clearedOrder = clearedOrder[len(clearedOrder)-maxSummarySeenIDs:]
+		}
 		sum.UpdatedAt = e.nowRFC3339()
 		sum.Queries = outQ
 		sum.Targets = outT
 		sum.SeenIDs = seenOrder
+		sum.ClearedSignalIDs = clearedOrder
+		if len(legacyCleared) > 0 {
+			sum.LegacyClearedAt = legacyCleared
+		} else {
+			sum.LegacyClearedAt = nil
+		}
 		data, merr := json.MarshalIndent(sum, "", "  ")
 		if merr != nil {
 			return merr
@@ -951,11 +1052,11 @@ func (e *CoreEngine) compactSharedSignals(ctx context.Context, actor string) (me
 		foldedFiles += len(ungroupedFiles)
 	}
 
-	// #225 pt 2 & #243 pt 2: Prune expired event shards older than
+	// #225 pt 2, #243 pt 2, #255 pt 6, #263: Prune expired event shards older than
 	// eventRetentionDuration (acquiring each producer's ev-<prod>.lockdir) and
-	// sweep stale lock probe / marker temp files (#247 pt 3).
+	// sweep stale lock probe / marker / releasing / reclaim leftovers.
 	prunedEventFiles := e.pruneExpiredEventShards(ctx, actor)
-	cleanedTempFiles := cleanupStaleStoreTempFiles(base, e.now())
+	cleanedTempFiles := cleanupStaleStoreTempFiles(base, extraSweepDirs, e.now())
 
 	respMeta := map[string]any{
 		"folded_files":       foldedFiles,
@@ -1036,15 +1137,25 @@ func (e *CoreEngine) pruneExpiredEventShards(ctx context.Context, actor string) 
 	return pruned
 }
 
-// cleanupStaleStoreTempFiles removes leftover .clock-*.tmp probes and
-// .sidera-tmp-marker-*.json temp files left by crashed processes (#247 pt 3).
-func cleanupStaleStoreTempFiles(baseDir string, now time.Time) int {
+func (e *CoreEngine) extraLockSweepDirs() []string {
+	curPath := e.CurationFilePath()
+	if strings.TrimSpace(curPath) == "" {
+		return nil
+	}
+	return []string{filepath.Dir(curPath)}
+}
+
+// cleanupStaleStoreTempFiles removes leftover .clock-*.tmp probes,
+// .sidera-tmp-marker-*.json temp files, and abandoned *.releasing-* / *.reclaim
+// lock directories left by crashed processes in both .locks/ and alongside
+// curation.yaml (#247 pt 3, #255 pt 6, #263).
+func cleanupStaleStoreTempFiles(baseDir string, extraLockDirs []string, now time.Time) int {
 	if strings.TrimSpace(baseDir) == "" {
 		return 0
 	}
 	cutoff := now.Add(-5 * time.Minute)
 	cleaned := 0
-	sweep := func(dir, prefix, suffix string) {
+	sweepFiles := func(dir, prefix, suffix string) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return
@@ -1064,8 +1175,41 @@ func cleanupStaleStoreTempFiles(baseDir string, now time.Time) int {
 			}
 		}
 	}
-	sweep(filepath.Join(baseDir, ".locks"), ".clock-", ".tmp")
-	sweep(baseDir, ".sidera-tmp-marker-", ".json")
+	sweepLockDirs := func(dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			isReleasing := strings.Contains(name, ".lockdir.releasing-")
+			isReclaim := strings.HasSuffix(name, ".lockdir.reclaim")
+			if !isReleasing && !isReclaim {
+				continue
+			}
+			if fi, ierr := ent.Info(); ierr == nil && fi.ModTime().Before(cutoff) {
+				if os.RemoveAll(filepath.Join(dir, name)) == nil {
+					cleaned++
+				}
+			}
+		}
+	}
+	seenDirs := make(map[string]bool)
+	lockDirs := []string{filepath.Join(baseDir, ".locks")}
+	lockDirs = append(lockDirs, extraLockDirs...)
+	for _, d := range lockDirs {
+		cd := filepath.Clean(d)
+		if cd == "" || cd == "." || seenDirs[cd] {
+			continue
+		}
+		seenDirs[cd] = true
+		sweepFiles(cd, ".clock-", ".tmp")
+		sweepLockDirs(cd)
+	}
+	sweepFiles(baseDir, ".sidera-tmp-marker-", ".json")
 	return cleaned
 }
 
@@ -1104,8 +1248,23 @@ func (e *CoreEngine) enqueueWatchEventsTx(ctx context.Context, tx queryExecer, e
 		seen[ev.EventID] = true
 		cur = append(cur, ev)
 	}
-	if len(cur) > 2000 {
-		cur = cur[len(cur)-2000:]
+	if maxPendingWatchEvents > 0 && len(cur) > maxPendingWatchEvents {
+		// #257 pt 3: When the local watch event queue overflows, emit a leading
+		// retention_gap sentinel so downstream Watch readers are alerted that
+		// oldest events were dropped rather than silently losing them.
+		dropped := len(cur) - maxPendingWatchEvents
+		keepCount := maxPendingWatchEvents - 1
+		if keepCount < 0 {
+			keepCount = 0
+		}
+		kept := cur[len(cur)-keepCount:]
+		gapEv := memory.WatchEvent{
+			EventID:   e.newID("ev"),
+			Kind:      "retention_gap",
+			Summary:   fmt.Sprintf("local watch event queue overflow: dropped %d oldest event(s)", dropped),
+			CreatedAt: e.nowRFC3339Nano(),
+		}
+		cur = append([]memory.WatchEvent{gapEv}, kept...)
 	}
 	data, err := json.Marshal(cur)
 	if err != nil {
@@ -1322,15 +1481,21 @@ func (e *CoreEngine) emitWatchEventsBatchBestEffort(ctx context.Context, events 
 // each producer serializes its own shard appends, tracking (slot, byte_offset)
 // per producer makes Watch immune to cross-machine clock skew and delayed flush.
 type producerCursor struct {
-	Slot   int   `json:"s"`
-	Offset int64 `json:"o"`
+	Slot         int    `json:"s"`
+	Offset       int64  `json:"o"`
+	Inode        uint64 `json:"i,omitempty"`
+	Mtime        int64  `json:"m,omitempty"`
+	FirstEventID string `json:"f,omitempty"`
 }
 
 type watchVectorCursor struct {
 	V         int                       `json:"v"`
 	StoreID   string                    `json:"sid,omitempty"`
 	Producers map[string]producerCursor `json:"p"`
+	RecentIDs []string                  `json:"r,omitempty"`
 }
+
+const maxWatchCursorRecentIDs = 128
 
 func newWatchVectorCursor(storeID string) watchVectorCursor {
 	return watchVectorCursor{
@@ -1344,6 +1509,9 @@ func cloneWatchVectorCursor(c watchVectorCursor) watchVectorCursor {
 	out := newWatchVectorCursor(c.StoreID)
 	for k, v := range c.Producers {
 		out.Producers[k] = v
+	}
+	if len(c.RecentIDs) > 0 {
+		out.RecentIDs = append([]string(nil), c.RecentIDs...)
 	}
 	return out
 }
@@ -1389,6 +1557,44 @@ type watchShardFile struct {
 	slot     int
 	path     string
 	size     int64
+	inode    uint64
+	mtime    int64
+}
+
+func readFirstEventID(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 16*1024)
+	for i := 0; i < 16; i++ {
+		rawLine, rerr := r.ReadBytes('\n')
+		if len(rawLine) == 0 {
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		if rawLine[len(rawLine)-1] != '\n' {
+			break
+		}
+		trimmed := strings.TrimSpace(string(rawLine))
+		if trimmed == "" {
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		var ev memory.WatchEvent
+		if json.Unmarshal([]byte(trimmed), &ev) == nil && ev.EventID != "" {
+			return ev.EventID
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return ""
 }
 
 func parseWatchShardName(name string) (producer string, slot int, ok bool) {
@@ -1431,6 +1637,8 @@ func listWatchShardsByProducer(evDir string) (map[string][]watchShardFile, []str
 			slot:     slot,
 			path:     filepath.Join(evDir, ent.Name()),
 			size:     fi.Size(),
+			inode:    fsutil.FileInode(fi),
+			mtime:    fi.ModTime().UnixNano(),
 		})
 	}
 	producers := make([]string, 0, len(byProd))
@@ -1498,19 +1706,25 @@ func snapshotCurrentWatchCursor(evDir, storeID string) watchVectorCursor {
 		}
 		last := shards[len(shards)-1]
 		cur.Producers[prod] = producerCursor{
-			Slot:   last.slot,
-			Offset: completeLinesEndOffset(last.path, last.size),
+			Slot:         last.slot,
+			Offset:       completeLinesEndOffset(last.path, last.size),
+			Inode:        last.inode,
+			Mtime:        last.mtime,
+			FirstEventID: readFirstEventID(last.path),
 		}
 	}
 	return cur
 }
 
 type watchRecord struct {
-	producer string
-	slot     int
-	offset   int64
-	event    memory.WatchEvent
-	matched  bool
+	producer     string
+	slot         int
+	offset       int64
+	inode        uint64
+	mtime        int64
+	firstEventID string
+	event        memory.WatchEvent
+	matched      bool
 }
 
 func readWatchShardFromOffset(shard watchShardFile, startOffset int64, kindFilter map[string]bool) (records []watchRecord, endOffset int64) {
@@ -1593,6 +1807,19 @@ func detectProducerGap(shards []watchShardFile, prev producerCursor) bool {
 			if sh.size < prev.Offset {
 				return true
 			}
+			// #257 pt 1: Detect a replaced shard at the same slot number (e.g.,
+			// after retention deleted all files and the producer recreated slot 1)
+			// via inode change or changed first_event_id — even if the new file is
+			// at least as large as prev.Offset!
+			if prev.Inode != 0 && sh.inode != 0 && sh.inode != prev.Inode {
+				return true
+			}
+			if prev.FirstEventID != "" && (sh.size != prev.Offset || sh.mtime != prev.Mtime || (prev.Inode != 0 && sh.inode != prev.Inode)) {
+				curFirst := readFirstEventID(sh.path)
+				if curFirst != "" && curFirst != prev.FirstEventID {
+					return true
+				}
+			}
 		}
 		expectedSlot++
 	}
@@ -1665,11 +1892,13 @@ func (e *CoreEngine) scanWatchEventsVector(
 			if gap {
 				retentionGaps = append(retentionGaps, prod)
 			} else {
-				// #225 pt 3: Idle poll fast path — when no new slot appeared and
-				// the current slot's byte size matches prev.Offset, skip opening
-				// the file completely (1 ReadDir total across all idle producers).
+				// #225 pt 3 & #257 pt 1: Idle poll fast path — when no new slot
+				// appeared and the current slot's size, inode, and mtime match prev,
+				// skip opening the file completely (1 ReadDir total across all idle producers).
 				last := shards[len(shards)-1]
-				if last.slot == prev.Slot && last.size == prev.Offset {
+				if last.slot == prev.Slot && last.size == prev.Offset &&
+					(prev.Inode == 0 || last.inode == prev.Inode) &&
+					(prev.Mtime == 0 || last.mtime == prev.Mtime) {
 					continue
 				}
 			}
@@ -1687,11 +1916,26 @@ func (e *CoreEngine) scanWatchEventsVector(
 				startOff = prev.Offset
 			}
 			recs, endOff := readWatchShardFromOffset(sh, startOff, kindFilter)
+			shFirst := readFirstEventID(sh.path)
 			if endOff > startOff || (gap && sh.slot == shards[0].slot) || (!known && endOff == 0) {
-				lastPos = producerCursor{Slot: sh.slot, Offset: endOff}
+				lastPos = producerCursor{
+					Slot:         sh.slot,
+					Offset:       endOff,
+					Inode:        sh.inode,
+					Mtime:        sh.mtime,
+					FirstEventID: shFirst,
+				}
 				hasLastPos = true
 			}
 			for _, rec := range recs {
+				rec.inode = sh.inode
+				rec.mtime = sh.mtime
+				rec.firstEventID = shFirst
+				// #257 pt 3: Queue-overflow retention_gap sentinels ALWAYS surface
+				// a retention_gap regardless of kindFilter.
+				if rec.event.Kind == "retention_gap" {
+					retentionGaps = append(retentionGaps, prod+":queue_overflow")
+				}
 				if rec.matched {
 					ps.matches = append(ps.matches, rec)
 				}
@@ -1708,6 +1952,16 @@ func (e *CoreEngine) scanWatchEventsVector(
 			continue
 		}
 		streams = append(streams, ps)
+	}
+
+	// #257 pt 2: Deduplicate repeated event_ids (e.g. after a flusher crash
+	// between appending to the event shard and clearing its local queue) within
+	// the batch and across consecutive polls via RecentIDs in the cursor.
+	seenDelivered := make(map[string]bool, len(nextCur.RecentIDs)+limit)
+	for _, id := range nextCur.RecentIDs {
+		if id != "" {
+			seenDelivered[id] = true
+		}
 	}
 
 	// K-way merge across producers: always emit the head with smallest EventID
@@ -1735,11 +1989,24 @@ func (e *CoreEngine) scanWatchEventsVector(
 		}
 		rec := streams[best].matches[streams[best].idx]
 		streams[best].idx++
-		events = append(events, rec.event)
 		nextCur.Producers[rec.producer] = producerCursor{
-			Slot:   rec.slot,
-			Offset: rec.offset,
+			Slot:         rec.slot,
+			Offset:       rec.offset,
+			Inode:        rec.inode,
+			Mtime:        rec.mtime,
+			FirstEventID: rec.firstEventID,
 		}
+		if rec.event.EventID != "" && seenDelivered[rec.event.EventID] {
+			continue
+		}
+		if rec.event.EventID != "" {
+			seenDelivered[rec.event.EventID] = true
+			nextCur.RecentIDs = append(nextCur.RecentIDs, rec.event.EventID)
+			if len(nextCur.RecentIDs) > maxWatchCursorRecentIDs {
+				nextCur.RecentIDs = nextCur.RecentIDs[len(nextCur.RecentIDs)-maxWatchCursorRecentIDs:]
+			}
+		}
+		events = append(events, rec.event)
 	}
 
 	// For any producer whose matching records were completely drained in this

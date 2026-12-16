@@ -429,7 +429,7 @@ type DriftItem struct {
 }
 
 type DiscoverRequest struct {
-	Mode                 string         `json:"mode" jsonschema:"register_root, retire_root, presaturate, upsert_target, remove_curation, rename_curation, restore_curation, recompute_ranks, prune_telemetry, check_drift, mark_missing, sync_proposals, register_source, update_source, mark_source_dormant, or retire_source"`
+	Mode                 string         `json:"mode" jsonschema:"register_root, retire_root, presaturate, upsert_target, remove_curation, rename_curation, restore_curation, recompute_ranks, prune_telemetry, check_drift, mark_missing, sync_proposals, repair_store_marker, register_source, update_source, mark_source_dormant, or retire_source"`
 	Root                 *RootSpec      `json:"root,omitempty" jsonschema:"Root definition for mode=register_root"`
 	RootPaths            []string       `json:"root_paths,omitempty" jsonschema:"Directories to scan during mode=presaturate (optional if roots already registered)"`
 	AccessMode           string         `json:"access_mode,omitempty" jsonschema:"Default access_mode for newly registered presaturate roots"`
@@ -539,7 +539,7 @@ type ProposalDraft struct {
 type TargetFeedbackInput struct {
 	TargetKey string `json:"target_key,omitempty" jsonschema:"Natural target key 'root_id:rel_path' (preferred)"`
 	TargetID  string `json:"target_id,omitempty" jsonschema:"Target ID fallback if target_key is omitted"`
-	Signal    string `json:"signal" jsonschema:"adopted (read & used), verified (confirmed accurate), or misleading (outdated/wrong)"`
+	Signal    string `json:"signal" jsonschema:"adopted (read & used), verified (confirmed accurate), misleading (outdated/wrong), or clear_misleading (clear misleading feedback)"`
 	Note      string `json:"note,omitempty" jsonschema:"Optional context note for audit trail"`
 }
 

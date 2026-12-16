@@ -1492,6 +1492,53 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 	actor := defaultActor(req.Actor)
 	deduped := false
 
+	// #255 pt 5: For verified feedback, perform the shared curation.yaml overlay
+	// update BEFORE mutating local SQLite (target_feedback_events / target_stats /
+	// knowledge_targets) so a failed verified call (e.g. store away or lock error)
+	// leaves ZERO dirty rows in local DB and retries cleanly without false dedup.
+	var verifiedChangeID string
+	var verifiedHistoryPending bool
+	var verifiedHistoryWarning string
+	var stagedVerifiedRec memory.CurationChangeRecord
+	var stagedVerifiedBuf bool
+	hasVerifiedOverlayWrite := false
+	if sig == "verified" {
+		if path, perr := e.curationFilePath(); perr != nil {
+			return memory.ReflectResponse{}, perr
+		} else if path != "" {
+			unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, actor)
+			if lerr != nil {
+				return memory.ReflectResponse{}, fmt.Errorf("acquire curation lock for verified: %w", lerr)
+			}
+			ov, oerr := e.loadCurationOverlay()
+			if oerr != nil {
+				_ = unlock()
+				return memory.ReflectResponse{}, oerr
+			}
+			cur := ov.Targets[targetKey]
+			beforeEntry := cloneCurationEntry(cur)
+			cur.VerifiedAt = nowStr
+			cur.UpdatedAt = nowStr
+			cur.UpdatedBy = actor
+			ov.Targets[targetKey] = cur
+			afterEntry := cloneCurationEntry(cur)
+			if verr := verifyLock(); verr != nil {
+				_ = unlock()
+				return memory.ReflectResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
+			}
+			stagedVerifiedRec, stagedVerifiedBuf = e.stageCurationChange(ctx, "verified", targetKey, "", actor, &beforeEntry, &afterEntry, nil, nil, nil, nil)
+			if serr := e.saveCurationOverlay(ov); serr != nil {
+				if stagedVerifiedBuf {
+					e.unstagePendingCurationHistory(ctx, stagedVerifiedRec.ChangeID)
+				}
+				_ = unlock()
+				return memory.ReflectResponse{}, serr
+			}
+			_ = unlock()
+			hasVerifiedOverlayWrite = true
+		}
+	}
+
 	if sig == "clear_misleading" {
 		if _, err := e.handles.RW.ExecContext(ctx, `UPDATE target_stats SET negative_count = 0 WHERE target_key = ?`, targetKey); err != nil {
 			return memory.ReflectResponse{}, fmt.Errorf("clear target negative_count: %w", err)
@@ -1543,40 +1590,9 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 		}
 	}
 
-	var verifiedChangeID string
-	var verifiedHistoryPending bool
 	if sig == "verified" {
-		// Persist verified_at into curation.yaml overlay under the cross-DB/cross-machine
-		// overlay lock BEFORE recording local verified_at, and record curation history (#240 pt 1/3).
-		if path, perr := e.curationFilePath(); perr != nil {
-			return memory.ReflectResponse{}, perr
-		} else if path != "" {
-			unlock, verifyLock, lerr := e.acquireCurationOverlayLock(ctx, actor)
-			if lerr != nil {
-				return memory.ReflectResponse{}, fmt.Errorf("acquire curation lock for verified: %w", lerr)
-			}
-			ov, oerr := e.loadCurationOverlay()
-			if oerr != nil {
-				_ = unlock()
-				return memory.ReflectResponse{}, oerr
-			}
-			cur := ov.Targets[targetKey]
-			beforeEntry := cloneCurationEntry(cur)
-			cur.VerifiedAt = nowStr
-			cur.UpdatedAt = nowStr
-			cur.UpdatedBy = actor
-			ov.Targets[targetKey] = cur
-			if verr := verifyLock(); verr != nil {
-				_ = unlock()
-				return memory.ReflectResponse{}, fmt.Errorf("curation overlay lock lost before write: %w", verr)
-			}
-			if serr := e.saveCurationOverlay(ov); serr != nil {
-				_ = unlock()
-				return memory.ReflectResponse{}, serr
-			}
-			_ = unlock()
-			afterEntry := cloneCurationEntry(cur)
-			verifiedChangeID, verifiedHistoryPending = e.recordCurationChange(ctx, "verified", targetKey, "", actor, &beforeEntry, &afterEntry, nil, nil, nil, nil)
+		if hasVerifiedOverlayWrite {
+			verifiedChangeID, verifiedHistoryPending, verifiedHistoryWarning = e.finalizeCurationChange(ctx, stagedVerifiedRec, stagedVerifiedBuf)
 		}
 		_, _ = e.handles.RW.ExecContext(ctx, `UPDATE knowledge_targets SET verified_at = ?, updated_at = ? WHERE target_key = ?`, nowStr, nowStr, targetKey)
 	}
@@ -1634,7 +1650,7 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 		target = refreshed
 	}
 	var respMeta map[string]any
-	if deduped || verifiedChangeID != "" || verifiedHistoryPending {
+	if deduped || verifiedChangeID != "" || verifiedHistoryPending || verifiedHistoryWarning != "" {
 		respMeta = map[string]any{}
 		if deduped {
 			respMeta["deduped"] = true
@@ -1644,6 +1660,9 @@ func (e *CoreEngine) reflectFeedback(ctx context.Context, req memory.ReflectRequ
 		}
 		if verifiedHistoryPending {
 			respMeta["history_pending"] = true
+		}
+		if verifiedHistoryWarning != "" {
+			respMeta["history_warning"] = verifiedHistoryWarning
 		}
 	}
 	return memory.ReflectResponse{
@@ -1938,15 +1957,27 @@ func (e *CoreEngine) proposeAddInternal(ctx context.Context, d memory.ProposalDr
 			if rerr != nil {
 				return memory.ReflectResponse{}, fmt.Errorf("%w: %v", memory.ErrForbidden, rerr)
 			}
-			// #219: Compute advisory notes for the current proposal revision (never gates).
+			// #219 & #261 pt 1: Compute advisory notes for the current proposal revision
+			// (never gates), preserving any incoming line_endings: notes supplied by Write.
+			var incomingEOLNotes []string
+			if d.Payload != nil {
+				for _, n := range stringSliceFromAny(d.Payload["advisory_notes"]) {
+					if strings.HasPrefix(n, "line_endings:") {
+						incomingEOLNotes = append(incomingEOLNotes, n)
+					}
+				}
+			}
 			if patchText, ok := stringField(payload, "patch"); ok && strings.TrimSpace(patchText) != "" {
 				if pd, perr := ParseUnifiedDiff(patchText); perr == nil {
-					if notes := LintPatchWithLimits(pd, patchText, effRule.MaxDiffLines, effRule.MaxAddedLines, effRule.MaxRemovedLines); len(notes) > 0 {
+					notes := mergeAdvisoryNotes(LintPatchWithLimits(pd, patchText, effRule.MaxDiffLines, effRule.MaxAddedLines, effRule.MaxRemovedLines), incomingEOLNotes)
+					if len(notes) > 0 {
 						payload["advisory_notes"] = notes
 					} else {
 						delete(payload, "advisory_notes")
 					}
 				}
+			} else if len(incomingEOLNotes) > 0 {
+				payload["advisory_notes"] = incomingEOLNotes
 			}
 		}
 	}
@@ -2017,7 +2048,8 @@ func (e *CoreEngine) proposeAddInternal(ctx context.Context, d memory.ProposalDr
 			proposal_id, kind, change_kind, risk_class, scope, target_ref, target_path,
 			base_sha, patch_rev, patch_sha, signature, summary, rationale,
 			payload_json, evidence_ids_json, discussion_json, status, created_by, revised_by, authors_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?, '', ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, '[]', 'pending', ?, '', ?, ?)
+		ON CONFLICT(proposal_id) DO NOTHING`,
 		id, d.Kind, d.ChangeKind, d.RiskClass, d.Scope, d.TargetRef, d.TargetPath,
 		d.BaseSHA, patchSHA, d.Signature, d.Summary, d.Rationale,
 		marshalJSONString(payload, "{}"), marshalJSONString(d.EvidenceIDs, "[]"),
@@ -2148,6 +2180,15 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 	targetID := strings.TrimSpace(d.TargetProposalID)
 	if targetID == "" {
 		return memory.ReflectResponse{}, fmt.Errorf("%w: target_proposal_id is required for proposal SUPERSEDE", memory.ErrInvalidInput)
+	}
+
+	// #258 pt 1/3: Serialize SUPERSEDE against concurrent approve/reject/direct-apply
+	// on the same proposal across machines & DBs. Strict global lock order:
+	// targetLock -> proposalLock -> DB .lock -> SQLite tx.
+	if propLock, plerr := e.acquireCrossMachineProposalLockHandle(ctx, targetID, defaultActor(actor)); plerr != nil {
+		return memory.ReflectResponse{}, fmt.Errorf("%w: acquire proposal lock for supersede: %v", memory.ErrConflict, plerr)
+	} else {
+		defer func() { _ = propLock.Unlock() }()
 	}
 
 	if !alreadyLocked {
@@ -2307,17 +2348,29 @@ func (e *CoreEngine) proposeSupersedeInternal(ctx context.Context, d memory.Prop
 				lintRule = effRule
 			}
 		}
-		// #219 pt 2/4 & #252: Always recompute or clear advisory_notes on SUPERSEDE
-		// (even on non-guardian roots without a policy_file) so stale notes from an
-		// earlier revision never survive onto the proposal or its watch event.
+		// #219 pt 2/4, #252, #261 pt 1: Always recompute or clear advisory_notes on
+		// SUPERSEDE (even on non-guardian roots without a policy_file) so stale notes
+		// from an earlier revision never survive, while preserving line_endings: notes
+		// explicitly supplied by the NEW revision's draft.
+		var incomingEOLNotes []string
+		if d.Payload != nil {
+			for _, n := range stringSliceFromAny(d.Payload["advisory_notes"]) {
+				if strings.HasPrefix(n, "line_endings:") {
+					incomingEOLNotes = append(incomingEOLNotes, n)
+				}
+			}
+		}
 		if patchText, ok := stringField(payload, "patch"); ok && strings.TrimSpace(patchText) != "" {
 			if pd, perr := ParseUnifiedDiff(patchText); perr == nil {
-				if notes := LintPatchWithLimits(pd, patchText, lintRule.MaxDiffLines, lintRule.MaxAddedLines, lintRule.MaxRemovedLines); len(notes) > 0 {
+				notes := mergeAdvisoryNotes(LintPatchWithLimits(pd, patchText, lintRule.MaxDiffLines, lintRule.MaxAddedLines, lintRule.MaxRemovedLines), incomingEOLNotes)
+				if len(notes) > 0 {
 					payload["advisory_notes"] = notes
 				} else {
 					delete(payload, "advisory_notes")
 				}
 			}
+		} else if len(incomingEOLNotes) > 0 {
+			payload["advisory_notes"] = incomingEOLNotes
 		} else {
 			delete(payload, "advisory_notes")
 		}
