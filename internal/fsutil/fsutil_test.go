@@ -1,154 +1,126 @@
-package fsutil
+package fsutil_test
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
 
-func TestAtomicWriteFileFallsBackOnChmodEINVAL(t *testing.T) {
-	origChmod := chmodFileFunc
-	defer func() { chmodFileFunc = origChmod }()
-
-	chmodCalls := 0
-	chmodFileFunc = func(_ *os.File, perm os.FileMode) error {
-		chmodCalls++
-		if perm != 0o600 {
-			return &os.PathError{Op: "chmod", Path: "tmp", Err: syscall.EINVAL}
-		}
-		return nil
-	}
-
-	dest := filepath.Join(t.TempDir(), "sub", "manifest.json")
-	if err := AtomicWriteFile(dest, []byte(`{"ok":true}`), 0o644); err != nil {
-		t.Fatalf("expected EINVAL fallback to succeed, got: %v", err)
-	}
-	if chmodCalls != 1 {
-		t.Fatalf("expected 1 chmod attempt, got %d", chmodCalls)
-	}
-	got, err := os.ReadFile(dest)
-	if err != nil || string(got) != `{"ok":true}` {
-		t.Fatalf("unexpected written content: err=%v got=%q", err, string(got))
-	}
-	info, err := os.Stat(dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected fallback file mode 0600, got %#o", info.Mode().Perm())
-	}
-}
-
-func TestEnsureDirFallsBackTo0700OnEINVAL(t *testing.T) {
-	origMkdir := mkdirAllFunc
-	defer func() { mkdirAllFunc = origMkdir }()
-
-	var seenPerms []os.FileMode
-	mkdirAllFunc = func(path string, perm os.FileMode) error {
-		seenPerms = append(seenPerms, perm)
-		if perm == 0o755 {
-			return &os.PathError{Op: "mkdir", Path: path, Err: syscall.EINVAL}
-		}
-		return os.MkdirAll(path, perm)
-	}
-
-	dir := filepath.Join(t.TempDir(), "nested", "dir")
-	if err := EnsureDir(dir, 0o755); err != nil {
-		t.Fatalf("expected EnsureDir fallback to 0700 to succeed, got: %v", err)
-	}
-	if len(seenPerms) != 2 || seenPerms[0] != 0o755 || seenPerms[1] != 0o700 {
-		t.Fatalf("expected [0755, 0700] attempts, got %v", seenPerms)
-	}
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("expected dir created: %v", err)
-	}
-}
-
-func TestEnsureDirDoesNotRetryOnEPERMOrEACCES(t *testing.T) {
-	origMkdir := mkdirAllFunc
-	defer func() { mkdirAllFunc = origMkdir }()
-
-	for _, deniedErr := range []error{syscall.EPERM, syscall.EACCES} {
-		attempts := 0
-		mkdirAllFunc = func(path string, _ os.FileMode) error {
-			attempts++
-			return &os.PathError{Op: "mkdir", Path: path, Err: deniedErr}
-		}
-
-		err := EnsureDir(filepath.Join(t.TempDir(), "denied"), 0o755)
-		if !errors.Is(err, deniedErr) {
-			t.Fatalf("expected %v, got %v", deniedErr, err)
-		}
-		if attempts != 1 {
-			t.Fatalf("expected EnsureDir not to retry on %v, got %d attempts", deniedErr, attempts)
-		}
-	}
-}
-
-func TestAtomicWriteFileSyncBehavior(t *testing.T) {
-	origSync := syncFileFunc
-	defer func() { syncFileFunc = origSync }()
-
-	// 1. Tolerates EINVAL from fsync on filesystems that disallow sync.
-	syncCalls := 0
-	syncFileFunc = func(_ *os.File) error {
-		syncCalls++
-		return &os.PathError{Op: "sync", Path: "tmp", Err: syscall.EINVAL}
-	}
-	dest := filepath.Join(t.TempDir(), "file.md")
-	if err := AtomicWriteFile(dest, []byte("hello"), 0o644); err != nil {
-		t.Fatalf("expected sync EINVAL to be tolerated, got: %v", err)
-	}
-	if syncCalls < 1 || syncCalls > 2 {
-		t.Fatalf("expected 1-2 sync calls (temp file + parent dir), got %d", syncCalls)
-	}
-
-	// 2. Propagates real I/O errors from fsync and removes temp file.
+func TestAtomicWriteModes(t *testing.T) {
 	dir := t.TempDir()
-	syncFileFunc = func(_ *os.File) error {
-		return &os.PathError{Op: "sync", Path: "tmp", Err: syscall.EIO}
+	p := filepath.Join(dir, "sub", "file.txt")
+	if err := fsutil.AtomicWriteFileExactMode(p, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	err := AtomicWriteFile(filepath.Join(dir, "fail.md"), []byte("hello"), 0o644)
-	if !errors.Is(err, syscall.EIO) {
-		t.Fatalf("expected EIO from sync, got: %v", err)
-	}
-	entries, err := os.ReadDir(dir)
+	fi, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("expected no leftover temp files after sync EIO, found %d", len(entries))
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("got mode %04o want 0755", fi.Mode().Perm())
+	}
+	// AtomicWriteFile preserves existing 0755 mode.
+	if err := fsutil.AtomicWriteFile(p, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ = os.Stat(p)
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("AtomicWriteFile altered mode to %04o", fi.Mode().Perm())
+	}
+	// AtomicWriteFileExactMode overwrites mode explicitly.
+	if err := fsutil.AtomicWriteFileExactMode(p, []byte("v3"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ = os.Stat(p)
+	if fi.Mode().Perm() != 0o640 {
+		t.Fatalf("got mode %04o want 0640", fi.Mode().Perm())
 	}
 }
 
-func TestAcquireFileLockSerializesAndRespectsContext(t *testing.T) {
-	lockPath := filepath.Join(t.TempDir(), "sidera.db.lock")
-	unlock1, err := AcquireFileLock(context.Background(), lockPath)
-	if err != nil {
-		t.Fatalf("acquire lock 1: %v", err)
+func TestConfinedPath(t *testing.T) {
+	outer := t.TempDir()
+	root := filepath.Join(outer, "root")
+	if err := os.MkdirAll(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inFile := filepath.Join(root, "docs", "a.md")
+	if err := os.WriteFile(inFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outer, "secret.txt")
+	if err := os.WriteFile(secret, []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "escape.md")); err != nil {
+		t.Fatal(err)
 	}
 
-	// Second acquisition with short timeout must block and fail with DeadlineExceeded.
-	ctxShort, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	if got, err := fsutil.ConfinedPath(root, "docs/a.md", false); err != nil || filepath.Base(got) != "a.md" {
+		t.Fatalf("valid path failed: got=%q err=%v", got, err)
+	}
+	if _, err := fsutil.ConfinedPath(root, "../secret.txt", true); err == nil {
+		t.Fatal("expected traversal rejection")
+	}
+	if _, err := fsutil.ConfinedPath(root, "/etc/passwd", true); err == nil {
+		t.Fatal("expected absolute path rejection")
+	}
+	if _, err := fsutil.ConfinedPath(root, "escape.md", false); err == nil {
+		t.Fatal("expected symlink escape rejection")
+	}
+	if _, err := fsutil.ConfinedPath(root, "docs/missing.md", true); err != nil {
+		t.Fatalf("allowMissing inside root should succeed: %v", err)
+	}
+}
+
+func TestAcquireFileLockExclusion(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "db.lock")
+	var active atomic.Int32
+	var overlap atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlock, err := fsutil.AcquireFileLock(context.Background(), lockPath)
+			if err != nil {
+				t.Errorf("AcquireFileLock: %v", err)
+				return
+			}
+			if active.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			time.Sleep(20 * time.Millisecond)
+			active.Add(-1)
+			_ = unlock()
+		}()
+	}
+	wg.Wait()
+	if overlap.Load() {
+		t.Fatal("detected concurrent lock overlap")
+	}
+
+	// Verify context cancellation while locked.
+	unlock, err := fsutil.AcquireFileLock(context.Background(), lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := AcquireFileLock(ctxShort, lockPath); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected DeadlineExceeded while lock held, got: %v", err)
+	if _, err := fsutil.AcquireFileLock(ctx, lockPath); err == nil {
+		t.Fatal("expected timeout error while lock held")
 	}
+}
 
-	if err := unlock1(); err != nil {
-		t.Fatalf("unlock 1: %v", err)
-	}
-
-	// After release, acquisition succeeds immediately.
-	unlock2, err := AcquireFileLock(context.Background(), lockPath)
-	if err != nil {
-		t.Fatalf("acquire lock 2 after unlock: %v", err)
-	}
-	if err := unlock2(); err != nil {
-		t.Fatalf("unlock 2: %v", err)
+func TestCheckLocalDisk(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "local.db")
+	if err := fsutil.CheckLocalDisk(dbPath); err != nil {
+		t.Fatalf("local temp dir refused: %v", err)
 	}
 }

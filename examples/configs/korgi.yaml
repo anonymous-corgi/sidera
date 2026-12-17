@@ -1,0 +1,11 @@
+# Shared workspace configuration (v0.6.0).
+# Copy to <home>/sidera.yaml and run: sidera --home <home> discover
+home: /google/data/rw/teams/payments-platform/bender/korgi
+database: ~/.local/share/sidera/korgi.db
+
+roots:
+  - {id: llm-context, path: llm-context, default_role: skill, exclude: ["evolution/**"]}
+  - {id: korgi-workflow, path: chatski-setting, default_role: reference}
+  - {id: korgi-projects, path: memory/projects, default_role: reference}
+
+backup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 5m}

@@ -3,35 +3,54 @@ package sidera
 import (
 	"context"
 
+	"github.com/anonymous-corgi/sidera/internal/backup"
 	"github.com/anonymous-corgi/sidera/internal/config"
-	"github.com/anonymous-corgi/sidera/internal/engine"
-	"github.com/anonymous-corgi/sidera/pkg/memory"
+	"github.com/anonymous-corgi/sidera/internal/index"
 )
 
-// Config re-exports Sidera's configuration schema for Go library callers.
-type Config = config.Config
+// Configuration types re-exported for Go library callers.
+type (
+	Config          = config.Config
+	RootConfig      = config.RootConfig
+	BackupConfig    = config.BackupConfig
+	Duration        = config.Duration
+	LoadOptions     = config.LoadOptions
+	Index           = index.Index
+	Root            = index.Root
+	Target          = index.Target
+	ScoreBreakdown  = index.ScoreBreakdown
+	ScopeSummary    = index.ScopeSummary
+	IndexEntry      = index.IndexEntry
+	DiscoverOptions = index.DiscoverOptions
+	DiscoverResult  = index.DiscoverResult
+	RecallRequest   = index.RecallRequest
+	RecallResponse  = index.RecallResponse
+	CatalogRequest  = index.CatalogRequest
+	CatalogResponse = index.CatalogResponse
+	HistoryResponse = index.HistoryResponse
+	DoctorResult    = index.DoctorResult
+	BackupEntry     = backup.Entry
+	RestoreResult   = backup.RestoreResult
+)
 
-// DefaultConfig returns a blank-slate Config with zero hardcoded host paths.
+var (
+	ErrNotFound      = index.ErrNotFound
+	ErrInvalidInput  = index.ErrInvalidInput
+	ErrConflict      = index.ErrConflict
+	ErrInvalidConfig = config.ErrInvalidConfig
+)
+
+// DefaultConfig returns a v0.6.0 configuration with standard defaults.
 func DefaultConfig() Config {
 	return config.Default()
 }
 
-// LoadConfig loads memory.yaml (or SIDERA_CONFIG) and applies env overrides.
-func LoadConfig(path string) (Config, error) {
-	return config.Load(path)
+// LoadConfig loads sidera.yaml using opts, environment overrides, and validation.
+func LoadConfig(opts LoadOptions) (Config, error) {
+	return config.Load(opts)
 }
 
-// Open initializes a Sidera memory engine backed by SQLite WAL + JSONB + FTS5.
-func Open(ctx context.Context, cfg Config) (memory.Engine, error) {
-	return engine.Open(ctx, cfg)
-}
-
-// OpenWithConfigPath loads configuration from path (or default/env) and opens
-// a ready-to-use memory.Engine.
-func OpenWithConfigPath(ctx context.Context, configPath string) (memory.Engine, error) {
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		return nil, err
-	}
-	return engine.Open(ctx, cfg)
+// Open initializes a local SQLite index and plain-copy backup facade from cfg.
+func Open(ctx context.Context, cfg Config) (*Index, error) {
+	return index.Open(ctx, cfg)
 }

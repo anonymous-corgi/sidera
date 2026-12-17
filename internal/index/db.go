@@ -1,0 +1,384 @@
+package index
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/anonymous-corgi/sidera/internal/backup"
+	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	schemaVersion      = 600
+	defaultRecallLimit = 8
+	defaultL0MaxTokens = 500
+)
+
+var memDBSeq atomic.Int64
+
+const ftsCols = `title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role`
+
+func buildSchemaSQL() string {
+	newVals := `new.rowid, new.title, new.aliases_json, new.tags_json, new.headings_text, new.enriched_summary, new.summary, new.body_excerpt, new.rel_path, new.role`
+	oldVals := `old.rowid, old.title, old.aliases_json, old.tags_json, old.headings_text, old.enriched_summary, old.summary, old.body_excerpt, old.rel_path, old.role`
+	ftsBlock := func(tbl, pfx, tok string) string {
+		return fmt.Sprintf(`
+CREATE VIRTUAL TABLE IF NOT EXISTS %s USING fts5(%s, content='knowledge_targets', content_rowid='rowid', tokenize='%s');
+CREATE TRIGGER IF NOT EXISTS %s_ai AFTER INSERT ON knowledge_targets BEGIN INSERT INTO %s(rowid, %s) VALUES (%s); END;
+CREATE TRIGGER IF NOT EXISTS %s_ad AFTER DELETE ON knowledge_targets BEGIN INSERT INTO %s(%s, rowid, %s) VALUES ('delete', %s); END;
+CREATE TRIGGER IF NOT EXISTS %s_au AFTER UPDATE OF %s ON knowledge_targets BEGIN INSERT INTO %s(%s, rowid, %s) VALUES ('delete', %s); INSERT INTO %s(rowid, %s) VALUES (%s); END;`,
+			tbl, ftsCols, tok,
+			pfx, tbl, ftsCols, newVals,
+			pfx, tbl, tbl, ftsCols, oldVals,
+			pfx, ftsCols, tbl, tbl, ftsCols, oldVals, tbl, ftsCols, newVals,
+		)
+	}
+	return `
+CREATE TABLE IF NOT EXISTS sidera_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS knowledge_roots (
+    root_id TEXT PRIMARY KEY, abs_path TEXT NOT NULL UNIQUE,
+    default_role TEXT NOT NULL DEFAULT 'reference', exclude_paths_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS knowledge_targets (
+    target_id TEXT PRIMARY KEY, target_key TEXT NOT NULL UNIQUE,
+    root_id TEXT NOT NULL REFERENCES knowledge_roots(root_id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL, family_key TEXT NOT NULL DEFAULT '', parent_skill_key TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL,
+    enriched_summary TEXT NOT NULL DEFAULT '', headings_text TEXT NOT NULL DEFAULT '', body_excerpt TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]', aliases_json TEXT NOT NULL DEFAULT '[]',
+    knowledge_kind TEXT NOT NULL DEFAULT '', volatility TEXT NOT NULL DEFAULT 'evergreen',
+    canonical_status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT NOT NULL DEFAULT '',
+    authority_weight REAL NOT NULL DEFAULT 1.0, verified_at TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL, content_changed_at TEXT NOT NULL DEFAULT '',
+    inlink_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active',
+    last_indexed_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (root_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_targets_scope_role ON knowledge_targets (scope, role, status);
+CREATE INDEX IF NOT EXISTS idx_targets_family ON knowledge_targets (root_id, family_key, status);
+CREATE INDEX IF NOT EXISTS idx_targets_parent_skill ON knowledge_targets (parent_skill_key, status);
+CREATE TABLE IF NOT EXISTS knowledge_links (
+    src_type TEXT NOT NULL, src_key TEXT NOT NULL, dst_key TEXT NOT NULL, link_kind TEXT NOT NULL,
+    PRIMARY KEY (src_type, src_key, dst_key, link_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_links_dst ON knowledge_links (dst_key);` +
+		ftsBlock("targets_fts", "targets", "unicode61 remove_diacritics 2") +
+		ftsBlock("targets_fts_trigram", "targets_trigram", "trigram")
+}
+
+const dropAllSQL = `
+DROP TRIGGER IF EXISTS targets_ai; DROP TRIGGER IF EXISTS targets_ad; DROP TRIGGER IF EXISTS targets_au;
+DROP TRIGGER IF EXISTS targets_trigram_ai; DROP TRIGGER IF EXISTS targets_trigram_ad; DROP TRIGGER IF EXISTS targets_trigram_au;
+DROP TABLE IF EXISTS targets_fts; DROP TABLE IF EXISTS targets_fts_trigram;
+DROP TABLE IF EXISTS knowledge_links; DROP TABLE IF EXISTS knowledge_targets;
+DROP TABLE IF EXISTS knowledge_roots; DROP TABLE IF EXISTS sidera_meta;`
+
+// Index is Sidera v0.6.0's local SQLite file index and backup facade.
+type Index struct {
+	cfg     config.Config
+	dbPath  string
+	isMem   bool
+	rw, ro  *sql.DB
+	backups *backup.Store
+	clockMu sync.RWMutex
+	clockFn func() time.Time
+}
+
+// Open normalizes/validates cfg, enforces local-disk DB placement, opens or
+// rebuilds the SQLite index cache, and syncs configured roots.
+func Open(ctx context.Context, cfg config.Config) (*Index, error) {
+	if err := cfg.Normalize(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	isMem, dbPath, dsnBase := cfg.Database == ":memory:", cfg.Database, ""
+	if isMem {
+		dsnBase = fmt.Sprintf("file:sidera_mem_%d?mode=memory&cache=shared", memDBSeq.Add(1))
+	} else {
+		var err error
+		dbPath, err = fsutil.ResolveRootPath(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve db path: %w", err)
+		}
+		if fi, serr := os.Stat(dbPath); serr == nil && fi.IsDir() {
+			return nil, fmt.Errorf("%w: database path %q is a directory", ErrInvalidInput, dbPath)
+		}
+		if err := fsutil.CheckLocalDisk(dbPath); err != nil {
+			return nil, err
+		}
+		if err := fsutil.EnsureDir(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+		unlock, err := fsutil.AcquireFileLock(ctx, dbPath+".lock")
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = unlock() }()
+	}
+	rw, err := openAndEnsureSchema(ctx, dbPath, dsnBase, isMem)
+	if err != nil {
+		return nil, err
+	}
+	ro, err := openPool(ctx, buildDSN(dbPath, dsnBase, isMem, true), 4, 2)
+	if err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("open ro sqlite: %w", err)
+	}
+	idx := &Index{
+		cfg: cfg, dbPath: dbPath, isMem: isMem, rw: rw, ro: ro,
+		backups: &backup.Store{Dir: cfg.Backup.Dir, Keep: cfg.Backup.Keep, MaxFileBytes: cfg.Backup.MaxFileBytes},
+	}
+	if err := idx.syncConfigRoots(ctx); err != nil {
+		_ = idx.Close()
+		return nil, err
+	}
+	return idx, nil
+}
+
+func buildDSN(dbPath, memBase string, isMem, readOnly bool) string {
+	q := url.Values{}
+	if readOnly {
+		if !isMem {
+			q.Add("mode", "ro")
+		}
+		q.Add("_pragma", "busy_timeout(10000)")
+		q.Add("_pragma", "query_only(ON)")
+	} else {
+		q.Add("_txlock", "immediate")
+		q.Add("_pragma", "busy_timeout(15000)")
+		q.Add("_pragma", "foreign_keys(ON)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+	}
+	if isMem {
+		return memBase + "&" + q.Encode()
+	}
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath), RawQuery: q.Encode()}).String()
+}
+
+func openPool(ctx context.Context, dsn string, maxOpen, maxIdle int) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func isHealthySchema(ctx context.Context, rw *sql.DB) bool {
+	var uv, cnt int
+	var qc string
+	return rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv) == nil && uv == schemaVersion &&
+		rw.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc) == nil && qc == "ok" &&
+		rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sidera_meta','knowledge_roots','knowledge_targets','knowledge_links','targets_fts','targets_fts_trigram')`).Scan(&cnt) == nil && cnt == 6
+}
+
+func initFreshSchema(ctx context.Context, rw *sql.DB, isMem bool) error {
+	if !isMem {
+		var jm string
+		if err := rw.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&jm); err != nil {
+			return fmt.Errorf("enable WAL: %w", err)
+		}
+	}
+	if _, err := rw.ExecContext(ctx, buildSchemaSQL()); err != nil {
+		return fmt.Errorf("apply schema: %w", err)
+	}
+	_, err := rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
+	return err
+}
+
+func openAndEnsureSchema(ctx context.Context, dbPath, memBase string, isMem bool) (*sql.DB, error) {
+	rwDSN := buildDSN(dbPath, memBase, isMem, false)
+	if !isMem {
+		_, statErr := os.Stat(dbPath)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat db %q: %w", dbPath, statErr)
+		}
+		if statErr == nil {
+			if rw, err := openPool(ctx, rwDSN, 1, 1); err == nil && isHealthySchema(ctx, rw) {
+				var jm string
+				if rw.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&jm) == nil && !strings.EqualFold(jm, "wal") {
+					_ = rw.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&jm)
+				}
+				return rw, nil
+			} else if rw != nil {
+				_ = rw.Close()
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			for _, suf := range []string{"", "-wal", "-shm"} {
+				_ = os.Remove(dbPath + suf)
+			}
+		}
+	}
+	rw, err := openPool(ctx, rwDSN, 1, 1)
+	if err != nil {
+		return nil, fmt.Errorf("open rw sqlite: %w", err)
+	}
+	if err := initFreshSchema(ctx, rw, isMem); err != nil {
+		_ = rw.Close()
+		return nil, err
+	}
+	return rw, nil
+}
+
+func (idx *Index) Close() error {
+	var err error
+	for _, db := range []*sql.DB{idx.ro, idx.rw} {
+		if db != nil {
+			if cerr := db.Close(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
+	}
+	return err
+}
+
+func (idx *Index) Config() config.Config { return idx.cfg }
+func (idx *Index) Backup() *backup.Store { return idx.backups }
+func (idx *Index) nowRFC3339() string    { return idx.now().Format(time.RFC3339) }
+func (idx *Index) SetClock(fn func() time.Time) {
+	idx.clockMu.Lock()
+	idx.clockFn = fn
+	idx.clockMu.Unlock()
+	if idx.backups != nil {
+		idx.backups.Now = fn
+	}
+}
+func (idx *Index) now() time.Time {
+	idx.clockMu.RLock()
+	fn := idx.clockFn
+	idx.clockMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (idx *Index) acquireDBLock(ctx context.Context) (func() error, error) {
+	if idx.isMem {
+		return func() error { return nil }, nil
+	}
+	return fsutil.AcquireFileLock(ctx, idx.dbPath+".lock")
+}
+
+func (idx *Index) syncConfigRoots(ctx context.Context) error {
+	tx, err := idx.rw.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	nowStr, configured := idx.nowRFC3339(), make(map[string]bool, len(idx.cfg.Roots))
+	for _, r := range idx.cfg.Roots {
+		absPath, err := fsutil.ResolveRootPath(r.Path)
+		if err != nil {
+			absPath = filepath.Clean(r.Path)
+		}
+		configured[r.ID] = true
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO knowledge_roots (root_id, abs_path, default_role, exclude_paths_json, status, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'active', ?, ?)
+			ON CONFLICT(root_id) DO UPDATE SET
+				abs_path=excluded.abs_path, default_role=excluded.default_role,
+				exclude_paths_json=excluded.exclude_paths_json, status='active', updated_at=excluded.updated_at`,
+			r.ID, absPath, r.DefaultRole, marshalJSONString(cleanExcludeList(r.Exclude), "[]"), nowStr, nowStr,
+		); err != nil {
+			return fmt.Errorf("upsert root %q: %w", r.ID, err)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT root_id FROM knowledge_roots`)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for rows.Next() {
+		var rid string
+		if rows.Scan(&rid) == nil && !configured[rid] {
+			stale = append(stale, rid)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, rid := range stale {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links WHERE src_key LIKE ? OR dst_key LIKE ?`, rid+":%", rid+":%"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_roots WHERE root_id = ?`, rid); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (idx *Index) Doctor(ctx context.Context) (DoctorResult, error) {
+	res := DoctorResult{Home: idx.cfg.Home, ConfigPath: idx.cfg.LoadedFrom, DatabasePath: idx.dbPath, BackupDir: idx.cfg.Backup.Dir, LocalDiskOK: true}
+	if err := idx.ro.QueryRowContext(ctx, `SELECT sqlite_version()`).Scan(&res.SQLiteVersion); err != nil {
+		return res, err
+	}
+	_ = idx.ro.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&res.SchemaVersion)
+	_ = idx.ro.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&res.JournalMode)
+	var fts, tri int
+	var qc string
+	res.FTS5Ready = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='targets_fts'`).Scan(&fts) == nil && fts == 1
+	res.TrigramReady = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='targets_fts_trigram'`).Scan(&tri) == nil && tri == 1
+	res.IntegrityOK = idx.ro.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc) == nil && qc == "ok"
+	if !idx.isMem {
+		isNet, _ := fsutil.IsNetworkFS(idx.dbPath)
+		res.LocalDiskOK = !isNet
+	}
+	_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_roots WHERE status='active'`).Scan(&res.RootCount)
+	_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id=t.root_id WHERE t.status='active' AND r.status='active'`).Scan(&res.TargetCount)
+	checkDir := func(label, p string) {
+		if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s (%s) is missing or not a directory", label, p))
+		}
+	}
+	checkDir("home", idx.cfg.Home)
+	for _, r := range idx.cfg.Roots {
+		checkDir("root "+r.ID, r.Path)
+	}
+	return res, nil
+}
+
+func marshalJSONString(v any, fallback string) string {
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return fallback
+	}
+	return string(b)
+}
+
+func unmarshalStringSlice(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
+}

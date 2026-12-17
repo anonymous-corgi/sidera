@@ -1,0 +1,14 @@
+# Minimal Sidera v0.6.0 configuration.
+# Relative root and backup paths resolve against `home`.
+home: ~/workspace/knowledge
+database: ~/.local/share/sidera/index.db
+
+roots:
+  - {id: docs, path: docs, default_role: knowledge}
+  - {id: skills, path: skills, default_role: skill, exclude: ["drafts/**"]}
+
+backup:
+  dir: .sidera/backup
+  keep: 10
+  max_file_bytes: 1048576
+  auto_scan: 5m
