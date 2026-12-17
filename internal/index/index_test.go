@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/internal/index"
 	_ "modernc.org/sqlite"
 )
@@ -51,21 +53,46 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 		return cfg
 	}
 
-	// 1. Foreign text file is NEVER deleted by Open or OpenForRebuild (F3/P0-01).
+	inodeOf := func(p string) uint64 {
+		t.Helper()
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		return fsutil.StatIdentity(fi).Inode
+	}
+
+	// 0. 0-byte file at database path is initialized in place (N4).
+	emptyDB := filepath.Join(t.TempDir(), "empty.db")
+	if err := os.WriteFile(emptyDB, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyIno := inodeOf(emptyDB)
+	idxEmpty, err := index.Open(ctx, makeCfg(home, emptyDB))
+	if err != nil {
+		t.Fatalf("Open on 0-byte DB failed: %v", err)
+	}
+	if gotIno := inodeOf(emptyDB); gotIno != emptyIno {
+		t.Fatalf("0-byte DB was unlinked instead of initialized in place: ino %d != %d", gotIno, emptyIno)
+	}
+	_ = idxEmpty.Close()
+
+	// 1. Foreign text file is NEVER unlinked by Open or OpenForRebuild (F3/P0-01).
 	foreignPath := filepath.Join(t.TempDir(), "notes.txt")
 	foreignBytes := []byte("important personal notes that must never be deleted\n")
 	if err := os.WriteFile(foreignPath, foreignBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := index.Open(ctx, makeCfg(home, foreignPath)); err == nil || !strings.Contains(err.Error(), "discover --rebuild") {
-		t.Fatalf("expected error naming discover --rebuild for foreign file, got %v", err)
+	foreignIno := inodeOf(foreignPath)
+	if _, err := index.Open(ctx, makeCfg(home, foreignPath)); err == nil || !strings.Contains(err.Error(), "move it aside") {
+		t.Fatalf("expected actionable error for foreign file, got %v", err)
 	}
 	if _, err := index.OpenForRebuild(ctx, makeCfg(home, foreignPath)); err == nil {
 		t.Fatal("OpenForRebuild must refuse non-sidera text file")
 	}
 	gotForeign, err := os.ReadFile(foreignPath)
-	if err != nil || string(gotForeign) != string(foreignBytes) {
-		t.Fatalf("foreign file was modified or deleted: got=%q err=%v", gotForeign, err)
+	if err != nil || string(gotForeign) != string(foreignBytes) || inodeOf(foreignPath) != foreignIno {
+		t.Fatalf("foreign file was modified or unlinked: got=%q err=%v", gotForeign, err)
 	}
 
 	// 2. Unrelated SQLite DB is refused without deletion.
@@ -105,7 +132,7 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 		t.Fatalf("legacy DB was deleted: %v", err)
 	}
 
-	// 4. Owned Sidera cache with mismatched user_version auto-rebuilds cleanly.
+	// 4. Owned Sidera cache with mismatched user_version rebuilds TRANSACTIONALLY IN PLACE (same inode, no unlink!).
 	dbPath := filepath.Join(t.TempDir(), "cache.db")
 	idx, err := index.Open(ctx, makeCfg(home, dbPath))
 	if err != nil {
@@ -115,10 +142,10 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = idx.Close()
+	dbIno := inodeOf(dbPath)
 
-	// Lower user_version on the positively owned Sidera cache (application_id stays SDRA).
 	rawOwned, _ := sql.Open("sqlite", dbPath)
-	if _, err := rawOwned.Exec(`PRAGMA user_version = 600;`); err != nil {
+	if _, err := rawOwned.Exec(`PRAGMA user_version = 601;`); err != nil {
 		t.Fatal(err)
 	}
 	_ = rawOwned.Close()
@@ -126,8 +153,11 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open on owned Sidera version mismatch failed: %v", err)
 	}
+	if inodeOf(dbPath) != dbIno {
+		t.Fatal("version-mismatch rebuild unlinked DB instead of transactional in-place rebuild")
+	}
 	doc, err := idxRebuilt.Doctor(ctx)
-	if err != nil || doc.SchemaVersion != 601 || !doc.FTS5Ready || !doc.TrigramReady || !doc.IntegrityOK || !doc.BackupWritable {
+	if err != nil || doc.SchemaVersion != 602 || !doc.FTS5Ready || !doc.TrigramReady || !doc.IntegrityOK || !doc.BackupWritable {
 		t.Fatalf("unexpected doctor after version rebuild: %+v err=%v", doc, err)
 	}
 	_ = idxRebuilt.Close()
@@ -141,8 +171,42 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 		t.Fatal("OpenForRebuild must refuse another home's DB")
 	}
 
-	// 6. Corrupted owned Sidera cache: ordinary Open refuses (naming discover --rebuild) and leaves file intact;
-	//    OpenForRebuild recreates it cleanly!
+	// 6. DB inspection-error paths do NOT unlink (gpt P0-01):
+	// (a) Canceled context during Open/OpenForRebuild never unlinks DB.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := index.Open(canceledCtx, makeCfg(home, dbPath)); err == nil {
+		t.Fatal("expected error on canceled context")
+	}
+	if _, err := index.OpenForRebuild(canceledCtx, makeCfg(home, dbPath)); err == nil {
+		t.Fatal("expected error on canceled OpenForRebuild")
+	}
+	if inodeOf(dbPath) != dbIno {
+		t.Fatal("transient canceled Open unlinked DB")
+	}
+
+	// (b) Missing sidera_meta['home'] (unverifiable owner) refused without unlinking even on OpenForRebuild!
+	unownedDB := filepath.Join(t.TempDir(), "nohome.db")
+	idxTmp, err := index.Open(ctx, makeCfg(home, unownedDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = idxTmp.Close()
+	unownedIno := inodeOf(unownedDB)
+	rawNoHome, _ := sql.Open("sqlite", unownedDB)
+	_, _ = rawNoHome.Exec(`DELETE FROM sidera_meta WHERE key = 'home';`)
+	_ = rawNoHome.Close()
+	if _, err := index.Open(ctx, makeCfg(home, unownedDB)); err == nil || !strings.Contains(err.Error(), "move it aside") {
+		t.Fatalf("expected owner verification failure, got %v", err)
+	}
+	if _, err := index.OpenForRebuild(ctx, makeCfg(home, unownedDB)); err == nil || !strings.Contains(err.Error(), "move it aside") {
+		t.Fatalf("OpenForRebuild must refuse DB with missing home meta, got %v", err)
+	}
+	if inodeOf(unownedDB) != unownedIno {
+		t.Fatal("unverifiable DB was unlinked")
+	}
+
+	// 7. Verified owned Sidera cache with dropped table: ordinary Open refuses, OpenForRebuild recreates IN PLACE!
 	rawDrop, _ := sql.Open("sqlite", dbPath)
 	if _, err := rawDrop.Exec(`DROP TABLE targets_fts;`); err != nil {
 		t.Fatal(err)
@@ -153,9 +217,12 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 	}
 	idxRec, err := index.OpenForRebuild(ctx, makeCfg(home, dbPath))
 	if err != nil {
-		t.Fatalf("OpenForRebuild on broken Sidera cache failed: %v", err)
+		t.Fatalf("OpenForRebuild on verified owned Sidera cache failed: %v", err)
 	}
 	defer idxRec.Close()
+	if inodeOf(dbPath) != dbIno {
+		t.Fatal("OpenForRebuild unlinked DB instead of transactional in-place rebuild")
+	}
 	resp, err := idxRec.Recall(ctx, index.RecallRequest{Query: "alpha"})
 	if err != nil || len(resp.Targets) != 1 {
 		t.Fatalf("Recall after OpenForRebuild failed: resp=%+v err=%v", resp, err)
@@ -801,5 +868,273 @@ func TestConcurrentDiscovers(t *testing.T) {
 	hist, err := idxA.History(ctx, "kb:shared.md", "")
 	if err != nil || len(hist.Entries) != 2 {
 		t.Fatalf("expected exactly 2 deduplicated versions (v2, v1), got %d: %+v err=%v", len(hist.Entries), hist.Entries, err)
+	}
+}
+
+func TestInterleavedIndependentDBWritersNoLostCopies(t *testing.T) {
+	// Port of /tmp/sidera-verify/r_h3.sh & r_h2.sh: 3 scanners with INDEPENDENT DBs
+	// sharing ONE home/backup store, keep=2, 20 files, 6 rounds.
+	ctx := context.Background()
+	home := t.TempDir()
+	const numScanners, numFiles, numRounds, keep = 3, 20, 6, 2
+
+	scanners := make([]*index.Index, numScanners)
+	for s := 0; s < numScanners; s++ {
+		cfg := makeTestConfig(t, home, config.RootConfig{ID: "docs", Path: "docs", DefaultRole: "reference"})
+		cfg.Backup.Keep = keep
+		idx, err := index.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		scanners[s] = idx
+	}
+
+	for r := 1; r <= numRounds; r++ {
+		for f := 1; f <= numFiles; f++ {
+			p := filepath.Join(home, "docs", fmt.Sprintf("f%02d.md", f))
+			writeDoc(t, p, fmt.Sprintf("# File %d\nround %d payload\n", f, r))
+		}
+
+		var wg sync.WaitGroup
+		errs := make(chan error, numScanners)
+		for _, sc := range scanners {
+			wg.Add(1)
+			go func(h *index.Index) {
+				defer wg.Done()
+				res, err := h.Discover(ctx, index.DiscoverOptions{})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if res.BackupFailures > 0 {
+					errs <- fmt.Errorf("unexpected backup_failures=%d warnings=%v", res.BackupFailures, res.Warnings)
+				}
+			}(sc)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d concurrent discover error: %v", r, err)
+		}
+
+		for f := 1; f <= numFiles; f++ {
+			target := fmt.Sprintf("docs:f%02d.md", f)
+			h, err := scanners[0].History(ctx, target, "")
+			if err != nil {
+				t.Fatalf("round %d history %s: %v", r, target, err)
+			}
+			wantCnt := min(r, keep)
+			if len(h.Entries) != wantCnt {
+				t.Fatalf("round %d %s: got %d copies want %d: %+v", r, target, len(h.Entries), wantCnt, h.Entries)
+			}
+			cur, err := scanners[0].History(ctx, target, "1")
+			wantCur := fmt.Sprintf("# File %d\nround %d payload\n", f, r)
+			if err != nil || cur.Content != wantCur {
+				t.Fatalf("round %d %s newest=%q want %q (err=%v)", r, target, cur.Content, wantCur, err)
+			}
+			if r >= 2 {
+				prev, err := scanners[0].History(ctx, target, "2")
+				wantPrev := fmt.Sprintf("# File %d\nround %d payload\n", f, r-1)
+				if err != nil || prev.Content != wantPrev {
+					t.Fatalf("round %d %s prev=%q want %q (err=%v)", r, target, prev.Content, wantPrev, err)
+				}
+			}
+		}
+	}
+	_ = filepath.WalkDir(filepath.Join(home, ".sidera", "backup"), func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasPrefix(d.Name(), ".sidera-tmp-") {
+			t.Errorf("leftover temp file in backup: %s", p)
+		}
+		return nil
+	})
+}
+
+func TestSameSizePreservedMtimeEditIndexedAndBackedUp(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	docPath := filepath.Join(home, "kb", "same.md")
+	writeDoc(t, docPath, "alpha_same_size_token\n")
+	fi0, err := os.Stat(docPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origMtime := fi0.ModTime()
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Immediate same-size edit with restored mtime (inside racy window, N5/P1-07).
+	writeDoc(t, docPath, "bravo_same_size_token\n")
+	if err := os.Chtimes(docPath, origMtime, origMtime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := idx.Recall(ctx, index.RecallRequest{Query: "bravo_same_size_token"}); err != nil || len(r.Targets) != 1 {
+		t.Fatalf("immediate same-size preserved-mtime edit missed by index: %+v err=%v", r, err)
+	}
+	if h, err := idx.History(ctx, "kb:same.md", ""); err != nil || len(h.Entries) != 2 {
+		t.Fatalf("immediate same-size preserved-mtime edit missed by backup: %+v err=%v", h.Entries, err)
+	}
+
+	// Case 2: Sleep past racy window (65ms), refresh stat cache, then do another same-size edit + Chtimes (caught via ctime_ns!).
+	time.Sleep(65 * time.Millisecond)
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeDoc(t, docPath, "delta_same_size_token\n")
+	if err := os.Chtimes(docPath, origMtime, origMtime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := idx.Recall(ctx, index.RecallRequest{Query: "delta_same_size_token"}); err != nil || len(r.Targets) != 1 {
+		t.Fatalf("post-racy same-size preserved-mtime edit missed by index: %+v err=%v", r, err)
+	}
+	h3, err := idx.History(ctx, "kb:same.md", "1")
+	if err != nil || h3.Content != "delta_same_size_token\n" {
+		t.Fatalf("post-racy same-size edit missed by backup: got=%q err=%v", h3.Content, err)
+	}
+}
+
+func TestFailedBackupCaptureRetriedOnNextScan(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 0555")
+	}
+	ctx := context.Background()
+	home := t.TempDir()
+	docPath := filepath.Join(home, "kb", "retry.md")
+	writeDoc(t, docPath, "# Retry\nv1 initial\n")
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit to v2, freeze target backup subdir so capture fails (N2).
+	writeDoc(t, docPath, "# Retry\nv2 important edit\n")
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(docPath, future, future)
+	subDir := filepath.Join(home, ".sidera", "backup", "kb", "retry.md")
+	if err := os.Chmod(subDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	resFail, err := idx.Discover(ctx, index.DiscoverOptions{})
+	if err != nil || resFail.BackupFailures != 1 || resFail.Status != "partial" {
+		_ = os.Chmod(subDir, 0o755)
+		t.Fatalf("expected 1 backup failure + partial status, got %+v err=%v", resFail, err)
+	}
+
+	// Restore permissions and rescan WITHOUT touching retry.md -> MUST retry and capture v2!
+	if err := os.Chmod(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resRetry, err := idx.Discover(ctx, index.DiscoverOptions{})
+	if err != nil || resRetry.Status != "ok" || resRetry.BackupsCaptured != 1 {
+		t.Fatalf("expected backup retry to capture v2, got %+v err=%v", resRetry, err)
+	}
+	cur, err := idx.History(ctx, "kb:retry.md", "1")
+	if err != nil || !strings.Contains(cur.Content, "v2 important edit") {
+		t.Fatalf("newest backup after retry unexpected: %q err=%v", cur.Content, err)
+	}
+}
+
+func TestIncrementalEqualsRebuildStickyCanonicalAndRootRemovalInlinks(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "inc.db")
+
+	// N3: spec-master.md + spec-v1.md -> delete spec-v1.md -> incremental canonical_status must return to "active".
+	// N7: root b links to a:target.md -> remove root b -> a:target.md inlink_count must drop to 0.
+	writeDoc(t, filepath.Join(home, "a", "spec-master.md"), "# Spec Master\nprimary doc\n")
+	writeDoc(t, filepath.Join(home, "a", "spec-v1.md"), "# Spec v1\nolder doc\n")
+	writeDoc(t, filepath.Join(home, "a", "target-doc.md"), "# Target Doc\nreferenced across roots\n")
+	writeDoc(t, filepath.Join(home, "b", "linker.md"), "# Linker\nMentions target-doc.md.\n")
+
+	openCfg := func(roots ...config.RootConfig) *index.Index {
+		cfg := config.Default()
+		cfg.Home = home
+		cfg.Database = dbPath
+		cfg.Roots = roots
+		cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 0, Disabled: true, AutoScan: 0}
+		idx, err := index.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx
+	}
+
+	rootA := config.RootConfig{ID: "a", Path: "a", DefaultRole: "reference"}
+	rootB := config.RootConfig{ID: "b", Path: "b", DefaultRole: "reference"}
+	idx := openCfg(rootA, rootB)
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	targetByKey := func(h *index.Index, key string) index.Target {
+		cat, err := h.Catalog(ctx, index.CatalogRequest{View: "targets", Limit: 50})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tgt := range cat.Targets {
+			if tgt.TargetKey == key {
+				return tgt
+			}
+		}
+		t.Fatalf("target %q not found", key)
+		return index.Target{}
+	}
+
+	if got := targetByKey(idx, "a:spec-master.md").CanonicalStatus; got != "canonical" {
+		t.Fatalf("expected heuristic canonical with sibling present, got %q", got)
+	}
+	if got := targetByKey(idx, "a:target-doc.md").InlinkCount; got != 1 {
+		t.Fatalf("expected inlink_count=1 from root b, got %d", got)
+	}
+
+	// Delete spec-v1.md -> incremental Discover must reset spec-master.md back to "active" (N3).
+	if err := os.Remove(filepath.Join(home, "a", "spec-v1.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	incStatus := targetByKey(idx, "a:spec-master.md").CanonicalStatus
+	if incStatus != "active" {
+		t.Fatalf("sticky heuristic canonical: incremental got %q want active", incStatus)
+	}
+	_ = idx.Close()
+
+	// Remove root b and reopen -> target-doc.md inlink_count must drop to 0 without needing --rebuild (N7).
+	idx2 := openCfg(rootA)
+	defer idx2.Close()
+	if got := targetByKey(idx2, "a:target-doc.md").InlinkCount; got != 0 {
+		t.Fatalf("after root b removal, target-doc.md kept stale inlink_count=%d (want 0)", got)
+	}
+	// Verify incremental still matches --rebuild identically!
+	if _, err := idx2.Discover(ctx, index.DiscoverOptions{Rebuild: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := targetByKey(idx2, "a:spec-master.md").CanonicalStatus; got != incStatus {
+		t.Fatalf("incremental (%q) != rebuild (%q)", incStatus, got)
+	}
+	if got := targetByKey(idx2, "a:target-doc.md").InlinkCount; got != 0 {
+		t.Fatalf("rebuild inlink_count=%d want 0", got)
 	}
 }

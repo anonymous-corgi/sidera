@@ -87,6 +87,34 @@ func TestAutoScanMinimumZeroAndPerFieldBackupDefaults(t *testing.T) {
 		t.Fatalf("expected auto_scan=0 and keep=10, got %+v", cfg.Backup)
 	}
 
+	// Setting only keep: 2 is valid (minimum enabled keep); keep: 1 is rejected (Requirement B).
+	if err := os.WriteFile(cfgPath, []byte("backup: {keep: 2}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = config.Load(config.LoadOptions{ConfigPath: cfgPath})
+	if err != nil || cfg.Backup.Keep != 2 {
+		t.Fatalf("expected keep=2 valid, got %+v err=%v", cfg.Backup, err)
+	}
+	if err := os.WriteFile(cfgPath, []byte("backup: {keep: 1}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(config.LoadOptions{ConfigPath: cfgPath}); !errors.Is(err, config.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for keep=1, got %v", err)
+	}
+
+	// Duplicate keys inside backup mapping are rejected (gpt P2-09).
+	for _, dupYAML := range []string{
+		"backup:\n  keep: 10\n  keep: 0\n",
+		"backup:\n  auto_scan: 5m\n  auto_scan: 0\n",
+	} {
+		if err := os.WriteFile(cfgPath, []byte(dupYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(config.LoadOptions{ConfigPath: cfgPath}); !errors.Is(err, config.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for duplicate backup key %q, got %v", dupYAML, err)
+		}
+	}
+
 	// Setting only keep: 0 disables backup copies while keeping auto_scan default 5m.
 	if err := os.WriteFile(cfgPath, []byte("backup: {keep: 0}\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -158,6 +186,19 @@ func TestEnvAndHomePrecedence(t *testing.T) {
 	}
 
 	// 2. File home beats config directory when neither --home nor SIDERA_HOME is set.
+	// Relative `home:` in YAML resolves against filepath.Dir(cfgPath), not CWD (N6).
+	cfgRelHome := filepath.Join(cfgDir, "rel-home.yaml")
+	if err := os.WriteFile(cfgRelHome, []byte("home: ./subhome\nroots:\n  - {id: kb, path: kb}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cRel, err := config.Load(config.LoadOptions{ConfigPath: cfgRelHome})
+	if err != nil {
+		t.Fatalf("Load rel-home: %v", err)
+	}
+	if wantSub := filepath.Join(cfgDir, "subhome"); cRel.Home != wantSub {
+		t.Fatalf("relative YAML home resolved to %q, want %q", cRel.Home, wantSub)
+	}
+
 	cFile, err := config.Load(config.LoadOptions{ConfigPath: cfgWithHome})
 	if err != nil {
 		t.Fatalf("Load with-home: %v", err)

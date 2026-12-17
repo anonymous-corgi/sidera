@@ -7,23 +7,82 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 // ErrNotRegular is returned when a path is not a regular file (e.g. FIFO, dir, device).
 var ErrNotRegular = errors.New("not a regular file")
 
+// FileStat captures change-detection stat metadata for a regular file.
+type FileStat struct {
+	MtimeNs int64
+	CtimeNs int64
+	Inode   uint64
+	Size    int64
+}
+
+// StatIdentity extracts mtime_ns, ctime_ns, inode, and size from fi.
+func StatIdentity(fi os.FileInfo) FileStat {
+	st := FileStat{MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size()}
+	if sys, ok := fi.Sys().(*syscall.Stat_t); ok && sys != nil {
+		st.CtimeNs = sys.Ctim.Nano()
+		st.Inode = sys.Ino
+	}
+	return st
+}
+
 func isUnsupported(err error) bool {
 	return err != nil && (errors.Is(err, syscall.EINVAL) || errors.Is(err, errors.ErrUnsupported) ||
-		errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTSUP))
+		errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS))
 }
 
 // EnsureDir creates dir (and parents), falling back to 0700 if the FS rejects group/other bits.
 func EnsureDir(dir string, perm os.FileMode) error {
-	err := os.MkdirAll(dir, perm)
-	if err != nil && perm != 0o700 && isUnsupported(err) {
-		return os.MkdirAll(dir, 0o700)
+	if err := os.MkdirAll(dir, perm); err != nil {
+		if perm != 0o700 && isUnsupported(err) {
+			return os.MkdirAll(dir, 0o700)
+		}
+		return err
 	}
-	return err
+	return nil
+}
+
+func finishFile(f *os.File, path, baseName string, data []byte, perm os.FileMode, modTime time.Time) (chmodWarn string, err error) {
+	cleanup := func(e error) (string, error) {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", e
+	}
+	if _, err = f.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if perm != 0 && perm != 0o600 {
+		if cerr := f.Chmod(perm); cerr != nil {
+			if isUnsupported(cerr) || errors.Is(cerr, syscall.EPERM) {
+				chmodWarn = fmt.Sprintf("filesystem rejected chmod %04o on %s (%v); kept 0600", perm, baseName, cerr)
+			} else {
+				return cleanup(cerr)
+			}
+		}
+	}
+	if err = f.Sync(); err != nil && !isUnsupported(err) {
+		return cleanup(err)
+	}
+	if err = f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	if !modTime.IsZero() {
+		_ = os.Chtimes(path, modTime, modTime)
+	}
+	return chmodWarn, nil
+}
+
+func syncDirBestEffort(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 // AtomicWriteFile writes data via temp + fsync + rename, preserving existing destination mode if present.
@@ -35,10 +94,9 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return err
 }
 
-// AtomicWriteFileExactMode writes data via temp + fsync + rename with the requested mode.
-// If the underlying filesystem refuses chmod (EINVAL/EOPNOTSUPP/EPERM), it falls back to
-// 0600 and returns a non-empty chmodWarn so callers can surface the warning.
-func AtomicWriteFileExactMode(path string, data []byte, perm os.FileMode) (chmodWarn string, err error) {
+// AtomicWriteFileExactMode writes data via temp + fsync + rename with the requested mode,
+// returning a non-empty chmodWarn if the filesystem refuses chmod.
+func AtomicWriteFileExactMode(path string, data []byte, perm os.FileMode) (string, error) {
 	dir := filepath.Dir(path)
 	if err := EnsureDir(dir, 0o755); err != nil {
 		return "", err
@@ -48,44 +106,63 @@ func AtomicWriteFileExactMode(path string, data []byte, perm os.FileMode) (chmod
 		return "", err
 	}
 	tmpName := tmp.Name()
-	fail := func(e error) (string, error) {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return "", e
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if perm != 0 && perm != 0o600 {
-		if cerr := tmp.Chmod(perm); cerr != nil {
-			if isUnsupported(cerr) || errors.Is(cerr, syscall.EPERM) {
-				chmodWarn = fmt.Sprintf("filesystem rejected chmod %04o on %s (%v); kept 0600", perm, filepath.Base(path), cerr)
-			} else {
-				return fail(cerr)
-			}
-		}
-	}
-	if err := tmp.Sync(); err != nil && !isUnsupported(err) {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
+	chmodWarn, err := finishFile(tmp, tmpName, filepath.Base(path), data, perm, time.Time{})
+	if err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return "", err
 	}
-	if d, derr := os.Open(dir); derr == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
+	syncDirBestEffort(dir)
 	return chmodWarn, nil
 }
 
-// ReadRegularFile safely opens path non-blocking, verifies it is a regular file
-// via both Lstat and fstat (so FIFOs/devices never block), and reads up to maxBytes
-// (unbounded when maxBytes <= 0).
+// PublishFileNoReplace writes data to a temp file, fsyncs it, sets perm and modTime,
+// and publishes it via os.Link (no-replace), removing the temp file. Falls back to
+// O_CREAT|O_EXCL if the filesystem does not support hard links (ENOSYS/EOPNOTSUPP).
+func PublishFileNoReplace(path string, data []byte, perm os.FileMode, modTime time.Time) (exists bool, chmodWarn string, err error) {
+	dir := filepath.Dir(path)
+	if err := EnsureDir(dir, 0o755); err != nil {
+		return false, "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".sidera-tmp-*")
+	if err != nil {
+		return false, "", err
+	}
+	tmpName := tmp.Name()
+	chmodWarn, err = finishFile(tmp, tmpName, filepath.Base(path), data, perm, modTime)
+	if err != nil {
+		return false, "", err
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if lerr := os.Link(tmpName, path); lerr != nil {
+		if errors.Is(lerr, os.ErrExist) {
+			return true, chmodWarn, nil
+		}
+		if isUnsupported(lerr) {
+			f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if oerr != nil {
+				if errors.Is(oerr, os.ErrExist) {
+					return true, "", nil
+				}
+				return false, "", oerr
+			}
+			cw, ferr := finishFile(f, path, filepath.Base(path), data, perm, modTime)
+			if ferr == nil {
+				syncDirBestEffort(dir)
+			}
+			return false, cw, ferr
+		}
+		return false, chmodWarn, lerr
+	}
+	syncDirBestEffort(dir)
+	return false, chmodWarn, nil
+}
+
+// ReadRegularFile opens path non-blocking, verifies it is a regular file via Lstat and fstat,
+// and reads up to maxBytes (unbounded when maxBytes <= 0).
 func ReadRegularFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
 	lfi, err := os.Lstat(path)
 	if err != nil {

@@ -1,6 +1,6 @@
 # Migrating from Sidera v0.5.x to v0.6.0
 
-Sidera v0.6.0 is a clean-break rewrite from a multi-subsystem guardian/proposal/memory server into a **simple local file index with plain-copy backups**.
+Sidera v0.6.0 is a clean-break rewrite from a multi-subsystem guardian/proposal/memory server into a **simple local file index with content-addressed plain-copy backups**.
 
 All file indexing, frontmatter parsing, per-root `role_rules`, dual FTS5 (`unicode61` + `trigram`), CJK search, link/inlink graph, version families, skill sub-asset grouping, ranking, and catalog (`l0`, `index`, `roots`, `targets`) capabilities are preserved with golden parity.
 
@@ -57,12 +57,13 @@ backup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 5m}
 ```
 
 Key differences:
-- Top-level `home` is optional; relative `roots[].path`, `backup.dir`, and `database` resolve against `home`.
+- Top-level `home` is optional (`sidera init` omits `home:` unless `--home` is passed, in which case it stores the absolute path); relative `roots[].path`, `backup.dir`, and `database` resolve against `home`.
 - `write_roots` + `scan_roots` merge into a single `roots` list (`id`, `path`, `default_role`, `exclude`, `role_rules`). Per-root `role_rules` (`glob`, `role`, `volatility`, `knowledge_kind`) is preserved unchanged.
 - `database` is a plain string path (optional; defaults to `~/.local/share/sidera/<home-slug>-<sha8>.db`, enforced on local disk).
+- `backup.keep` must be `0` (disabled) or `>= 2` (default `10`); `backup.auto_scan` must be `0` (disabled) or `>= 10s`. Copies are content-addressed (`<sha16><ext>`), ordered by `mtime`, and selected via 1-based index, `sha` prefix, or `previous`.
 - Precedence:
   - Config file: `--config` > `<--home>/sidera.yaml` > `SIDERA_CONFIG` > `<SIDERA_HOME>/sidera.yaml` > `<DefaultHome>/sidera.yaml`
-  - Home directory: `--home` > `SIDERA_HOME` > `home:` in YAML > directory containing `sidera.yaml` (or default home)
+  - Home directory: `--home` > `SIDERA_HOME` > `home:` in YAML (relative resolves against config dir) > directory containing `sidera.yaml` (or default home)
   - Database path: `SIDERA_DB` > `database:` in YAML > `~/.local/share/sidera/<home-slug>-<sha8>.db`
 
 ## CLI & MCP Migration
@@ -73,14 +74,14 @@ Key differences:
 | `sidera discover --presaturate` | `sidera discover` |
 | `sidera recall --include targets "q"` | `sidera recall "q"` (add `--json` for JSON) |
 | `sidera catalog --view index` | `sidera catalog --view index` (`--changed-since` implies `--view targets`) |
-| `sidera write` / `sidera revert` | Edit files directly; use `sidera history` / `sidera restore` to recover |
+| `sidera write` / `sidera revert` | Edit files directly; use `sidera history` / `sidera restore [<index\|sha-prefix\|previous>]` |
 | MCP: 7–9 tools with `--enable-resolve` | MCP: 5 tools (`sidera_discover`, `sidera_recall`, `sidera_catalog`, `sidera_history`, `sidera_restore`) |
 
 ## Database Upgrade
 
 **Move your v0.5 SQLite database aside — v0.5 data is NOT migrated.**
 
-v0.6.0 stamps its cache with `PRAGMA application_id = 0x53445241` (`"SDRA"`), `PRAGMA user_version = 601`, and `sidera_meta['home']`, and **refuses to touch or overwrite** any legacy v0.5 database (`user_version < 600` without the v0.6 application ID) or unrelated SQLite file.
+v0.6.0 stamps its cache with `PRAGMA application_id = 0x53445241` (`"SDRA"`), `PRAGMA user_version = 602`, and `sidera_meta['home']`, and **never unlinks or overwrites** any legacy v0.5 database (`user_version < 600` without the v0.6 application ID), foreign file, or unrelated SQLite file.
 
 To upgrade cleanly:
 1. Archive or move your old v0.5 `.db` file aside (if you ever need old v0.5 memories or curation logs, inspect that backup with the v0.5 binary or `sqlite3`).

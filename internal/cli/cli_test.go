@@ -54,6 +54,25 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("init without --home should not write home:, got:\n%s", rawInit)
 	}
 
+	// init with relative --home stores the ABSOLUTE path in sidera.yaml (N6).
+	relBase := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(relBase); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	dbRel := filepath.Join(t.TempDir(), "rel.db")
+	t.Setenv("SIDERA_DB", dbRel)
+	if _, _, err := runCLI(t, "--home", "./relkb", "init"); err != nil {
+		t.Fatalf("init --home ./relkb: %v", err)
+	}
+	rawRelInit, _ := os.ReadFile(filepath.Join(relBase, "relkb", "sidera.yaml"))
+	wantAbsHome := filepath.Join(relBase, "relkb")
+	if !strings.Contains(string(rawRelInit), "home: "+wantAbsHome) {
+		t.Fatalf("relative --home should store absolute path %q, got:\n%s", wantAbsHome, rawRelInit)
+	}
+	_ = os.Chdir(origWD)
+
 	// init with --home writes `home:` explicitly.
 	dbPath2 := filepath.Join(t.TempDir(), "cli2.db")
 	t.Setenv("SIDERA_DB", dbPath2)
@@ -103,7 +122,11 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("recall json unexpected: %q err=%v", recOut, err)
 	}
 
-	// 5. catalog views + --changed-since implies targets (F11)
+	// 5. catalog views (including L0 text printing budgeted target list, gpt P2-07) + --changed-since implies targets (F11)
+	l0Txt, _, err := runCLI(t, "--home", home, "catalog", "--view", "l0")
+	if err != nil || !strings.Contains(l0Txt, "targets (1/1):") || !strings.Contains(l0Txt, "docs:runbook.md") {
+		t.Fatalf("catalog l0 text should include target list: out=%q err=%v", l0Txt, err)
+	}
 	for _, view := range []string{"l0", "index", "roots", "targets"} {
 		if _, _, err := runCLI(t, "--home", home, "catalog", "--view", view, "--json"); err != nil {
 			t.Fatalf("catalog %s: %v", view, err)
@@ -134,7 +157,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if err := json.Unmarshal([]byte(hOut), &hResp); err != nil || len(hResp.Entries) != 2 {
 		t.Fatalf("history unexpected: %q err=%v", hOut, err)
 	}
-	shown, _, err := runCLI(t, "--home", home, "history", "docs:runbook.md", "--show", hResp.Entries[1].SHA8)
+	shown, _, err := runCLI(t, "--home", home, "history", "docs:runbook.md", "--show", hResp.Entries[1].SHA16[:8])
 	if err != nil || !strings.Contains(shown, "v1 content") {
 		t.Fatalf("history --show: got=%q err=%v", shown, err)
 	}
@@ -142,7 +165,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if err := os.WriteFile(docPath, []byte("---\ntitle: Deploy Runbook\n---\n# Deploy\nv3 uncaptured\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rOut, _, err := runCLI(t, "--home", home, "restore", "docs:runbook.md", hResp.Entries[1].SHA8)
+	rOut, _, err := runCLI(t, "--home", home, "restore", "docs:runbook.md", hResp.Entries[1].SHA16)
 	if err != nil || !strings.Contains(rOut, "captured current as") {
 		t.Fatalf("restore text should report captured current: out=%q err=%v", rOut, err)
 	}

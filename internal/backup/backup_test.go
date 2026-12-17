@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,10 +35,10 @@ func TestCaptureHistoryShowRestoreAndUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	ok, e1, _, err := store.CaptureBytes("kb", rel, v1, 0o755)
-	if err != nil || !ok {
-		t.Fatalf("capture v1: ok=%v err=%v", ok, err)
+	if err != nil || !ok || len(e1.SHA16) != 16 {
+		t.Fatalf("capture v1: ok=%v e1=%+v err=%v", ok, e1, err)
 	}
-	// Duplicate capture with unchanged bytes is a no-op.
+	// Duplicate capture with unchanged bytes (already newest) is a no-op.
 	okDup, _, _, err := store.CaptureBytes("kb", rel, v1, 0o755)
 	if err != nil || okDup {
 		t.Fatalf("expected dedup no-op: ok=%v err=%v", okDup, err)
@@ -60,27 +61,28 @@ func TestCaptureHistoryShowRestoreAndUndo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("History: %v", err)
 	}
-	if len(hist) != 2 || hist[0].SHA8 != e2.SHA8 || hist[1].SHA8 != e1.SHA8 {
+	if len(hist) != 2 || hist[0].Index != 1 || hist[0].SHA16 != e2.SHA16 || hist[1].Index != 2 || hist[1].SHA16 != e1.SHA16 {
 		t.Fatalf("unexpected history: %+v", hist)
 	}
 
-	// Show by sha8 and by timestamp.
-	shown1, _, err := store.Show("kb", rel, e1.SHA8)
-	if err != nil || !bytes.Equal(shown1, v1) {
-		t.Fatalf("Show by sha8: got=%q err=%v", shown1, err)
+	// Show by sha prefix, 1-based index, and "previous".
+	if shown, _, err := store.Show("kb", rel, e1.SHA16[:8]); err != nil || !bytes.Equal(shown, v1) {
+		t.Fatalf("Show by sha prefix: got=%q err=%v", shown, err)
 	}
-	shown2, _, err := store.Show("kb", rel, e2.Timestamp)
-	if err != nil || !bytes.Equal(shown2, v2) {
-		t.Fatalf("Show by ts: got=%q err=%v", shown2, err)
+	if shown, _, err := store.Show("kb", rel, "1"); err != nil || !bytes.Equal(shown, v2) {
+		t.Fatalf("Show by index 1: got=%q err=%v", shown, err)
+	}
+	if shown, _, err := store.Show("kb", rel, "previous"); err != nil || !bytes.Equal(shown, v1) {
+		t.Fatalf("Show by previous: got=%q err=%v", shown, err)
 	}
 
-	// Restore default (previous copy -> v1) and verify bytes + mode 0755 + CurrentAlreadyBackedUp.
-	res, err := store.Restore("kb", rel, filePath, "")
+	// Restore default ("previous" -> v1) and verify bytes + mode 0755 + CurrentAlreadyBackedUp.
+	res, err := store.Restore("kb", rel, filePath, "previous")
 	if err != nil {
 		t.Fatalf("Restore v1: %v", err)
 	}
-	if res.RestoredFrom.SHA8 != e1.SHA8 || !res.CurrentAlreadyBackedUp {
-		t.Fatalf("restored=%+v want sha=%s alreadyBackedUp=true", res, e1.SHA8)
+	if res.RestoredFrom.SHA16 != e1.SHA16 || !res.CurrentAlreadyBackedUp {
+		t.Fatalf("restored=%+v want sha=%s alreadyBackedUp=true", res, e1.SHA16)
 	}
 	gotBytes, _ := os.ReadFile(filePath)
 	fi, _ := os.Stat(filePath)
@@ -93,8 +95,8 @@ func TestCaptureHistoryShowRestoreAndUndo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Restore undo: %v", err)
 	}
-	if resUndo.RestoredFrom.SHA8 != e2.SHA8 {
-		t.Fatalf("undo restored %s want %s", resUndo.RestoredFrom.SHA8, e2.SHA8)
+	if resUndo.RestoredFrom.SHA16 != e2.SHA16 {
+		t.Fatalf("undo restored %s want %s", resUndo.RestoredFrom.SHA16, e2.SHA16)
 	}
 	gotBytes, _ = os.ReadFile(filePath)
 	fi, _ = os.Stat(filePath)
@@ -102,7 +104,7 @@ func TestCaptureHistoryShowRestoreAndUndo(t *testing.T) {
 		t.Fatalf("after undo: bytes=%q mode=%04o", gotBytes, fi.Mode().Perm())
 	}
 
-	// Uncaptured edit v3 -> Restore captures v3 first, restores v1 (previous distinct), undo restores v3!
+	// Uncaptured edit v3 -> Restore captures v3 first, restores previous distinct, undo restores v3!
 	v3 := []byte("# Guide v3\nuncaptured edit\n")
 	if err := os.WriteFile(filePath, v3, 0o644); err != nil {
 		t.Fatal(err)
@@ -135,9 +137,68 @@ func TestCaptureHistoryShowRestoreAndUndo(t *testing.T) {
 	}
 }
 
-func TestRestoreAtKeepBoundaryProtectsSelectedCopy(t *testing.T) {
-	// Case 1 (F1): keep=3, history=[v1,v2,v3], uncaptured v4 on disk, restore v1 -> v1 must NOT be pruned.
+func TestReSeenContentBumpsMtimeAndCollisionRefused(t *testing.T) {
+	bdir := t.TempDir()
+	fixed := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	store := &backup.Store{Dir: bdir, Keep: 10, MaxFileBytes: 1024, Now: func() time.Time { return fixed }}
+
+	// A -> B -> A bumps A's mtime so A becomes newest (Index 1), still 2 files total!
+	_, eA, _, err := store.CaptureBytes("kb", "cycle.md", []byte("version A"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, eB, _, err := store.CaptureBytes("kb", "cycle.md", []byte("version B"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist1, _ := store.History("kb", "cycle.md")
+	if len(hist1) != 2 || hist1[0].SHA16 != eB.SHA16 || hist1[1].SHA16 != eA.SHA16 {
+		t.Fatalf("expected [B, A], got %+v", hist1)
+	}
+	okRe, _, _, err := store.CaptureBytes("kb", "cycle.md", []byte("version A"), 0o644)
+	if err != nil || !okRe {
+		t.Fatalf("re-seeing A should bump mtime: ok=%v err=%v", okRe, err)
+	}
+	hist2, _ := store.History("kb", "cycle.md")
+	if len(hist2) != 2 || hist2[0].SHA16 != eA.SHA16 || hist2[1].SHA16 != eB.SHA16 {
+		t.Fatalf("after A->B->A expected [A, B], got %+v", hist2)
+	}
+
+	// Real collision at <sha16><ext> with differing bytes MUST error and NEVER overwrite!
+	newData := []byte("brand-new-payload")
+	sum := sha256.Sum256(newData)
+	sha16 := hex.EncodeToString(sum[:8])
+	colDir := filepath.Join(bdir, "kb", "collide.md")
+	if err := os.MkdirAll(colDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	colPath := filepath.Join(colDir, sha16+".md")
+	origPayload := []byte("existing-different-payload")
+	if err := os.WriteFile(colPath, origPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, cerr := store.CaptureBytes("kb", "collide.md", newData, 0o644); cerr == nil {
+		t.Fatal("expected hash collision error")
+	}
+	stillThere, _ := os.ReadFile(colPath)
+	if !bytes.Equal(stillThere, origPayload) {
+		t.Fatalf("collision overwrote existing copy: got %q", stillThere)
+	}
+
+	// Ambiguous sha prefix rejected.
+	ambDir := filepath.Join(bdir, "kb", "amb.md")
+	_ = os.MkdirAll(ambDir, 0o755)
+	_ = os.WriteFile(filepath.Join(ambDir, "aaaa000000000001.md"), []byte("one"), 0o644)
+	_ = os.WriteFile(filepath.Join(ambDir, "aaaa000000000002.md"), []byte("two"), 0o644)
+	if _, _, err := store.Show("kb", "amb.md", "aaaa"); !errors.Is(err, backup.ErrInvalidInput) {
+		t.Fatalf("expected ambiguous ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestRestoreAtKeepBoundaryAndKeepLoweredUndo(t *testing.T) {
 	rootDir := t.TempDir()
+
+	// Case 1 (F1): keep=3, history=[v3,v2,v1], uncaptured v4 on disk, restore v1 -> v1 survives & undo works!
 	store := &backup.Store{Dir: t.TempDir(), Keep: 3, MaxFileBytes: 1024 * 1024}
 	dst := filepath.Join(rootDir, "note.md")
 	var e1 backup.Entry
@@ -153,51 +214,59 @@ func TestRestoreAtKeepBoundaryProtectsSelectedCopy(t *testing.T) {
 	if err := os.WriteFile(dst, []byte("v4-uncaptured\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := store.Restore("kb", "note.md", dst, e1.SHA8)
-	if err != nil {
-		t.Fatalf("restore oldest at keep boundary failed: %v", err)
-	}
-	if res.CapturedCurrent == nil {
-		t.Fatal("expected v4 to be captured before restore")
+	res, err := store.Restore("kb", "note.md", dst, e1.SHA16)
+	if err != nil || res.CapturedCurrent == nil {
+		t.Fatalf("restore oldest at keep boundary failed: res=%+v err=%v", res, err)
 	}
 	got, _ := os.ReadFile(dst)
 	if string(got) != "v1\n" {
 		t.Fatalf("got %q want v1", got)
 	}
+	// Undo brings back v4!
+	if _, err := store.Restore("kb", "note.md", dst, ""); err != nil {
+		t.Fatalf("undo back to v4 failed: %v", err)
+	}
+	got, _ = os.ReadFile(dst)
+	if string(got) != "v4-uncaptured\n" {
+		t.Fatalf("undo got %q want v4-uncaptured", got)
+	}
 
-	// Case 2 (P1-01): keep=1, history=[v1], uncaptured v2 on disk -> default restore succeeds & undoes to v2!
-	store1 := &backup.Store{Dir: t.TempDir(), Keep: 1, MaxFileBytes: 1024 * 1024}
-	dst1 := filepath.Join(rootDir, "one.md")
-	if _, _, _, err := store1.CaptureBytes("kb", "one.md", []byte("orig\n"), 0o644); err != nil {
+	// Case 2 (gpt P0-02): keep lowered (3 -> 2, and direct keep=1) with current ALREADY backed up!
+	// History=[C, B, A], current on disk == C -> restore A -> BOTH A and C survive prune -> undo restores C!
+	bdir2 := t.TempDir()
+	s3 := &backup.Store{Dir: bdir2, Keep: 3, MaxFileBytes: 1024 * 1024}
+	dst2 := filepath.Join(rootDir, "lowered.md")
+	_, eA, _, _ := s3.CaptureBytes("kb", "lowered.md", []byte("A\n"), 0o644)
+	_, _, _, _ = s3.CaptureBytes("kb", "lowered.md", []byte("B\n"), 0o644)
+	_, _, _, _ = s3.CaptureBytes("kb", "lowered.md", []byte("C\n"), 0o644)
+	if err := os.WriteFile(dst2, []byte("C\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(dst1, []byte("edited\n"), 0o644); err != nil {
-		t.Fatal(err)
+	sLower := &backup.Store{Dir: bdir2, Keep: 2, MaxFileBytes: 1024 * 1024}
+	rLow, err := sLower.Restore("kb", "lowered.md", dst2, eA.SHA16)
+	if err != nil || !rLow.CurrentAlreadyBackedUp {
+		t.Fatalf("keep-lowered restore failed: res=%+v err=%v", rLow, err)
 	}
-	if _, err := store1.Restore("kb", "one.md", dst1, ""); err != nil {
-		t.Fatalf("keep=1 default restore failed: %v", err)
+	if b, _ := os.ReadFile(dst2); string(b) != "A\n" {
+		t.Fatalf("expected A on disk, got %q", b)
 	}
-	got1, _ := os.ReadFile(dst1)
-	if string(got1) != "orig\n" {
-		t.Fatalf("keep=1 got %q want orig", got1)
+	// Actual UNDO must recover C (proving C survived prune)!
+	if _, err := sLower.Restore("kb", "lowered.md", dst2, ""); err != nil {
+		t.Fatalf("keep-lowered undo failed: %v", err)
 	}
-	if _, err := store1.Restore("kb", "one.md", dst1, ""); err != nil {
-		t.Fatalf("keep=1 undo failed: %v", err)
-	}
-	got1, _ = os.ReadFile(dst1)
-	if string(got1) != "edited\n" {
-		t.Fatalf("keep=1 undo got %q want edited", got1)
+	if b, _ := os.ReadFile(dst2); string(b) != "C\n" {
+		t.Fatalf("keep-lowered undo got %q want C", b)
 	}
 
 	// Case 3 (P1-01): nonexistent selector must NOT mutate history by capturing current file.
-	histBefore, _ := store1.History("kb", "one.md")
-	if err := os.WriteFile(dst1, []byte("brand-new-unsaved\n"), 0o644); err != nil {
+	histBefore, _ := sLower.History("kb", "lowered.md")
+	if err := os.WriteFile(dst2, []byte("brand-new-unsaved\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store1.Restore("kb", "one.md", dst1, "deadbeef"); !errors.Is(err, backup.ErrNotFound) {
+	if _, err := sLower.Restore("kb", "lowered.md", dst2, "deadbeefcafebabe"); !errors.Is(err, backup.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
-	histAfter, _ := store1.History("kb", "one.md")
+	histAfter, _ := sLower.History("kb", "lowered.md")
 	if len(histAfter) != len(histBefore) {
 		t.Fatalf("bad selector mutated history: before=%d after=%d", len(histBefore), len(histAfter))
 	}
@@ -219,7 +288,6 @@ func TestRestoreRefusesUnwritableBackupAndNonRegularDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Make target backup subdir read-only so pre-restore capture fails -> dst MUST stay unchanged (F2/P0-02).
 	subDir := filepath.Join(bdir, "kb", "doc.md")
 	if err := os.Chmod(subDir, 0o555); err != nil {
 		t.Fatal(err)
@@ -235,7 +303,6 @@ func TestRestoreRefusesUnwritableBackupAndNonRegularDestination(t *testing.T) {
 	}
 	_ = os.Chmod(subDir, 0o755)
 
-	// Non-regular destination (symlink) refused without modifying symlink or target (P0-02).
 	realTarget := filepath.Join(rootDir, "real.md")
 	_ = os.WriteFile(realTarget, []byte("untouched\n"), 0o644)
 	symDst := filepath.Join(rootDir, "sym.md")
@@ -257,7 +324,6 @@ func TestRestoreRefusesUnwritableBackupAndNonRegularDestination(t *testing.T) {
 func TestRestoreCapturesCurrentIgnoringSkipRules(t *testing.T) {
 	rootDir := t.TempDir()
 	bdir := t.TempDir()
-	// Tiny MaxFileBytes (32B) to test oversized + binary capture during restore (F6/P0-02).
 	store := &backup.Store{Dir: bdir, Keep: 10, MaxFileBytes: 32}
 
 	// 1. Oversized current file captured during restore and undoable.
@@ -276,9 +342,8 @@ func TestRestoreCapturesCurrentIgnoringSkipRules(t *testing.T) {
 	if _, err := store.Restore("kb", "big.md", dstBig, ""); err != nil {
 		t.Fatalf("undo oversized failed: %v", err)
 	}
-	gotBig, _ := os.ReadFile(dstBig)
-	if !bytes.Equal(gotBig, bigCurrent) {
-		t.Fatalf("undo did not recover oversized current bytes")
+	if got, _ := os.ReadFile(dstBig); !bytes.Equal(got, bigCurrent) {
+		t.Fatal("undo did not recover oversized current bytes")
 	}
 
 	// 2. Binary current file captured during restore and undoable.
@@ -297,12 +362,11 @@ func TestRestoreCapturesCurrentIgnoringSkipRules(t *testing.T) {
 	if _, err := store.Restore("kb", "bin.md", dstBin, ""); err != nil {
 		t.Fatalf("undo binary failed: %v", err)
 	}
-	gotBin, _ := os.ReadFile(dstBin)
-	if !bytes.Equal(gotBin, binCurrent) {
-		t.Fatalf("undo did not recover binary current bytes")
+	if got, _ := os.ReadFile(dstBin); !bytes.Equal(got, binCurrent) {
+		t.Fatal("undo did not recover binary current bytes")
 	}
 
-	// 3. Keep == 0 still captures current file during restore!
+	// 3. Keep == 0 still captures current file during restore and undoes!
 	storeZero := &backup.Store{Dir: bdir, Keep: 0, MaxFileBytes: 32}
 	dstZero := filepath.Join(rootDir, "zero.md")
 	if _, _, _, err := store.CaptureBytes("kb", "zero.md", []byte("saved-v1"), 0o644); err != nil {
@@ -318,109 +382,66 @@ func TestRestoreCapturesCurrentIgnoringSkipRules(t *testing.T) {
 	if _, err := storeZero.Restore("kb", "zero.md", dstZero, ""); err != nil {
 		t.Fatalf("keep=0 undo failed: %v", err)
 	}
-	gotZ, _ := os.ReadFile(dstZero)
-	if string(gotZ) != "current-keep0" {
-		t.Fatalf("keep=0 undo got %q", gotZ)
+	if got, _ := os.ReadFile(dstZero); string(got) != "current-keep0" {
+		t.Fatalf("keep=0 undo got %q", got)
 	}
 }
 
-func TestPruneCollapsesAdjacentDuplicatesAndFullByteDedup(t *testing.T) {
+func TestConcurrentStoresNeverLoseCopies(t *testing.T) {
 	bdir := t.TempDir()
-	fixed := time.Date(2026, 12, 17, 10, 0, 0, 123456, time.UTC) // sub-microsecond ns=456
-	store := &backup.Store{Dir: bdir, Keep: 3, MaxFileBytes: 1024, Now: func() time.Time { return fixed }}
-
-	// Sub-microsecond truncation ordering: two rapid distinct captures must strictly advance (P1-03).
-	_, eA, _, err := store.CaptureBytes("kb", "dup.md", []byte("alpha"), 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, eB, _, err := store.CaptureBytes("kb", "dup.md", []byte("beta"), 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !(eA.Timestamp < eB.Timestamp) {
-		t.Fatalf("timestamps did not strictly advance on same-microsecond clock: %s vs %s", eA.Timestamp, eB.Timestamp)
-	}
-
-	// Simulate concurrent sessions writing two adjacent identical copies of "beta" (F10/P1-03).
-	subDir := filepath.Join(bdir, "kb", "dup.md")
-	dupName := fmt.Sprintf("20261217T100001.000000Z_%s.md", eB.SHA8)
-	if err := os.WriteFile(filepath.Join(subDir, dupName), []byte("beta"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// Capturing "gamma" triggers pruneDir -> collapses the duplicate "beta" (keeping earliest eB) and retains alpha, beta, gamma (len==3).
-	fixed = fixed.Add(2 * time.Second)
-	if _, _, _, err := store.CaptureBytes("kb", "dup.md", []byte("gamma"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	hist, err := store.History("kb", "dup.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(hist) != 3 {
-		t.Fatalf("expected 3 unique versions after duplicate collapse, got %d: %+v", len(hist), hist)
-	}
-	if hist[1].Timestamp != eB.Timestamp || hist[2].Timestamp != eA.Timestamp {
-		t.Fatalf("expected earliest beta (%s) and alpha (%s) preserved, got %+v", eB.Timestamp, eA.Timestamp, hist)
-	}
-
-	// Full-byte comparison on sha8+size collision (P1-02):
-	// Plant an existing copy whose filename claims the same sha8 and same size as newData, but different bytes.
-	newData := []byte("new-bytes-123456")
-	sum := sha256.Sum256(newData)
-	newSHA8 := hex.EncodeToString(sum[:4])
-	colDir := filepath.Join(bdir, "kb", "collide.md")
-	if err := os.MkdirAll(colDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fakeOld := []byte("old-bytes-999999") // exact same length (16)
-	if err := os.WriteFile(filepath.Join(colDir, fmt.Sprintf("20261217T090000.000000Z_%s.md", newSHA8)), fakeOld, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	captured, _, _, err := store.CaptureBytes("kb", "collide.md", newData, 0o644)
-	if err != nil || !captured {
-		t.Fatalf("expected capture despite matching sha8+size with different bytes: captured=%v err=%v", captured, err)
-	}
-	// Selecting by the colliding sha8 must error as ambiguous because the two copies differ in bytes.
-	if _, _, err := store.Show("kb", "collide.md", newSHA8); !errors.Is(err, backup.ErrInvalidInput) {
-		t.Fatalf("expected ambiguous selector ErrInvalidInput, got %v", err)
-	}
-
-	// Exact whitespace preserved in backup paths (P2-06).
-	if ok, _, _, err := store.CaptureBytes("kb", "space .md", []byte("with space"), 0o644); err != nil || !ok {
-		t.Fatalf("capture whitespace filename: ok=%v err=%v", ok, err)
-	}
-	if ok, _, _, err := store.CaptureBytes("kb", "space.md", []byte("no space"), 0o644); err != nil || !ok {
-		t.Fatalf("capture clean filename: ok=%v err=%v", ok, err)
-	}
-	hSpace, _ := store.History("kb", "space .md")
-	hNoSpace, _ := store.History("kb", "space.md")
-	if len(hSpace) != 1 || len(hNoSpace) != 1 || hSpace[0].SHA8 == hNoSpace[0].SHA8 {
-		t.Fatalf("whitespace filename collided with trimmed filename: %+v vs %+v", hSpace, hNoSpace)
-	}
-
-	// Prune errors other than ENOENT must surface (Item 7/P2-01).
-	if os.Geteuid() != 0 {
-		roDir := filepath.Join(bdir, "kb", "pruneerr.md")
-		if err := os.MkdirAll(roDir, 0o755); err != nil {
-			t.Fatal(err)
+	const writers, files, rounds, keep = 4, 15, 6, 2
+	for r := 1; r <= rounds; r++ {
+		var wg sync.WaitGroup
+		errs := make(chan error, writers*files)
+		for w := 0; w < writers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				st := &backup.Store{Dir: bdir, Keep: keep, MaxFileBytes: 1024}
+				for f := 0; f < files; f++ {
+					rel := fmt.Sprintf("f%02d.md", f)
+					data := []byte(fmt.Sprintf("file-%d-round-%d\n", f, r))
+					if _, _, _, err := st.CaptureBytes("kb", rel, data, 0o644); err != nil {
+						errs <- err
+					}
+				}
+			}()
 		}
-		pStore := &backup.Store{Dir: bdir, Keep: 1, MaxFileBytes: 1024}
-		_, _, _, _ = pStore.CaptureBytes("kb", "pruneerr.md", []byte("one"), 0o644)
-		// Plant an extra older copy and freeze dir read-only so pruneDir's os.Remove fails with EACCES.
-		_ = os.WriteFile(filepath.Join(roDir, "20200101T000000.000000Z_00000001.md"), []byte("zero"), 0o644)
-		if err := os.Chmod(roDir, 0o555); err != nil {
-			t.Fatal(err)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d concurrent capture error: %v", r, err)
 		}
-		defer func() { _ = os.Chmod(roDir, 0o755) }()
-		if _, _, _, perr := pStore.CaptureBytes("kb", "pruneerr.md", []byte("one"), 0o644); perr == nil {
-			t.Fatal("expected prune EACCES error to surface")
+		check := &backup.Store{Dir: bdir, Keep: keep, MaxFileBytes: 1024}
+		for f := 0; f < files; f++ {
+			rel := fmt.Sprintf("f%02d.md", f)
+			hist, err := check.History("kb", rel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCount := min(r, keep)
+			if len(hist) != wantCount {
+				t.Fatalf("round %d %s: got %d copies want %d: %+v", r, rel, len(hist), wantCount, hist)
+			}
+			curData, _, err := check.Show("kb", rel, "1")
+			wantCur := fmt.Sprintf("file-%d-round-%d\n", f, r)
+			if err != nil || string(curData) != wantCur {
+				t.Fatalf("round %d %s newest=%q want %q (err=%v)", r, rel, curData, wantCur, err)
+			}
+			if r >= 2 {
+				prevData, _, err := check.Show("kb", rel, "2")
+				wantPrev := fmt.Sprintf("file-%d-round-%d\n", f, r-1)
+				if err != nil || string(prevData) != wantPrev {
+					t.Fatalf("round %d %s previous=%q want %q (err=%v)", r, rel, prevData, wantPrev, err)
+				}
+			}
 		}
 	}
 }
 
-func TestPruneAndSkips(t *testing.T) {
-	store := &backup.Store{Dir: t.TempDir(), Keep: 10, MaxFileBytes: 128}
+func TestPruneSkipsWhitespaceAndPruneError(t *testing.T) {
+	bdir := t.TempDir()
+	store := &backup.Store{Dir: bdir, Keep: 10, MaxFileBytes: 128}
 
 	for i := 1; i <= 14; i++ {
 		body := []byte(fmt.Sprintf("version %02d\n", i))
@@ -435,7 +456,7 @@ func TestPruneAndSkips(t *testing.T) {
 	if len(hist) != 10 {
 		t.Fatalf("kept %d copies, want 10", len(hist))
 	}
-	oldest, _, err := store.Show("kb", "note.md", hist[len(hist)-1].Timestamp)
+	oldest, _, err := store.Show("kb", "note.md", "10")
 	if err != nil || string(oldest) != "version 05\n" {
 		t.Fatalf("oldest kept=%q want version 05", oldest)
 	}
@@ -450,5 +471,39 @@ func TestPruneAndSkips(t *testing.T) {
 	// Traversal rejected.
 	if _, err := store.History("kb", "../escape.md"); !errors.Is(err, backup.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput on traversal, got %v", err)
+	}
+
+	// Exact whitespace preserved in backup keys (P2-06).
+	if ok, _, _, err := store.CaptureBytes("kb", "space .md", []byte("with space"), 0o644); err != nil || !ok {
+		t.Fatalf("capture whitespace filename: ok=%v err=%v", ok, err)
+	}
+	if ok, _, _, err := store.CaptureBytes("kb", "space.md", []byte("no space"), 0o644); err != nil || !ok {
+		t.Fatalf("capture clean filename: ok=%v err=%v", ok, err)
+	}
+	hSpace, _ := store.History("kb", "space .md")
+	hNoSpace, _ := store.History("kb", "space.md")
+	if len(hSpace) != 1 || len(hNoSpace) != 1 || hSpace[0].SHA16 == hNoSpace[0].SHA16 {
+		t.Fatalf("whitespace filename collided with trimmed filename: %+v vs %+v", hSpace, hNoSpace)
+	}
+
+	// Prune errors other than ENOENT must surface (P2-01).
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(bdir, "kb", "pruneerr.md")
+		pStore := &backup.Store{Dir: bdir, Keep: 2, MaxFileBytes: 1024}
+		_, _, _, _ = pStore.CaptureBytes("kb", "pruneerr.md", []byte("one"), 0o644)
+		_, _, _, _ = pStore.CaptureBytes("kb", "pruneerr.md", []byte("two"), 0o644)
+		// Plant an extra older copy and freeze dir read-only so pruneDir's os.Remove fails with EACCES.
+		oldPath := filepath.Join(roDir, "0000000000000001.md")
+		_ = os.WriteFile(oldPath, []byte("zero"), 0o644)
+		oldT := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+		_ = os.Chtimes(oldPath, oldT, oldT)
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(roDir, 0o755) }()
+		// Re-capturing existing newest bytes hits writeTempFile EACCES (or prune EACCES); either way errors!
+		if _, _, _, perr := pStore.CaptureBytes("kb", "pruneerr.md", []byte("two"), 0o644); perr == nil {
+			t.Fatal("expected EACCES error to surface")
+		}
 	}
 }

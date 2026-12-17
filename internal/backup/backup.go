@@ -9,14 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 )
-
-const tsLayout = "20060102T150405.000000Z"
 
 var (
 	ErrNotFound     = errors.New("backup not found")
@@ -31,13 +30,14 @@ type Store struct {
 }
 
 type Entry struct {
-	Timestamp string      `json:"timestamp"`
-	SHA8      string      `json:"sha8"`
-	Size      int64       `json:"size"`
-	Mode      os.FileMode `json:"mode"`
-	Filename  string      `json:"filename"`
-	Path      string      `json:"-"`
-	parsedAt  time.Time
+	Index    int         `json:"index"`
+	SHA16    string      `json:"sha16"`
+	ModTime  string      `json:"mtime"`
+	Size     int64       `json:"size"`
+	Mode     os.FileMode `json:"mode"`
+	Filename string      `json:"filename"`
+	Path     string      `json:"-"`
+	modTime  time.Time
 }
 
 type RestoreResult struct {
@@ -67,6 +67,13 @@ func IsBinary(data []byte) bool {
 	return ctrl*10 > len(sample)*3
 }
 
+func (s *Store) now() time.Time {
+	if s != nil && s.Now != nil {
+		return s.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func (s *Store) targetDir(rootID, relPath string) (string, error) {
 	if s == nil || strings.TrimSpace(s.Dir) == "" {
 		return "", fmt.Errorf("%w: backup dir is not configured", ErrInvalidInput)
@@ -78,12 +85,21 @@ func (s *Store) targetDir(rootID, relPath string) (string, error) {
 	return fsutil.ConfinedPath(s.Dir, filepath.Join(rootID, filepath.FromSlash(rel)), true)
 }
 
-func sha8Of(data []byte) string {
+func sha16Of(data []byte) string {
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:4])
+	return hex.EncodeToString(sum[:8])
 }
 
-func (s *Store) listAsc(bdir string) ([]Entry, error) {
+func readCopy(e Entry) ([]byte, error) {
+	data, _, err := fsutil.ReadRegularFile(e.Path, 0)
+	if err != nil {
+		return nil, fmt.Errorf("read backup copy %q: %w", e.Filename, err)
+	}
+	return data, nil
+}
+
+// listDesc returns content-addressed copies in bdir sorted newest-first by (mtime desc, name asc).
+func (s *Store) listDesc(bdir string) ([]Entry, error) {
 	des, err := os.ReadDir(bdir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -94,47 +110,49 @@ func (s *Store) listAsc(bdir string) ([]Entry, error) {
 	var out []Entry
 	for _, de := range des {
 		name := de.Name()
-		idx := strings.IndexByte(name, '_')
-		if de.IsDir() || strings.HasPrefix(name, ".") || idx <= 0 || idx+9 > len(name) {
+		if de.IsDir() || strings.HasPrefix(name, ".") || len(name) < 16 {
+			continue
+		}
+		sha16, rest := name[:16], name[16:]
+		if strings.Trim(sha16, "0123456789abcdef") != "" || (rest != "" && !strings.HasPrefix(rest, ".")) {
 			continue
 		}
 		info, err := de.Info()
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		tsStr, sha8 := name[:idx], strings.ToLower(name[idx+1:idx+9])
-		parsed, err := time.Parse(tsLayout, tsStr)
-		if err != nil {
-			parsed, err = time.Parse("20060102T150405Z", tsStr)
-		}
-		if err != nil {
-			continue
-		}
-		if _, err := hex.DecodeString(sha8); err != nil {
-			continue
-		}
-		out = append(out, Entry{Timestamp: tsStr, SHA8: sha8, Size: info.Size(), Mode: info.Mode().Perm(), Filename: name, Path: filepath.Join(bdir, name), parsedAt: parsed.UTC()})
+		mt := info.ModTime().UTC()
+		out = append(out, Entry{
+			SHA16: sha16, ModTime: mt.Format(time.RFC3339Nano), Size: info.Size(),
+			Mode: info.Mode().Perm(), Filename: name, Path: filepath.Join(bdir, name), modTime: mt,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if !out[i].parsedAt.Equal(out[j].parsedAt) {
-			return out[i].parsedAt.Before(out[j].parsedAt)
+		if !out[i].modTime.Equal(out[j].modTime) {
+			return out[i].modTime.After(out[j].modTime)
 		}
 		return out[i].Filename < out[j].Filename
 	})
+	for i := range out {
+		out[i].Index = i + 1
+	}
 	return out, nil
 }
 
-// HasAnyCopy reports whether at least one backup copy already exists for rootID:relPath.
-func (s *Store) HasAnyCopy(rootID, relPath string) bool {
+// NewestSHA16 returns the sha16 of the newest backup copy for rootID:relPath, if any.
+func (s *Store) NewestSHA16(rootID, relPath string) (string, bool) {
 	if s == nil || strings.TrimSpace(s.Dir) == "" || s.Keep <= 0 {
-		return false
+		return "", false
 	}
 	bdir, err := s.targetDir(rootID, relPath)
 	if err != nil {
-		return false
+		return "", false
 	}
-	entries, err := s.listAsc(bdir)
-	return err == nil && len(entries) > 0
+	entries, err := s.listDesc(bdir)
+	if err != nil || len(entries) == 0 {
+		return "", false
+	}
+	return entries[0].SHA16, true
 }
 
 // CheckWritable verifies that s.Dir can be created and written to (used by doctor).
@@ -154,132 +172,113 @@ func (s *Store) CheckWritable() error {
 	return os.Remove(name)
 }
 
-func sameFileBytes(aPath, bPath string) (bool, error) {
-	aData, _, err := fsutil.ReadRegularFile(aPath, 0)
-	if err != nil {
-		return false, err
+func (s *Store) pruneDir(bdir string, keep int, retain map[string]bool) error {
+	if keep <= 0 {
+		return nil
 	}
-	bData, _, err := fsutil.ReadRegularFile(bPath, 0)
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(aData, bData), nil
-}
-
-// pruneDir collapses adjacent byte-identical copies (keeping the earliest) and
-// trims oldest copies beyond keep, never deleting filenames in protected.
-func (s *Store) pruneDir(bdir string, keep int, protected map[string]bool) error {
-	entries, err := s.listAsc(bdir)
+	entries, err := s.listDesc(bdir)
 	if err != nil {
 		return err
 	}
-	removeOne := func(p string) error {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("prune backup %q: %w", filepath.Base(p), err)
+	for i, remaining := len(entries)-1, len(entries); i >= 0 && remaining > keep; i-- {
+		if retain[entries[i].Filename] {
+			continue
 		}
-		return nil
-	}
-
-	// 1. Collapse adjacent byte-identical copies (keep earliest unless later is protected).
-	var kept []Entry
-	for _, cur := range entries {
-		if n := len(kept); n > 0 && kept[n-1].SHA8 == cur.SHA8 && kept[n-1].Size == cur.Size {
-			eq, err := sameFileBytes(kept[n-1].Path, cur.Path)
-			if err == nil && eq {
-				if protected[cur.Filename] && !protected[kept[n-1].Filename] {
-					if rerr := removeOne(kept[n-1].Path); rerr != nil {
-						return rerr
-					}
-					kept[n-1] = cur
-				} else if !protected[cur.Filename] {
-					if rerr := removeOne(cur.Path); rerr != nil {
-						return rerr
-					}
-				} else {
-					kept = append(kept, cur)
-				}
-				continue
-			}
+		if err := os.Remove(entries[i].Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("prune backup %q: %w", entries[i].Filename, err)
 		}
-		kept = append(kept, cur)
-	}
-
-	// 2. Enforce retention cap without removing protected copies.
-	if keep > 0 && len(kept) > keep {
-		excess := len(kept) - keep
-		for _, e := range kept {
-			if excess <= 0 {
-				break
-			}
-			if protected[e.Filename] {
-				continue
-			}
-			if err := removeOne(e.Path); err != nil {
-				return err
-			}
-			excess--
-		}
+		remaining--
 	}
 	return nil
 }
 
-// CaptureBytes writes a plain copy when data differs (by full bytes) from the newest copy,
-// collapses adjacent duplicates, and prunes to Keep. Returns (captured, entry, chmodWarn, err).
+// CaptureBytes publishes a content-addressed copy (<sha16><ext>) via no-replace os.Link,
+// bumps mtime if re-seen content is not newest, and prunes deterministically to Keep.
 func (s *Store) CaptureBytes(rootID, relPath string, data []byte, mode os.FileMode) (bool, Entry, string, error) {
 	if s == nil || strings.TrimSpace(s.Dir) == "" || s.Keep <= 0 || IsBinary(data) || (s.MaxFileBytes > 0 && int64(len(data)) > s.MaxFileBytes) {
 		return false, Entry{}, "", nil
 	}
-	return s.captureInternal(rootID, relPath, data, mode, nil, true)
+	return s.captureInternal(rootID, relPath, data, mode, true)
 }
 
-func (s *Store) captureInternal(rootID, relPath string, data []byte, mode os.FileMode, protected map[string]bool, doPrune bool) (bool, Entry, string, error) {
+func (s *Store) captureInternal(rootID, relPath string, data []byte, mode os.FileMode, doPrune bool) (bool, Entry, string, error) {
 	bdir, err := s.targetDir(rootID, relPath)
 	if err != nil {
 		return false, Entry{}, "", err
 	}
-	sha8 := sha8Of(data)
-	existing, err := s.listAsc(bdir)
-	if err != nil {
-		return false, Entry{}, "", err
-	}
-	if n := len(existing); n > 0 && existing[n-1].SHA8 == sha8 && existing[n-1].Size == int64(len(data)) {
-		if prevBytes, _, rerr := fsutil.ReadRegularFile(existing[n-1].Path, 0); rerr == nil && bytes.Equal(prevBytes, data) {
-			if doPrune && s.Keep > 0 {
-				if perr := s.pruneDir(bdir, s.Keep, protected); perr != nil {
-					return false, existing[n-1], "", perr
-				}
-			}
-			return false, existing[n-1], "", nil
-		}
-	}
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	if s.Now != nil {
-		now = s.Now().UTC().Truncate(time.Microsecond)
-	}
-	if n := len(existing); n > 0 && !now.After(existing[n-1].parsedAt) {
-		now = existing[n-1].parsedAt.Add(time.Microsecond)
-	}
-	ts := now.Format(tsLayout)
-	filename := fmt.Sprintf("%s_%s%s", ts, sha8, filepath.Ext(fsutil.CleanRelPathExact(relPath)))
-	dest, perm := filepath.Join(bdir, filename), mode.Perm()
+	rel := fsutil.CleanRelPathExact(relPath)
+	sha16 := sha16Of(data)
+	filename := sha16 + filepath.Ext(rel)
+	final := filepath.Join(bdir, filename)
+	perm := mode.Perm()
 	if perm == 0 {
 		perm = 0o644
 	}
-	chmodWarn, err := fsutil.AtomicWriteFileExactMode(dest, data, perm)
-	if err != nil {
-		return false, Entry{}, chmodWarn, fmt.Errorf("write backup copy: %w", err)
+
+	var captured bool
+	var chmodWarn string
+	var finalMT time.Time
+
+	for attempt := 0; attempt < 2; attempt++ {
+		existing, err := s.listDesc(bdir)
+		if err != nil {
+			return false, Entry{}, "", err
+		}
+		now := s.now()
+		if len(existing) > 0 && !now.After(existing[0].modTime) {
+			now = existing[0].modTime.Add(time.Microsecond)
+		}
+		exists, cw, perr := fsutil.PublishFileNoReplace(final, data, perm, now)
+		if cw != "" {
+			chmodWarn = cw
+		}
+		if perr != nil {
+			return false, Entry{}, chmodWarn, fmt.Errorf("write backup copy: %w", perr)
+		}
+		if !exists {
+			captured, finalMT = true, now
+			break
+		}
+
+		curBytes, curFI, rerr := fsutil.ReadRegularFile(final, 0)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) && attempt == 0 {
+				continue
+			}
+			return false, Entry{}, chmodWarn, fmt.Errorf("verify existing backup %q: %w", filename, rerr)
+		}
+		if !bytes.Equal(curBytes, data) {
+			return false, Entry{}, chmodWarn, fmt.Errorf("backup hash collision for %s:%s (%s): existing content differs; refusing to overwrite", rootID, rel, filename)
+		}
+
+		curEntries, lerr := s.listDesc(bdir)
+		if lerr != nil {
+			return false, Entry{}, chmodWarn, lerr
+		}
+		finalMT = curFI.ModTime().UTC()
+		if len(curEntries) == 0 || curEntries[0].Filename != filename {
+			bump := s.now()
+			if len(curEntries) > 0 && !bump.After(curEntries[0].modTime) {
+				bump = curEntries[0].modTime.Add(time.Microsecond)
+			}
+			if cerr := os.Chtimes(final, bump, bump); cerr != nil {
+				return false, Entry{}, chmodWarn, fmt.Errorf("touch existing backup %q: %w", filename, cerr)
+			}
+			finalMT, captured = bump, true
+		}
+		break
+	}
+
+	ent := Entry{
+		Index: 1, SHA16: sha16, ModTime: finalMT.Format(time.RFC3339Nano),
+		Size: int64(len(data)), Mode: perm, Filename: filename, Path: final, modTime: finalMT,
 	}
 	if doPrune && s.Keep > 0 {
-		prot := make(map[string]bool, len(protected)+1)
-		for k, v := range protected {
-			prot[k] = v
-		}
-		prot[filename] = true
-		if perr := s.pruneDir(bdir, s.Keep, prot); perr != nil {
-			return true, Entry{Timestamp: ts, SHA8: sha8, Size: int64(len(data)), Mode: perm, Filename: filename, Path: dest, parsedAt: now}, chmodWarn, perr
+		if perr := s.pruneDir(bdir, s.Keep, nil); perr != nil {
+			return captured, ent, chmodWarn, perr
 		}
 	}
-	return true, Entry{Timestamp: ts, SHA8: sha8, Size: int64(len(data)), Mode: perm, Filename: filename, Path: dest, parsedAt: now}, chmodWarn, nil
+	return captured, ent, chmodWarn, nil
 }
 
 func (s *Store) History(rootID, relPath string) ([]Entry, error) {
@@ -287,42 +286,37 @@ func (s *Store) History(rootID, relPath string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	asc, err := s.listAsc(bdir)
-	for i, j := 0, len(asc)-1; i < j; i, j = i+1, j-1 {
-		asc[i], asc[j] = asc[j], asc[i]
-	}
-	return asc, err
+	return s.listDesc(bdir)
 }
 
 func selectEntry(entries []Entry, selector string) (Entry, []byte, error) {
 	sel := strings.TrimSpace(selector)
+	if strings.EqualFold(sel, "previous") {
+		if len(entries) < 2 {
+			return Entry{}, nil, fmt.Errorf("%w: no previous backup version", ErrNotFound)
+		}
+		data, err := readCopy(entries[1])
+		return entries[1], data, err
+	}
+	if idx, err := strconv.Atoi(sel); err == nil && strconv.Itoa(idx) == sel && idx >= 1 && idx <= len(entries) {
+		data, rerr := readCopy(entries[idx-1])
+		return entries[idx-1], data, rerr
+	}
 	selL := strings.ToLower(sel)
 	var matches []Entry
-	for _, exact := range []bool{true, false} {
-		for _, e := range entries {
-			if (exact && (e.Timestamp == sel || e.Filename == sel || e.SHA8 == selL)) ||
-				(!exact && (strings.HasPrefix(e.Timestamp, sel) || strings.HasPrefix(e.SHA8, selL))) {
-				matches = append(matches, e)
-			}
-		}
-		if len(matches) > 0 {
-			break
+	for _, e := range entries {
+		if e.Filename == sel || e.SHA16 == selL || (selL != "" && strings.HasPrefix(e.SHA16, selL)) {
+			matches = append(matches, e)
 		}
 	}
 	if len(matches) == 0 {
 		return Entry{}, nil, fmt.Errorf("%w: no backup matching %q", ErrNotFound, selector)
 	}
-	firstData, _, err := fsutil.ReadRegularFile(matches[0].Path, 0)
-	if err != nil {
-		return Entry{}, nil, fmt.Errorf("read backup copy %q: %w", matches[0].Filename, err)
+	if len(matches) > 1 {
+		return Entry{}, nil, fmt.Errorf("%w: selector %q is ambiguous (%d versions match)", ErrInvalidInput, selector, len(matches))
 	}
-	for _, m := range matches[1:] {
-		otherData, _, rerr := fsutil.ReadRegularFile(m.Path, 0)
-		if rerr != nil || !bytes.Equal(firstData, otherData) {
-			return Entry{}, nil, fmt.Errorf("%w: selector %q is ambiguous (%d distinct versions match)", ErrInvalidInput, selector, len(matches))
-		}
-	}
-	return matches[0], firstData, nil
+	data, err := readCopy(matches[0])
+	return matches[0], data, err
 }
 
 func (s *Store) Show(rootID, relPath, selector string) ([]byte, Entry, error) {
@@ -337,14 +331,15 @@ func (s *Store) Show(rootID, relPath, selector string) ([]byte, Entry, error) {
 	return data, chosen, err
 }
 
-// Restore resolves and reads the selected backup copy BEFORE capturing the current
-// file (so the target copy can never be pruned), unconditionally captures any existing
-// regular current file (ignoring size/binary/keep=0 skip rules), and refuses to overwrite
-// if the current file cannot be read or safely captured.
+// Restore reads the chosen copy first, unconditionally captures/touches the current regular file,
+// prunes with both {selected, current} retained, and atomically writes dstAbs.
 func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult, error) {
 	rel := fsutil.CleanRelPathExact(relPath)
+	bdir, err := s.targetDir(rootID, rel)
+	if err != nil {
+		return RestoreResult{}, err
+	}
 
-	// 1. Inspect and read current destination file if present.
 	var hasCur bool
 	var curBytes []byte
 	var curMode os.FileMode
@@ -361,8 +356,7 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 		return RestoreResult{}, fmt.Errorf("stat destination %q: %w", dstAbs, err)
 	}
 
-	// 2. List history and select + read the target copy BEFORE any capture or prune.
-	entries, err := s.History(rootID, rel)
+	entries, err := s.listDesc(bdir)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -370,22 +364,23 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 		return RestoreResult{}, fmt.Errorf("%w: no backups for %s:%s", ErrNotFound, rootID, rel)
 	}
 
+	sel := strings.TrimSpace(selector)
 	var chosen Entry
 	var chosenBytes []byte
-	if strings.TrimSpace(selector) != "" {
-		if chosen, chosenBytes, err = selectEntry(entries, selector); err != nil {
+	if sel != "" && !strings.EqualFold(sel, "previous") {
+		if chosen, chosenBytes, err = selectEntry(entries, sel); err != nil {
 			return RestoreResult{}, err
 		}
 	} else if !hasCur {
 		chosen = entries[0]
-		if chosenBytes, _, err = fsutil.ReadRegularFile(chosen.Path, 0); err != nil {
-			return RestoreResult{}, fmt.Errorf("read backup copy %q: %w", chosen.Filename, err)
+		if chosenBytes, err = readCopy(chosen); err != nil {
+			return RestoreResult{}, err
 		}
 	} else {
 		for _, e := range entries {
-			eBytes, _, rerr := fsutil.ReadRegularFile(e.Path, 0)
+			eBytes, rerr := readCopy(e)
 			if rerr != nil {
-				return RestoreResult{}, fmt.Errorf("read backup copy %q: %w", e.Filename, rerr)
+				return RestoreResult{}, rerr
 			}
 			if !bytes.Equal(eBytes, curBytes) {
 				chosen, chosenBytes = e, eBytes
@@ -397,27 +392,31 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 		}
 	}
 
-	// 3. Capture current file BEFORE overwriting destination (ignoring max_file_bytes/binary/keep=0).
 	var captured *Entry
 	var alreadyBackedUp bool
 	var warnings []string
+	retain := map[string]bool{chosen.Filename: true}
 	if hasCur {
-		protected := map[string]bool{chosen.Filename: true}
-		ok, ent, chmodWarn, cerr := s.captureInternal(rootID, rel, curBytes, curMode, protected, s.Keep > 0)
+		ok, ent, chmodWarn, cerr := s.captureInternal(rootID, rel, curBytes, curMode, false)
 		if chmodWarn != "" {
 			warnings = append(warnings, chmodWarn)
 		}
 		if cerr != nil {
 			return RestoreResult{}, fmt.Errorf("capture current file before restore (destination unchanged): %w", cerr)
 		}
+		retain[ent.Filename] = true
 		if ok {
 			captured = &ent
 		} else {
 			alreadyBackedUp = true
 		}
 	}
+	if s.Keep > 0 {
+		if perr := s.pruneDir(bdir, s.Keep, retain); perr != nil {
+			return RestoreResult{}, fmt.Errorf("prune backups before restore (destination unchanged): %w", perr)
+		}
+	}
 
-	// 4. Atomically restore chosen copy and mode.
 	perm := chosen.Mode.Perm()
 	if perm == 0 {
 		perm = 0o644
@@ -430,12 +429,8 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 		warnings = append(warnings, chmodWarn)
 	}
 	return RestoreResult{
-		TargetKey:              rootID + ":" + rel,
-		RestoredFrom:           chosen,
-		CapturedCurrent:        captured,
-		CurrentAlreadyBackedUp: alreadyBackedUp,
-		Bytes:                  len(chosenBytes),
-		Mode:                   fmt.Sprintf("%04o", perm),
-		Warnings:               warnings,
+		TargetKey: rootID + ":" + rel, RestoredFrom: chosen,
+		CapturedCurrent: captured, CurrentAlreadyBackedUp: alreadyBackedUp,
+		Bytes: len(chosenBytes), Mode: fmt.Sprintf("%04o", perm), Warnings: warnings,
 	}, nil
 }

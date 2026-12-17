@@ -82,14 +82,18 @@ func NewRootCmd() *cobra.Command {
 	initCmd := &cobra.Command{
 		Use: "init", Short: "Create starter sidera.yaml and initialize the local SQLite cache",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, targetCfg, err := config.ResolveHomeAndConfig(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
+			resolvedHome, targetCfg, err := config.ResolveHomeAndConfig(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
 			if err != nil {
 				return err
 			}
 			if _, statErr := os.Stat(targetCfg); statErr == nil && !initForce {
 				fmt.Fprintf(cmd.OutOrStdout(), "Config %s already exists (use --force to overwrite); initializing index...\n", targetCfg)
 			} else {
-				starter := config.Starter(homeDir)
+				explicitHome := ""
+				if strings.TrimSpace(homeDir) != "" {
+					explicitHome = resolvedHome
+				}
+				starter := config.Starter(explicitHome)
 				if err := config.WriteYAML(targetCfg, starter); err != nil {
 					return err
 				}
@@ -192,16 +196,16 @@ func NewRootCmd() *cobra.Command {
 						return
 					}
 					for _, e := range resp.Entries {
-						fmt.Fprintf(w, "%s  %s  %7dB  %04o  %s\n", e.Timestamp, e.SHA8, e.Size, e.Mode.Perm(), e.Filename)
+						fmt.Fprintf(w, "%d  %s  %s  %7dB  %04o  %s\n", e.Index, e.SHA16, e.ModTime, e.Size, e.Mode.Perm(), e.Filename)
 					}
 				})
 			})
 		},
 	}
-	historyCmd.Flags().StringVar(&histShow, "show", "", "Output raw contents of <ts|sha8>")
+	historyCmd.Flags().StringVar(&histShow, "show", "", "Output raw contents of <index|sha-prefix|previous>")
 
 	restoreCmd := &cobra.Command{
-		Use: "restore <root>:<path> [<ts|sha8>]", Short: "Restore a previous (or selected) backup copy for a file", Args: cobra.RangeArgs(1, 2),
+		Use: "restore <root>:<path> [<index|sha-prefix|previous>]", Short: "Restore a previous (or selected) backup copy for a file", Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withIndex(cmd.Context(), func(idx *index.Index, _ config.Config) error {
 				sel := ""
@@ -215,12 +219,12 @@ func NewRootCmd() *cobra.Command {
 				return emit(cmd.OutOrStdout(), res, func(w io.Writer) {
 					extra := ""
 					if res.CapturedCurrent != nil {
-						extra = fmt.Sprintf(" (captured current as %s %s)", res.CapturedCurrent.Timestamp, res.CapturedCurrent.SHA8)
+						extra = fmt.Sprintf(" (captured current as %s)", res.CapturedCurrent.SHA16)
 					} else if res.CurrentAlreadyBackedUp {
 						extra = " (current already backed up)"
 					}
 					fmt.Fprintf(w, "restored %s from %s (%s, %d bytes, mode %s)%s\n",
-						res.TargetKey, res.RestoredFrom.Timestamp, res.RestoredFrom.SHA8, res.Bytes, res.Mode, extra)
+						res.TargetKey, res.RestoredFrom.SHA16, res.RestoredFrom.ModTime, res.Bytes, res.Mode, extra)
 					for _, warn := range res.Warnings {
 						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
 					}
@@ -314,6 +318,12 @@ func printCatalogText(w io.Writer, resp index.CatalogResponse) {
 		fmt.Fprintf(w, "scopes (%d):\n", len(resp.Scopes))
 		for _, s := range resp.Scopes {
 			fmt.Fprintf(w, "  %s (%d)\n", s.Scope, s.TargetCount)
+		}
+		if len(resp.Targets) > 0 {
+			fmt.Fprintf(w, "targets (%d/%d):\n", len(resp.Targets), resp.TargetsTotal)
+			for _, t := range resp.Targets {
+				fmt.Fprintf(w, "  %s [%s] — %s\n", t.TargetKey, t.Role, t.Title)
+			}
 		}
 	}
 }

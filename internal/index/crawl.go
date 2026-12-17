@@ -706,9 +706,11 @@ INSERT INTO knowledge_targets (
 	target_id, target_key, root_id, rel_path, family_key, parent_skill_key,
 	role, scope, title, summary, enriched_summary, headings_text, body_excerpt,
 	tags_json, aliases_json, knowledge_kind, volatility, canonical_status, superseded_by,
-	authority_weight, verified_at, content_hash, content_changed_at, file_mtime_ns, file_size,
+	raw_canonical_status, raw_superseded_by,
+	authority_weight, verified_at, content_hash, content_changed_at,
+	file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns,
 	inlink_count, status, last_indexed_at, updated_at
-) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)
+) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)
 ON CONFLICT(root_id, rel_path) DO UPDATE SET
 	target_id=excluded.target_id, target_key=excluded.target_key, family_key=excluded.family_key,
 	role=excluded.role, scope=excluded.scope, title=excluded.title, summary=excluded.summary,
@@ -716,41 +718,23 @@ ON CONFLICT(root_id, rel_path) DO UPDATE SET
 	tags_json=excluded.tags_json, aliases_json=excluded.aliases_json,
 	knowledge_kind=excluded.knowledge_kind, volatility=excluded.volatility,
 	canonical_status=excluded.canonical_status, superseded_by=excluded.superseded_by,
+	raw_canonical_status=excluded.raw_canonical_status, raw_superseded_by=excluded.raw_superseded_by,
 	authority_weight=excluded.authority_weight, verified_at=excluded.verified_at,
 	content_hash=excluded.content_hash, content_changed_at=excluded.content_changed_at,
-	file_mtime_ns=excluded.file_mtime_ns, file_size=excluded.file_size,
+	file_mtime_ns=excluded.file_mtime_ns, file_ctime_ns=excluded.file_ctime_ns,
+	file_inode=excluded.file_inode, file_size=excluded.file_size, stat_checked_ns=excluded.stat_checked_ns,
 	status='active', last_indexed_at=excluded.last_indexed_at, updated_at=excluded.updated_at`
 
 func (idx *Index) rebuildSchemaTx(ctx context.Context) error {
-	tx, err := idx.rw.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin rebuild tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, dropAllSQL); err != nil {
-		return fmt.Errorf("drop index schema: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, buildSchemaSQL()); err != nil {
-		return fmt.Errorf("recreate index schema: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO sidera_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, metaHomeKey, idx.canonHome); err != nil {
-		return fmt.Errorf("record home in meta: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if _, err := idx.rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA application_id = %d`, sideraAppID)); err != nil {
-		return err
-	}
-	if _, err := idx.rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+	if err := applySchemaTx(ctx, idx.rw, idx.canonHome, true); err != nil {
 		return err
 	}
 	return idx.syncConfigRoots(ctx)
 }
 
 // Discover crawls all configured roots, captures changed file backups (unbounded by
-// index depth), skips unchanged files on rescan (mtime_ns + size), updates SQLite
-// targets + FTS5 indexes, and recomputes links/families when the graph changes.
+// index depth), skips unchanged files on rescan (size+mtime+ctime+inode + newest backup sha16),
+// updates SQLite targets + FTS5 indexes, and recomputes links/families whenever invalidated.
 func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverResult, error) {
 	unlock, err := idx.acquireDBLock(ctx)
 	if err != nil {
@@ -784,16 +768,25 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 
 	type existingRec struct {
 		hash, changedAt string
-		mtimeNs, size   int64
+		mtimeNs         int64
+		ctimeNs         int64
+		inode           uint64
+		size            int64
+		statCheckedNs   int64
 	}
 	type crawledFile struct {
 		relSlash, hashHex, famKey string
-		mtimeNs, size             int64
+		stat                      fsutil.FileStat
+		statCheckedNs             int64
 		meta                      parsedFileMeta
+	}
+	type statRefresh struct {
+		relSlash      string
+		stat          fsutil.FileStat
+		statCheckedNs int64
 	}
 
 	scannedBytes := make(map[string][]byte)
-	anyGraphChange := opts.Rebuild
 
 	for _, root := range roots {
 		if info, serr := os.Stat(root.AbsPath); serr != nil || !info.IsDir() {
@@ -802,16 +795,18 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 			continue
 		}
 
-		// Load existing targets for mtime_ns+size fast-path before walking.
+		// Load existing targets for stat+backup fast-path before walking.
 		existingMeta := make(map[string]existingRec)
-		exRows, err := idx.ro.QueryContext(ctx, `SELECT rel_path, content_hash, content_changed_at, file_mtime_ns, file_size FROM knowledge_targets WHERE root_id = ?`, root.RootID)
+		exRows, err := idx.ro.QueryContext(ctx, `SELECT rel_path, content_hash, content_changed_at, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns FROM knowledge_targets WHERE root_id = ?`, root.RootID)
 		if err != nil {
 			return res, err
 		}
 		for exRows.Next() {
 			var rp string
 			var er existingRec
-			if exRows.Scan(&rp, &er.hash, &er.changedAt, &er.mtimeNs, &er.size) == nil {
+			var ino int64
+			if exRows.Scan(&rp, &er.hash, &er.changedAt, &er.mtimeNs, &er.ctimeNs, &ino, &er.size, &er.statCheckedNs) == nil {
+				er.inode = uint64(ino)
 				existingMeta[cleanRelPath(rp)] = er
 			}
 		}
@@ -827,6 +822,7 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 		seenRelPaths := make(map[string]bool)
 		var errPrefixes []string
 		var batch []crawledFile
+		var statUpdates []statRefresh
 
 		walkErr := filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, werr error) error {
 			if ctx.Err() != nil {
@@ -904,19 +900,25 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 				return nil
 			}
 
-			mtimeNs := fi.ModTime().UnixNano()
-			size := fi.Size()
-			// Fast-path: if mtime_ns and size match an existing indexed row, skip reading/upserting
-			// (unless backups are enabled and no copy exists yet for this file).
-			if wantIndex {
-				if prev, ok := existingMeta[cleanRel]; ok && prev.mtimeNs != 0 && prev.mtimeNs == mtimeNs && prev.size == size {
+			st := fsutil.StatIdentity(fi)
+			prev, hasPrev := existingMeta[cleanRel]
+			// Fast-path: skip reading only when size, mtime_ns, ctime_ns, and inode all match
+			// (outside the coarse-ctime racy window) AND (backups disabled OR newest copy's
+			// sha16 matches the cached content_hash prefix).
+			if wantIndex && hasPrev && prev.mtimeNs != 0 &&
+				prev.mtimeNs == st.MtimeNs && prev.ctimeNs == st.CtimeNs &&
+				prev.inode == st.Inode && prev.size == st.Size &&
+				prev.statCheckedNs != 0 && (prev.statCheckedNs-st.CtimeNs) >= int64(50*time.Millisecond) {
+				backupOK := !wantBackup
+				if wantBackup {
+					if newestSHA, ok := idx.backups.NewestSHA16(root.RootID, relExact); ok && len(prev.hash) >= 16 && newestSHA == prev.hash[:16] {
+						backupOK = true
+					}
+				}
+				if backupOK {
 					seenRelPaths[cleanRel] = true
 					res.IndexedCount++
-					if !wantBackup || idx.backups.HasAnyCopy(root.RootID, relExact) {
-						return nil
-					}
-					// Only need to capture initial backup for an unchanged indexed file.
-					wantIndex = false
+					return nil
 				}
 			}
 
@@ -953,13 +955,22 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 
 			if wantIndex {
 				seenRelPaths[cleanRel] = true
-				meta, hashHex := extractFileMetadataFromBytes(data, rfi.ModTime().UTC().Format(time.RFC3339), relSlash, root)
+				rstat := fsutil.StatIdentity(rfi)
+				checkedNs := time.Now().UnixNano()
+				hashHex := sha256Hex(data)
+				if hasPrev && prev.mtimeNs != 0 && prev.hash == hashHex {
+					// Content unchanged (e.g. racy window, touch, or backup retry): refresh stat cache only.
+					statUpdates = append(statUpdates, statRefresh{relSlash: cleanRel, stat: rstat, statCheckedNs: checkedNs})
+					res.IndexedCount++
+					return nil
+				}
+				meta, _ := extractFileMetadataFromBytes(data, rfi.ModTime().UTC().Format(time.RFC3339), relSlash, root)
 				tkey := makeTargetKey(root.RootID, cleanRel)
 				scannedBytes[tkey] = data
 				batch = append(batch, crawledFile{
 					relSlash: cleanRel, meta: meta, hashHex: hashHex,
-					famKey:  computeVersionFamily(relSlash).FamilyKey,
-					mtimeNs: rfi.ModTime().UnixNano(), size: rfi.Size(),
+					famKey: computeVersionFamily(relSlash).FamilyKey,
+					stat:   rstat, statCheckedNs: checkedNs,
 				})
 			}
 			return nil
@@ -1000,16 +1011,21 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 			}
 		}
 
-		if len(batch) == 0 && len(deleteRels) == 0 && wasFullScanned {
+		if len(batch) == 0 && len(deleteRels) == 0 && len(statUpdates) == 0 && wasFullScanned {
 			continue
-		}
-		if len(batch) > 0 || len(deleteRels) > 0 {
-			anyGraphChange = true
 		}
 
 		tx, err := idx.rw.BeginTx(ctx, nil)
 		if err != nil {
 			return res, fmt.Errorf("begin root tx %q: %w", root.RootID, err)
+		}
+		for _, su := range statUpdates {
+			if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET file_mtime_ns=?, file_ctime_ns=?, file_inode=?, file_size=?, stat_checked_ns=? WHERE root_id=? AND rel_path=?`,
+				su.stat.MtimeNs, su.stat.CtimeNs, int64(su.stat.Inode), su.stat.Size, su.statCheckedNs, root.RootID, su.relSlash,
+			); err != nil {
+				_ = tx.Rollback()
+				return res, err
+			}
 		}
 		for _, f := range batch {
 			targetKey := makeTargetKey(root.RootID, f.relSlash)
@@ -1021,7 +1037,8 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 			if scope == "" {
 				scope = deriveScope(root.RootID, f.relSlash)
 			}
-			canonStatus := f.meta.CanonicalStatus
+			rawCanon := f.meta.CanonicalStatus
+			canonStatus := rawCanon
 			if canonStatus == "" {
 				canonStatus = "active"
 			}
@@ -1042,8 +1059,10 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 				role, scope, f.meta.Title, f.meta.Summary, f.meta.HeadingsText, f.meta.BodyExcerpt,
 				marshalJSONString(f.meta.Tags, "[]"), marshalJSONString(f.meta.Aliases, "[]"),
 				f.meta.KnowledgeKind, vol, canonStatus, f.meta.SupersededBy,
+				rawCanon, f.meta.SupersededBy,
 				clampAuthorityWeight(f.meta.AuthorityWeight), f.meta.VerifiedAt, f.hashHex, contentChangedAt,
-				f.mtimeNs, f.size, scanNow, scanNow,
+				f.stat.MtimeNs, f.stat.CtimeNs, int64(f.stat.Inode), f.stat.Size, f.statCheckedNs,
+				scanNow, scanNow,
 			); err != nil {
 				_ = tx.Rollback()
 				return res, fmt.Errorf("upsert target %s: %w", targetKey, err)
@@ -1057,6 +1076,13 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 			}
 			res.RemovedCount++
 		}
+		// Durably invalidate links_computed inside the SAME transaction as any target mutation.
+		if len(batch) > 0 || len(deleteRels) > 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, metaLinksKey); err != nil {
+				_ = tx.Rollback()
+				return res, err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO sidera_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, rootFullScannedMetaPrefix+root.RootID, scanNow); err != nil {
 			_ = tx.Rollback()
 			return res, err
@@ -1066,9 +1092,13 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 		}
 	}
 
+	if idx.beforeGraphHook != nil {
+		idx.beforeGraphHook()
+	}
+
 	var linksMarker string
 	linksComputed := idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaLinksKey).Scan(&linksMarker) == nil && linksMarker != ""
-	if anyGraphChange || !linksComputed {
+	if !linksComputed {
 		linksCount, err := idx.recomputeLinksAndFamilies(ctx, scannedBytes)
 		if err != nil {
 			return res, fmt.Errorf("recompute links and families: %w", err)
@@ -1086,21 +1116,21 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 
 func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes map[string][]byte) (int, error) {
 	type targetRec struct {
-		TargetID        string
-		TargetKey       string
-		RootID          string
-		RootAbs         string
-		RelPath         string
-		FamilyKey       string
-		ParentSkillKey  string
-		CanonicalStatus string
-		SupersededBy    string
-		BodyExcerpt     string
+		TargetID           string
+		TargetKey          string
+		RootID             string
+		RootAbs            string
+		RelPath            string
+		FamilyKey          string
+		ParentSkillKey     string
+		RawCanonicalStatus string
+		RawSupersededBy    string
+		BodyExcerpt        string
 	}
 
 	rows, err := idx.ro.QueryContext(ctx, `
 		SELECT t.target_id, t.target_key, t.root_id, r.abs_path, t.rel_path,
-		       t.family_key, t.canonical_status, t.superseded_by, t.body_excerpt
+		       t.family_key, t.raw_canonical_status, t.raw_superseded_by, t.body_excerpt
 		FROM knowledge_targets t
 		JOIN knowledge_roots r ON r.root_id = t.root_id
 		WHERE t.status = 'active' AND r.status = 'active'`)
@@ -1112,7 +1142,7 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		var r targetRec
 		if err := rows.Scan(
 			&r.TargetID, &r.TargetKey, &r.RootID, &r.RootAbs, &r.RelPath,
-			&r.FamilyKey, &r.CanonicalStatus, &r.SupersededBy, &r.BodyExcerpt,
+			&r.FamilyKey, &r.RawCanonicalStatus, &r.RawSupersededBy, &r.BodyExcerpt,
 		); err != nil {
 			rows.Close()
 			return 0, err
@@ -1219,8 +1249,8 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 			continue
 		}
 		sort.Slice(members, func(a, b int) bool {
-			da := isExplicitlyDemoted(all[members[a].idx].CanonicalStatus)
-			db := isExplicitlyDemoted(all[members[b].idx].CanonicalStatus)
+			da := isExplicitlyDemoted(all[members[a].idx].RawCanonicalStatus)
+			db := isExplicitlyDemoted(all[members[b].idx].RawCanonicalStatus)
 			if da != db {
 				return !da
 			}
@@ -1231,7 +1261,7 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		})
 		headIdx := members[0].idx
 		headKey := all[headIdx].TargetKey
-		if isExplicitlyDemoted(all[headIdx].CanonicalStatus) {
+		if isExplicitlyDemoted(all[headIdx].RawCanonicalStatus) {
 			continue
 		}
 		if members[0].info.IsMaster {
@@ -1272,8 +1302,8 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 
 	for i, r := range all {
 		inCnt := len(inlinks[r.TargetKey])
-		effStatus := r.CanonicalStatus
-		effSuperseded := r.SupersededBy
+		effStatus := r.RawCanonicalStatus
+		effSuperseded := r.RawSupersededBy
 		if effStatus == "" || effStatus == "active" || effStatus == "superseded_heuristic" || (effStatus == "draft" && infos[i].IsDraft) {
 			effStatus = heurStatus[i]
 			effSuperseded = heurSuperseded[i]
@@ -1310,6 +1340,20 @@ func (idx *Index) ensureRootsIndexed(ctx context.Context) error {
 		}
 		if fi, serr := os.Stat(r.AbsPath); serr == nil && fi.IsDir() {
 			_, err := idx.Discover(ctx, DiscoverOptions{})
+			return err
+		}
+	}
+	// If graph was invalidated (e.g. root removal or interrupted scan), recompute before read.
+	var linksMarker string
+	if idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaLinksKey).Scan(&linksMarker) != nil || linksMarker == "" {
+		var cnt int
+		if idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE status='active'`).Scan(&cnt) == nil && cnt > 0 {
+			unlock, err := idx.acquireDBLock(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = unlock() }()
+			_, err = idx.recomputeLinksAndFamilies(ctx, nil)
 			return err
 		}
 	}

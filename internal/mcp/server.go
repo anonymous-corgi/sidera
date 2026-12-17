@@ -28,12 +28,12 @@ type Options struct {
 
 type HistoryRequest struct {
 	Target string `json:"target" jsonschema:"Target key in <root>:<path> format"`
-	Show   string `json:"show,omitempty" jsonschema:"Optional timestamp or sha8 selector to return raw file contents"`
+	Show   string `json:"show,omitempty" jsonschema:"Optional 1-based index, sha prefix, or 'previous' selector to return raw file contents"`
 }
 
 type RestoreRequest struct {
 	Target  string `json:"target" jsonschema:"Target key in <root>:<path> format"`
-	Version string `json:"version,omitempty" jsonschema:"Optional timestamp or sha8 to restore (defaults to previous distinct version)"`
+	Version string `json:"version,omitempty" jsonschema:"Optional 1-based index, sha prefix, or 'previous' (default = newest copy differing from current file)"`
 }
 
 // NewServer builds an MCP server exposing Sidera's 5 index and backup tools.

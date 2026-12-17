@@ -112,33 +112,30 @@ func (b *BackupConfig) UnmarshalYAML(value *yaml.Node) error {
 		return fmt.Errorf("line %d: backup must be a YAML mapping", value.Line)
 	}
 	var out BackupConfig
+	seen := make(map[string]bool, len(value.Content)/2)
 	for i := 0; i+1 < len(value.Content); i += 2 {
 		k, v := value.Content[i], value.Content[i+1]
+		if seen[k.Value] {
+			return fmt.Errorf("line %d: duplicate field %q in backup", k.Line, k.Value)
+		}
+		seen[k.Value] = true
+		var dst any
 		switch k.Value {
 		case "dir":
-			if err := v.Decode(&out.Dir); err != nil {
-				return err
-			}
+			dst = &out.Dir
 		case "keep":
-			if err := v.Decode(&out.Keep); err != nil {
-				return err
-			}
-			out.keepSet = true
+			dst, out.keepSet = &out.Keep, true
 		case "max_file_bytes":
-			if err := v.Decode(&out.MaxFileBytes); err != nil {
-				return err
-			}
+			dst = &out.MaxFileBytes
 		case "auto_scan":
-			if err := v.Decode(&out.AutoScan); err != nil {
-				return err
-			}
-			out.autoScanSet = true
+			dst, out.autoScanSet = &out.AutoScan, true
 		case "disabled":
-			if err := v.Decode(&out.Disabled); err != nil {
-				return err
-			}
+			dst = &out.Disabled
 		default:
 			return fmt.Errorf("line %d: unknown field %q in backup", k.Line, k.Value)
+		}
+		if err := v.Decode(dst); err != nil {
+			return err
 		}
 	}
 	*b = out
@@ -165,17 +162,8 @@ func Default() Config {
 // Starter returns a minimal config suitable for `sidera init` (omits home unless
 // explicitly requested, and omits database so the per-home default is used).
 func Starter(explicitHome string) Config {
-	cfg := Config{
-		Roots: []RootConfig{},
-		Backup: BackupConfig{
-			Dir: DefaultBackupDir, Keep: DefaultBackupKeep,
-			MaxFileBytes: DefaultMaxFileBytes, AutoScan: Duration(DefaultAutoScan),
-			keepSet: true, autoScanSet: true,
-		},
-	}
-	if strings.TrimSpace(explicitHome) != "" {
-		cfg.Home = explicitHome
-	}
+	cfg := Default()
+	cfg.Home = strings.TrimSpace(explicitHome)
 	return cfg
 }
 
@@ -217,52 +205,47 @@ func resolvePath(baseDir, raw string) (string, error) {
 //   - config path: --config > --home/sidera.yaml > SIDERA_CONFIG > SIDERA_HOME/sidera.yaml > DefaultHome/sidera.yaml
 //   - home fallback (before reading file): --home > SIDERA_HOME > dir(configPath)
 func ResolveHomeAndConfig(opts LoadOptions) (string, string, error) {
-	flagCfg := strings.TrimSpace(opts.ConfigPath)
-	flagHome := strings.TrimSpace(opts.HomeDir)
-	envCfg := strings.TrimSpace(os.Getenv("SIDERA_CONFIG"))
-	envHome := strings.TrimSpace(os.Getenv("SIDERA_HOME"))
+	flagCfg, flagHome := strings.TrimSpace(opts.ConfigPath), strings.TrimSpace(opts.HomeDir)
+	envCfg, envHome := strings.TrimSpace(os.Getenv("SIDERA_CONFIG")), strings.TrimSpace(os.Getenv("SIDERA_HOME"))
+	expand := func(label, raw string) (string, error) {
+		p, err := resolvePath("", raw)
+		if err != nil {
+			return "", fmt.Errorf("%w: expand %s %q: %v", ErrInvalidConfig, label, raw, err)
+		}
+		return p, nil
+	}
 
 	var cfgPath string
+	var err error
 	switch {
 	case flagCfg != "":
-		var err error
-		if cfgPath, err = resolvePath("", flagCfg); err != nil {
-			return "", "", fmt.Errorf("%w: expand config %q: %v", ErrInvalidConfig, flagCfg, err)
-		}
+		cfgPath, err = expand("config", flagCfg)
 	case flagHome != "":
-		h, err := resolvePath("", flagHome)
-		if err != nil {
-			return "", "", fmt.Errorf("%w: expand home %q: %v", ErrInvalidConfig, flagHome, err)
+		if cfgPath, err = expand("home", flagHome); err == nil {
+			cfgPath = filepath.Join(cfgPath, DefaultConfigName)
 		}
-		cfgPath = filepath.Join(h, DefaultConfigName)
 	case envCfg != "":
-		var err error
-		if cfgPath, err = resolvePath("", envCfg); err != nil {
-			return "", "", fmt.Errorf("%w: expand SIDERA_CONFIG %q: %v", ErrInvalidConfig, envCfg, err)
-		}
+		cfgPath, err = expand("SIDERA_CONFIG", envCfg)
 	case envHome != "":
-		h, err := resolvePath("", envHome)
-		if err != nil {
-			return "", "", fmt.Errorf("%w: expand SIDERA_HOME %q: %v", ErrInvalidConfig, envHome, err)
+		if cfgPath, err = expand("SIDERA_HOME", envHome); err == nil {
+			cfgPath = filepath.Join(cfgPath, DefaultConfigName)
 		}
-		cfgPath = filepath.Join(h, DefaultConfigName)
 	default:
 		cfgPath = filepath.Join(DefaultHome, DefaultConfigName)
+	}
+	if err != nil {
+		return "", "", err
 	}
 
 	homeFallback := filepath.Dir(cfgPath)
 	if flagHome != "" {
-		h, err := resolvePath("", flagHome)
-		if err != nil {
-			return "", "", fmt.Errorf("%w: expand home %q: %v", ErrInvalidConfig, flagHome, err)
+		if homeFallback, err = expand("home", flagHome); err != nil {
+			return "", "", err
 		}
-		homeFallback = h
 	} else if envHome != "" {
-		h, err := resolvePath("", envHome)
-		if err != nil {
-			return "", "", fmt.Errorf("%w: expand SIDERA_HOME %q: %v", ErrInvalidConfig, envHome, err)
+		if homeFallback, err = expand("SIDERA_HOME", envHome); err != nil {
+			return "", "", err
 		}
-		homeFallback = h
 	}
 	return homeFallback, cfgPath, nil
 }
@@ -292,6 +275,10 @@ func Load(opts LoadOptions) (Config, error) {
 		cfg.Home = homeFallback
 	} else if strings.TrimSpace(cfg.Home) == "" {
 		cfg.Home = filepath.Dir(cfgPath)
+	} else if h, herr := resolvePath(filepath.Dir(cfgPath), cfg.Home); herr != nil {
+		return Config{}, fmt.Errorf("%w: expand home %q: %v", ErrInvalidConfig, cfg.Home, herr)
+	} else {
+		cfg.Home = h
 	}
 
 	if envDB := strings.TrimSpace(os.Getenv("SIDERA_DB")); envDB != "" {
@@ -400,8 +387,11 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Home) == "" || strings.TrimSpace(c.Database) == "" {
 		return fmt.Errorf("%w: home and database must not be empty", ErrInvalidConfig)
 	}
-	if c.Backup.Keep < 0 || c.Backup.MaxFileBytes < 0 || c.Backup.AutoScan < 0 {
-		return fmt.Errorf("%w: backup keep, max_file_bytes, and auto_scan must be >= 0", ErrInvalidConfig)
+	if c.Backup.Keep < 0 || c.Backup.Keep == 1 {
+		return fmt.Errorf("%w: backup.keep must be 0 (disabled) or >= 2 (got %d)", ErrInvalidConfig, c.Backup.Keep)
+	}
+	if c.Backup.MaxFileBytes < 0 || c.Backup.AutoScan < 0 {
+		return fmt.Errorf("%w: backup max_file_bytes and auto_scan must be >= 0", ErrInvalidConfig)
 	}
 	if c.Backup.AutoScan != 0 && c.Backup.AutoScan.Duration() < MinAutoScan {
 		return fmt.Errorf("%w: backup.auto_scan must be 0 (disabled) or >= %s (got %s)", ErrInvalidConfig, MinAutoScan, c.Backup.AutoScan.Duration())
