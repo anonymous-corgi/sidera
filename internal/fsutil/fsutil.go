@@ -47,44 +47,6 @@ func EnsureDir(dir string, perm os.FileMode) error {
 	return nil
 }
 
-func finishFile(f *os.File, path, baseName string, data []byte, perm os.FileMode, modTime time.Time) (chmodWarn string, err error) {
-	cleanup := func(e error) (string, error) {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return "", e
-	}
-	if _, err = f.Write(data); err != nil {
-		return cleanup(err)
-	}
-	if perm != 0 && perm != 0o600 {
-		if cerr := f.Chmod(perm); cerr != nil {
-			if isUnsupported(cerr) || errors.Is(cerr, syscall.EPERM) {
-				chmodWarn = fmt.Sprintf("filesystem rejected chmod %04o on %s (%v); kept 0600", perm, baseName, cerr)
-			} else {
-				return cleanup(cerr)
-			}
-		}
-	}
-	if err = f.Sync(); err != nil && !isUnsupported(err) {
-		return cleanup(err)
-	}
-	if err = f.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", err
-	}
-	if !modTime.IsZero() {
-		_ = os.Chtimes(path, modTime, modTime)
-	}
-	return chmodWarn, nil
-}
-
-func syncDirBestEffort(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-}
-
 // AtomicWriteFile writes data via temp + fsync + rename, preserving existing destination mode if present.
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if info, err := os.Stat(path); err == nil && info.Mode().Perm() != 0 {
@@ -97,6 +59,11 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
 // AtomicWriteFileExactMode writes data via temp + fsync + rename with the requested mode,
 // returning a non-empty chmodWarn if the filesystem refuses chmod.
 func AtomicWriteFileExactMode(path string, data []byte, perm os.FileMode) (string, error) {
+	return AtomicWriteFileExactModeTime(path, data, perm, time.Time{})
+}
+
+// AtomicWriteFileExactModeTime writes data via temp + fsync + optional Chtimes on the temp file + rename.
+func AtomicWriteFileExactModeTime(path string, data []byte, perm os.FileMode, modTime time.Time) (chmodWarn string, err error) {
 	dir := filepath.Dir(path)
 	if err := EnsureDir(dir, 0o755); err != nil {
 		return "", err
@@ -106,59 +73,42 @@ func AtomicWriteFileExactMode(path string, data []byte, perm os.FileMode) (strin
 		return "", err
 	}
 	tmpName := tmp.Name()
-	chmodWarn, err := finishFile(tmp, tmpName, filepath.Base(path), data, perm, time.Time{})
-	if err != nil {
+	cleanup := func(e error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", e
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if perm != 0 && perm != 0o600 {
+		if cerr := tmp.Chmod(perm); cerr != nil {
+			if isUnsupported(cerr) || errors.Is(cerr, syscall.EPERM) {
+				chmodWarn = fmt.Sprintf("filesystem rejected chmod %04o on %s (%v); kept 0600", perm, filepath.Base(path), cerr)
+			} else {
+				return cleanup(cerr)
+			}
+		}
+	}
+	if err := tmp.Sync(); err != nil && !isUnsupported(err) {
+		return cleanup(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return "", err
+	}
+	if !modTime.IsZero() {
+		_ = os.Chtimes(tmpName, modTime, modTime)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return "", err
 	}
-	syncDirBestEffort(dir)
+	if d, derr := os.Open(dir); derr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return chmodWarn, nil
-}
-
-// PublishFileNoReplace writes data to a temp file, fsyncs it, sets perm and modTime,
-// and publishes it via os.Link (no-replace), removing the temp file. Falls back to
-// O_CREAT|O_EXCL if the filesystem does not support hard links (ENOSYS/EOPNOTSUPP).
-func PublishFileNoReplace(path string, data []byte, perm os.FileMode, modTime time.Time) (exists bool, chmodWarn string, err error) {
-	dir := filepath.Dir(path)
-	if err := EnsureDir(dir, 0o755); err != nil {
-		return false, "", err
-	}
-	tmp, err := os.CreateTemp(dir, ".sidera-tmp-*")
-	if err != nil {
-		return false, "", err
-	}
-	tmpName := tmp.Name()
-	chmodWarn, err = finishFile(tmp, tmpName, filepath.Base(path), data, perm, modTime)
-	if err != nil {
-		return false, "", err
-	}
-	defer func() { _ = os.Remove(tmpName) }()
-
-	if lerr := os.Link(tmpName, path); lerr != nil {
-		if errors.Is(lerr, os.ErrExist) {
-			return true, chmodWarn, nil
-		}
-		if isUnsupported(lerr) {
-			f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-			if oerr != nil {
-				if errors.Is(oerr, os.ErrExist) {
-					return true, "", nil
-				}
-				return false, "", oerr
-			}
-			cw, ferr := finishFile(f, path, filepath.Base(path), data, perm, modTime)
-			if ferr == nil {
-				syncDirBestEffort(dir)
-			}
-			return false, cw, ferr
-		}
-		return false, chmodWarn, lerr
-	}
-	syncDirBestEffort(dir)
-	return false, chmodWarn, nil
 }
 
 // ReadRegularFile opens path non-blocking, verifies it is a regular file via Lstat and fstat,

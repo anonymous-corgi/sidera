@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -192,6 +194,87 @@ func TestReSeenContentBumpsMtimeAndCollisionRefused(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(ambDir, "aaaa000000000002.md"), []byte("two"), 0o644)
 	if _, _, err := store.Show("kb", "amb.md", "aaaa"); !errors.Is(err, backup.ErrInvalidInput) {
 		t.Fatalf("expected ambiguous ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestBumpWhenUtimesFailsAndCorruptedCopyRefused(t *testing.T) {
+	bdir := t.TempDir()
+	rootDir := t.TempDir()
+
+	// 1. Bump when utimes fails (simulated via TouchFunc -> EACCES): falls back to temp+fsync+rename (M1).
+	touchCalls := 0
+	store := &backup.Store{
+		Dir: bdir, Keep: 10, MaxFileBytes: 1024,
+		TouchFunc: func(string) error {
+			touchCalls++
+			return syscall.EACCES
+		},
+	}
+	_, eA, _, err := store.CaptureBytes("kb", "m1.md", []byte("alpha\n"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, eB, _, err := store.CaptureBytes("kb", "m1.md", []byte("bravo\n"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, _, _, err := store.CaptureBytes("kb", "m1.md", []byte("alpha\n"), 0o644)
+	if err != nil || !ok || touchCalls != 1 {
+		t.Fatalf("bump fallback failed: ok=%v touchCalls=%d err=%v", ok, touchCalls, err)
+	}
+	hist, err := store.History("kb", "m1.md")
+	if err != nil || len(hist) != 2 || hist[0].SHA16 != eA.SHA16 || hist[1].SHA16 != eB.SHA16 {
+		t.Fatalf("expected [A, B] after utimes-failure rename fallback, got %+v err=%v", hist, err)
+	}
+
+	// 2. Restore and history --show refuse a corrupted backup copy (sha256 mismatch) without touching dst.
+	dst := filepath.Join(rootDir, "corrupt.md")
+	store2 := &backup.Store{Dir: bdir, Keep: 10, MaxFileBytes: 1024}
+	_, e1, _, err := store2.CaptureBytes("kb", "corrupt.md", []byte("good-v1\n"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = store2.CaptureBytes("kb", "corrupt.md", []byte("good-v2\n"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("good-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Tamper with v1's bytes on disk inside backup store.
+	if err := os.WriteFile(e1.Path, []byte("TAMPERED-CORRUPT-BYTES\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store2.Show("kb", "corrupt.md", e1.SHA16); err == nil || !strings.Contains(err.Error(), "corrupted backup copy") {
+		t.Fatalf("Show must refuse corrupted copy, got %v", err)
+	}
+	if _, err := store2.Restore("kb", "corrupt.md", dst, e1.SHA16); err == nil || !strings.Contains(err.Error(), "corrupted backup copy") {
+		t.Fatalf("Restore by sha must refuse corrupted copy, got %v", err)
+	}
+	if _, err := store2.Restore("kb", "corrupt.md", dst, ""); err == nil || !strings.Contains(err.Error(), "corrupted backup copy") {
+		t.Fatalf("Restore previous must refuse corrupted copy, got %v", err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "good-v2\n" {
+		t.Fatalf("destination was modified despite corrupted backup: got %q", got)
+	}
+
+	// 3. Stale-mtime current-content copy survives prune even with future clock-skew siblings.
+	sSkew := &backup.Store{Dir: bdir, Keep: 3, MaxFileBytes: 1024}
+	_, cA, _, _ := sSkew.CaptureBytes("kb", "skew.md", []byte("ver-A\n"), 0o644)
+	_, cB, _, _ := sSkew.CaptureBytes("kb", "skew.md", []byte("ver-B\n"), 0o644)
+	_, cC, _, _ := sSkew.CaptureBytes("kb", "skew.md", []byte("ver-C\n"), 0o644)
+	staleT := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	futureT := time.Now().UTC().Add(time.Hour)
+	_ = os.Chtimes(cA.Path, staleT, staleT)
+	_ = os.Chtimes(cB.Path, futureT, futureT)
+	_ = os.Chtimes(cC.Path, futureT.Add(time.Minute), futureT.Add(time.Minute))
+	sSkew.Keep = 2
+	if _, _, _, err := sSkew.CaptureBytes("kb", "skew.md", []byte("ver-A\n"), 0o644); err != nil {
+		t.Fatalf("CaptureBytes with stale current copy: %v", err)
+	}
+	hSkew, err := sSkew.History("kb", "skew.md")
+	if err != nil || len(hSkew) != 2 || hSkew[0].SHA16 != cA.SHA16 {
+		t.Fatalf("current-content copy ver-A must survive prune as newest: %+v err=%v", hSkew, err)
 	}
 }
 

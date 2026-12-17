@@ -1138,3 +1138,71 @@ func TestIncrementalEqualsRebuildStickyCanonicalAndRootRemovalInlinks(t *testing
 		t.Fatalf("rebuild inlink_count=%d want 0", got)
 	}
 }
+
+func TestNoOpScanZeroBackupWrites(t *testing.T) {
+	// Verifies N8: an unchanged rescan writes ZERO temp files and leaves all backup
+	// directory mtimes and copy file mtimes/inodes untouched (including backup-only
+	// non-indexed files and depth > 5 files!).
+	ctx := context.Background()
+	home := t.TempDir()
+	writeDoc(t, filepath.Join(home, "kb", "indexed.md"), "# Indexed\nbody\n")
+	writeDoc(t, filepath.Join(home, "kb", "scripts", "tool.sh"), "#!/bin/sh\necho ok\n")
+	writeDoc(t, filepath.Join(home, "kb", "a", "b", "c", "d", "e", "f", "deep.md"), "# Deep\nbody\n")
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	res1, err := idx.Discover(ctx, index.DiscoverOptions{})
+	if err != nil || res1.BackupsCaptured != 3 {
+		t.Fatalf("initial discover: res=%+v err=%v", res1, err)
+	}
+
+	type snapEntry struct {
+		mtimeNs int64
+		inode   uint64
+		size    int64
+	}
+	snapshotBackupTree := func() map[string]snapEntry {
+		m := make(map[string]snapEntry)
+		root := filepath.Join(home, ".sidera", "backup")
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := fsutil.StatIdentity(fi)
+			m[p] = snapEntry{mtimeNs: st.MtimeNs, inode: st.Inode, size: st.Size}
+			return nil
+		})
+		return m
+	}
+
+	before := snapshotBackupTree()
+	time.Sleep(25 * time.Millisecond)
+
+	res2, err := idx.Discover(ctx, index.DiscoverOptions{})
+	if err != nil || res2.BackupsCaptured != 0 || res2.BackupFailures != 0 {
+		t.Fatalf("no-op discover unexpected: res=%+v err=%v", res2, err)
+	}
+	after := snapshotBackupTree()
+
+	if len(before) != len(after) {
+		t.Fatalf("backup tree entry count changed on no-op scan: before=%d after=%d", len(before), len(after))
+	}
+	for p, bSnap := range before {
+		aSnap, ok := after[p]
+		if !ok {
+			t.Fatalf("path %q disappeared on no-op scan", p)
+		}
+		if aSnap != bSnap {
+			t.Fatalf("backup entry %q was modified on no-op scan: before=%+v after=%+v", p, bSnap, aSnap)
+		}
+	}
+}

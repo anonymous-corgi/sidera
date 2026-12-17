@@ -15,6 +15,7 @@ import (
 
 	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -27,6 +28,7 @@ type Store struct {
 	Keep         int
 	MaxFileBytes int64
 	Now          func() time.Time
+	TouchFunc    func(path string) error // defaults to unix.UtimesNano(path, nil); injectable for tests
 }
 
 type Entry struct {
@@ -74,6 +76,13 @@ func (s *Store) now() time.Time {
 	return time.Now().UTC()
 }
 
+func (s *Store) touchNow(path string) error {
+	if s != nil && s.TouchFunc != nil {
+		return s.TouchFunc(path)
+	}
+	return unix.UtimesNano(path, nil)
+}
+
 func (s *Store) targetDir(rootID, relPath string) (string, error) {
 	if s == nil || strings.TrimSpace(s.Dir) == "" {
 		return "", fmt.Errorf("%w: backup dir is not configured", ErrInvalidInput)
@@ -94,6 +103,9 @@ func readCopy(e Entry) ([]byte, error) {
 	data, _, err := fsutil.ReadRegularFile(e.Path, 0)
 	if err != nil {
 		return nil, fmt.Errorf("read backup copy %q: %w", e.Filename, err)
+	}
+	if got := sha16Of(data); got != e.SHA16 {
+		return nil, fmt.Errorf("corrupted backup copy %q: sha256 prefix %s does not match filename %s", e.Filename, got, e.SHA16)
 	}
 	return data, nil
 }
@@ -192,8 +204,9 @@ func (s *Store) pruneDir(bdir string, keep int, retain map[string]bool) error {
 	return nil
 }
 
-// CaptureBytes publishes a content-addressed copy (<sha16><ext>) via no-replace os.Link,
-// bumps mtime if re-seen content is not newest, and prunes deterministically to Keep.
+// CaptureBytes publishes a content-addressed copy (<sha16><ext>) via temp+fsync+rename,
+// performs zero writes when the newest copy already matches, bumps re-seen content without
+// requiring file ownership, and prunes deterministically while retaining the current-content copy.
 func (s *Store) CaptureBytes(rootID, relPath string, data []byte, mode os.FileMode) (bool, Entry, string, error) {
 	if s == nil || strings.TrimSpace(s.Dir) == "" || s.Keep <= 0 || IsBinary(data) || (s.MaxFileBytes > 0 && int64(len(data)) > s.MaxFileBytes) {
 		return false, Entry{}, "", nil
@@ -215,66 +228,78 @@ func (s *Store) captureInternal(rootID, relPath string, data []byte, mode os.Fil
 		perm = 0o644
 	}
 
+	existing, err := s.listDesc(bdir)
+	if err != nil {
+		return false, Entry{}, "", err
+	}
+	foundIdx := -1
+	for i, e := range existing {
+		if e.Filename == filename {
+			foundIdx = i
+			break
+		}
+	}
+
 	var captured bool
 	var chmodWarn string
 	var finalMT time.Time
+	needWrite := true
 
-	for attempt := 0; attempt < 2; attempt++ {
-		existing, err := s.listDesc(bdir)
-		if err != nil {
-			return false, Entry{}, "", err
-		}
-		now := s.now()
-		if len(existing) > 0 && !now.After(existing[0].modTime) {
-			now = existing[0].modTime.Add(time.Microsecond)
-		}
-		exists, cw, perr := fsutil.PublishFileNoReplace(final, data, perm, now)
-		if cw != "" {
-			chmodWarn = cw
-		}
-		if perr != nil {
-			return false, Entry{}, chmodWarn, fmt.Errorf("write backup copy: %w", perr)
-		}
-		if !exists {
-			captured, finalMT = true, now
-			break
-		}
-
-		curBytes, curFI, rerr := fsutil.ReadRegularFile(final, 0)
-		if rerr != nil {
-			if errors.Is(rerr, os.ErrNotExist) && attempt == 0 {
-				continue
-			}
-			return false, Entry{}, chmodWarn, fmt.Errorf("verify existing backup %q: %w", filename, rerr)
-		}
+	// Check existing copy BEFORE creating any temp file (N8 zero-write fast-path + collision guard).
+	if curBytes, curFI, rerr := fsutil.ReadRegularFile(final, 0); rerr == nil {
 		if !bytes.Equal(curBytes, data) {
-			return false, Entry{}, chmodWarn, fmt.Errorf("backup hash collision for %s:%s (%s): existing content differs; refusing to overwrite", rootID, rel, filename)
+			return false, Entry{}, "", fmt.Errorf("backup hash collision for %s:%s (%s): existing content differs; refusing to overwrite", rootID, rel, filename)
 		}
+		if foundIdx == 0 {
+			// Newest copy already matches data: zero temp writes, zero utimes!
+			needWrite = false
+			finalMT = curFI.ModTime().UTC()
+		} else {
+			// Matching copy exists but is not newest (A -> B -> A): bump without needing file ownership.
+			if (s.Now == nil || s.TouchFunc != nil) && s.touchNow(final) == nil && s.Now == nil {
+				if fi, serr := os.Stat(final); serr == nil && (len(existing) == 0 || fi.ModTime().After(existing[0].modTime)) {
+					needWrite = false
+					captured = true
+					finalMT = fi.ModTime().UTC()
+				}
+			}
+			// If touch failed (e.g. different owner / read-only file) or mtime didn't advance,
+			// fall through to temp+fsync+rename (needs only dir write permission).
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return false, Entry{}, "", fmt.Errorf("verify existing backup %q: %w", filename, rerr)
+	}
 
-		curEntries, lerr := s.listDesc(bdir)
-		if lerr != nil {
-			return false, Entry{}, chmodWarn, lerr
-		}
-		finalMT = curFI.ModTime().UTC()
-		if len(curEntries) == 0 || curEntries[0].Filename != filename {
-			bump := s.now()
-			if len(curEntries) > 0 && !bump.After(curEntries[0].modTime) {
-				bump = curEntries[0].modTime.Add(time.Microsecond)
+	if needWrite {
+		var modTime time.Time
+		now := s.now()
+		if s.Now != nil || (len(existing) > 0 && !now.After(existing[0].modTime)) {
+			if len(existing) > 0 && !now.After(existing[0].modTime) {
+				now = existing[0].modTime.Add(time.Microsecond)
 			}
-			if cerr := os.Chtimes(final, bump, bump); cerr != nil {
-				return false, Entry{}, chmodWarn, fmt.Errorf("touch existing backup %q: %w", filename, cerr)
-			}
-			finalMT, captured = bump, true
+			modTime = now
 		}
-		break
+		cw, werr := fsutil.AtomicWriteFileExactModeTime(final, data, perm, modTime)
+		chmodWarn = cw
+		if werr != nil {
+			return false, Entry{}, chmodWarn, fmt.Errorf("write backup copy: %w", werr)
+		}
+		captured = true
+		if !modTime.IsZero() {
+			finalMT = modTime
+		} else if fi, serr := os.Stat(final); serr == nil {
+			finalMT = fi.ModTime().UTC()
+		} else {
+			finalMT = now
+		}
 	}
 
 	ent := Entry{
 		Index: 1, SHA16: sha16, ModTime: finalMT.Format(time.RFC3339Nano),
 		Size: int64(len(data)), Mode: perm, Filename: filename, Path: final, modTime: finalMT,
 	}
-	if doPrune && s.Keep > 0 {
-		if perr := s.pruneDir(bdir, s.Keep, nil); perr != nil {
+	if doPrune && s.Keep > 0 && (captured || len(existing) > s.Keep) {
+		if perr := s.pruneDir(bdir, s.Keep, map[string]bool{filename: true}); perr != nil {
 			return captured, ent, chmodWarn, perr
 		}
 	}
@@ -331,8 +356,8 @@ func (s *Store) Show(rootID, relPath, selector string) ([]byte, Entry, error) {
 	return data, chosen, err
 }
 
-// Restore reads the chosen copy first, unconditionally captures/touches the current regular file,
-// prunes with both {selected, current} retained, and atomically writes dstAbs.
+// Restore reads and verifies the chosen copy first, unconditionally captures/bumps the current
+// regular file, prunes with both {selected, current} retained, and atomically writes dstAbs.
 func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult, error) {
 	rel := fsutil.CleanRelPathExact(relPath)
 	bdir, err := s.targetDir(rootID, rel)
