@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -10,10 +11,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anonymous-corgi/sidera"
 	"github.com/anonymous-corgi/sidera/internal/cli"
 	"github.com/anonymous-corgi/sidera/internal/index"
+	_ "modernc.org/sqlite"
 )
 
 func runCLI(t *testing.T, args ...string) (string, string, error) {
@@ -40,7 +43,20 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("version: out=%q err=%v", out, err)
 	}
 
-	// 2. init
+	// 2. init with --config only omits `home:` (F13).
+	cfgOnlyDir := t.TempDir()
+	cfgOnlyPath := filepath.Join(cfgOnlyDir, "sidera.yaml")
+	if _, _, err := runCLI(t, "--config", cfgOnlyPath, "init"); err != nil {
+		t.Fatalf("init --config: %v", err)
+	}
+	rawInit, _ := os.ReadFile(cfgOnlyPath)
+	if strings.Contains(string(rawInit), "home:") {
+		t.Fatalf("init without --home should not write home:, got:\n%s", rawInit)
+	}
+
+	// init with --home writes `home:` explicitly.
+	dbPath2 := filepath.Join(t.TempDir(), "cli2.db")
+	t.Setenv("SIDERA_DB", dbPath2)
 	if _, _, err := runCLI(t, "--home", home, "init"); err != nil {
 		t.Fatalf("init: %v", err)
 	}
@@ -57,20 +73,27 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if err := os.WriteFile(docPath, []byte("---\ntitle: Deploy Runbook\ndescription: Step by step deploy\ntags: [ops]\n---\n# Deploy\nv1 content\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfgYAML := "home: " + home + "\ndatabase: " + dbPath + "\nroots:\n  - {id: docs, path: docs, default_role: skill}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
+	cfgYAML := "database: " + dbPath2 + "\nroots:\n  - {id: docs, path: docs, default_role: skill}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// 3. discover & doctor
+	// 3. discover & doctor (text output shows backup_writable)
 	if out, _, err := runCLI(t, "--home", home, "discover", "--json"); err != nil || !strings.Contains(out, `"indexed_count": 1`) {
 		t.Fatalf("discover: out=%q err=%v", out, err)
 	}
+	if out, _, err := runCLI(t, "--home", home, "doctor"); err != nil || !strings.Contains(out, "writable=true") {
+		t.Fatalf("doctor text: out=%q err=%v", out, err)
+	}
 	if out, _, err := runCLI(t, "--home", home, "doctor", "--json"); err != nil || !strings.Contains(out, `"fts5_ready": true`) {
-		t.Fatalf("doctor: out=%q err=%v", out, err)
+		t.Fatalf("doctor json: out=%q err=%v", out, err)
 	}
 
-	// 4. recall with --explain --json
+	// 4. recall with --explain text (includes constituent factors) & --json
+	recTxt, _, err := runCLI(t, "--home", home, "recall", "--explain", "deploy")
+	if err != nil || !strings.Contains(recTxt, "role=") || !strings.Contains(recTxt, "inlink=") || !strings.Contains(recTxt, "fresh=") {
+		t.Fatalf("recall --explain text unexpected: %q err=%v", recTxt, err)
+	}
 	recOut, _, err := runCLI(t, "--home", home, "recall", "--explain", "--json", "deploy")
 	if err != nil {
 		t.Fatalf("recall: %v", err)
@@ -80,17 +103,26 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("recall json unexpected: %q err=%v", recOut, err)
 	}
 
-	// 5. catalog views
+	// 5. catalog views + --changed-since implies targets (F11)
 	for _, view := range []string{"l0", "index", "roots", "targets"} {
 		if _, _, err := runCLI(t, "--home", home, "catalog", "--view", view, "--json"); err != nil {
 			t.Fatalf("catalog %s: %v", view, err)
 		}
 	}
+	csOut, _, err := runCLI(t, "--home", home, "catalog", "--changed-since", "24h", "--json")
+	if err != nil || !strings.Contains(csOut, `"view": "targets"`) {
+		t.Fatalf("catalog --changed-since should imply targets: out=%q err=%v", csOut, err)
+	}
+	if _, _, badErr := runCLI(t, "--home", home, "catalog", "--view", "l0", "--changed-since", "24h"); badErr == nil || cli.ExitCodeForError(badErr) != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage for --view l0 --changed-since, got %v", badErr)
+	}
 
-	// 6. edit -> discover -> history -> history --show -> restore
+	// 6. edit -> discover -> history -> history --show -> uncaptured edit -> restore (reports captured current!)
 	if err := os.WriteFile(docPath, []byte("---\ntitle: Deploy Runbook\n---\n# Deploy\nv2 content\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(docPath, future, future)
 	if _, _, err := runCLI(t, "--home", home, "discover"); err != nil {
 		t.Fatal(err)
 	}
@@ -106,15 +138,31 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if err != nil || !strings.Contains(shown, "v1 content") {
 		t.Fatalf("history --show: got=%q err=%v", shown, err)
 	}
-	if _, _, err := runCLI(t, "--home", home, "restore", "docs:runbook.md"); err != nil {
-		t.Fatalf("restore: %v", err)
+	// Make an uncaptured v3 edit so restore text reports captured current!
+	if err := os.WriteFile(docPath, []byte("---\ntitle: Deploy Runbook\n---\n# Deploy\nv3 uncaptured\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rOut, _, err := runCLI(t, "--home", home, "restore", "docs:runbook.md", hResp.Entries[1].SHA8)
+	if err != nil || !strings.Contains(rOut, "captured current as") {
+		t.Fatalf("restore text should report captured current: out=%q err=%v", rOut, err)
 	}
 	restored, _ := os.ReadFile(docPath)
 	if !strings.Contains(string(restored), "v1 content") {
 		t.Fatalf("after restore got %q", restored)
 	}
 
-	// 7. Legacy config exits with ExitUsage (2).
+	// 7. Corrupted owned DB refused by plain discover, recovered by discover --rebuild (F3).
+	raw, _ := sql.Open("sqlite", dbPath2)
+	_, _ = raw.Exec(`DROP TABLE targets_fts;`)
+	_ = raw.Close()
+	if _, _, derr := runCLI(t, "--home", home, "discover"); derr == nil || !strings.Contains(derr.Error(), "discover --rebuild") {
+		t.Fatalf("plain discover should refuse broken cache, got %v", derr)
+	}
+	if _, _, rerr := runCLI(t, "--home", home, "discover", "--rebuild"); rerr != nil {
+		t.Fatalf("discover --rebuild should recover broken cache: %v", rerr)
+	}
+
+	// 8. Legacy config exits with ExitUsage (2).
 	legacyCfg := filepath.Join(t.TempDir(), "memory.yaml")
 	_ = os.WriteFile(legacyCfg, []byte("write_roots: []\n"), 0o644)
 	_, _, lerr := runCLI(t, "--config", legacyCfg, "doctor")
@@ -136,7 +184,7 @@ func TestTwoConcurrentSubprocessDiscovers(t *testing.T) {
 		}
 	}
 	cfgPath := filepath.Join(home, "sidera.yaml")
-	cfgYAML := "home: " + home + "\ndatabase: " + dbPath + "\nroots:\n  - {id: kb, path: kb, default_role: knowledge}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
+	cfgYAML := "database: " + dbPath + "\nroots:\n  - {id: kb, path: kb, default_role: knowledge}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -175,8 +223,9 @@ func TestPublicLibraryAPI(t *testing.T) {
 
 	cfg := sidera.DefaultConfig()
 	cfg.Home = home
-	cfg.Database = ":memory:"
+	cfg.Database = filepath.Join(t.TempDir(), "public.db")
 	cfg.Roots = []sidera.RootConfig{{ID: "notes", Path: "notes", DefaultRole: "knowledge"}}
+	cfg.Backup.AutoScan = 0
 
 	idx, err := sidera.Open(context.Background(), cfg)
 	if err != nil {

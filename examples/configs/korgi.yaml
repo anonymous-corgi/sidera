@@ -1,7 +1,7 @@
 # Shared workspace configuration (v0.6.0).
 # Copy to <home>/sidera.yaml and run: sidera --home <home> discover
-home: /google/data/rw/teams/payments-platform/bender/korgi
-database: ~/.local/share/sidera/korgi.db
+# `home` is omitted so the file is portable across copies (defaults to the config directory).
+# `database` is omitted so each home gets its own local cache under ~/.local/share/sidera/.
 
 roots:
   - {id: llm-context, path: llm-context, default_role: skill, exclude: ["evolution/**"]}

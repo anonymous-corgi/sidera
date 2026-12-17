@@ -1,10 +1,15 @@
 # Minimal Sidera v0.6.0 configuration.
+# Copy to <home>/sidera.yaml.
+# `home` is optional and defaults to the directory containing this file.
+# `database` is optional and defaults to ~/.local/share/sidera/<home-slug>-<sha8>.db.
 # Relative root and backup paths resolve against `home`.
-home: ~/workspace/knowledge
-database: ~/.local/share/sidera/index.db
 
 roots:
-  - {id: docs, path: docs, default_role: knowledge}
+  - id: docs
+    path: docs
+    default_role: knowledge
+    role_rules:
+      - {glob: "runbooks/**", role: rule}
   - {id: skills, path: skills, default_role: skill, exclude: ["drafts/**"]}
 
 backup:

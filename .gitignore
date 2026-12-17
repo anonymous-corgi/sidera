@@ -12,7 +12,6 @@
 *.sqlite-shm
 
 # Local runtime config overrides
-memory.local.yaml
 .env
 
 # OS & editor files

@@ -20,12 +20,8 @@ type parityQuery struct {
 	Note  string `json:"note"`
 }
 
-func TestParity(t *testing.T) {
-	dir := os.Getenv("SIDERA_PARITY_DIR")
-	if dir == "" {
-		t.Skip("SIDERA_PARITY_DIR not set; skipping legacy golden parity test")
-	}
-
+func runParitySuite(t *testing.T, dir string, roots []config.RootConfig) {
+	t.Helper()
 	qRaw, err := os.ReadFile(filepath.Join(dir, "queries.json"))
 	if err != nil {
 		t.Fatalf("read queries.json: %v", err)
@@ -33,6 +29,9 @@ func TestParity(t *testing.T) {
 	var queries []parityQuery
 	if err := json.Unmarshal(qRaw, &queries); err != nil {
 		t.Fatalf("parse queries.json: %v", err)
+	}
+	if len(queries) == 0 {
+		t.Fatal("queries.json is empty")
 	}
 
 	gRaw, err := os.ReadFile(filepath.Join(dir, "golden.json"))
@@ -49,12 +48,8 @@ func TestParity(t *testing.T) {
 	cfg := config.Default()
 	cfg.Home = corpusDir
 	cfg.Database = filepath.Join(tmp, "parity.db")
-	cfg.Backup = config.BackupConfig{Dir: filepath.Join(tmp, "backup"), Keep: 0}
-	cfg.Roots = []config.RootConfig{
-		{ID: "llm-context", Path: "llm-context", DefaultRole: "skill", Exclude: []string{"evolution/**"}},
-		{ID: "korgi-workflow", Path: "chatski-setting", DefaultRole: "reference"},
-		{ID: "korgi-projects", Path: "memory/projects", DefaultRole: "reference"},
-	}
+	cfg.Backup = config.BackupConfig{Dir: filepath.Join(tmp, "backup"), Keep: 0, Disabled: true}
+	cfg.Roots = roots
 
 	ctx := context.Background()
 	idx, err := index.Open(ctx, cfg)
@@ -69,9 +64,21 @@ func TestParity(t *testing.T) {
 	}
 	t.Logf("discover: indexed=%d links=%d skipped=%d warnings=%v", res.IndexedCount, res.LinksIndexed, res.SkippedFiles, res.Warnings)
 
+	seenIDs := make(map[string]bool, len(queries))
 	mismatches := 0
 	for _, q := range queries {
-		want := golden[q.ID]
+		if q.ID == "" {
+			t.Fatalf("query %q has empty ID", q.Query)
+		}
+		if seenIDs[q.ID] {
+			t.Fatalf("duplicate query ID %q", q.ID)
+		}
+		seenIDs[q.ID] = true
+
+		want, ok := golden[q.ID]
+		if !ok {
+			t.Fatalf("missing golden entry for query %q (%q)", q.ID, q.Query)
+		}
 		if want == nil {
 			want = []string{}
 		}
@@ -96,4 +103,36 @@ func TestParity(t *testing.T) {
 		}
 	}
 	t.Logf("parity summary: %d/%d queries matched exactly", len(queries)-mismatches, len(queries))
+}
+
+func TestParity(t *testing.T) {
+	t.Run("synthetic", func(t *testing.T) {
+		dir, err := filepath.Abs(filepath.Join("..", "..", "testdata", "parity"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runParitySuite(t, dir, []config.RootConfig{
+			{ID: "skills", Path: "skills", DefaultRole: "skill"},
+			{
+				ID: "docs", Path: "docs", DefaultRole: "reference",
+				RoleRules: []config.RoleRuleConfig{
+					{Glob: "runbooks/**", Role: "rule"},
+					{Glob: "facts/**", Role: "knowledge", KnowledgeKind: "fact_sheet", Volatility: "stateful"},
+				},
+			},
+			{ID: "notes", Path: "notes", DefaultRole: "reference"},
+		})
+	})
+
+	t.Run("external", func(t *testing.T) {
+		dir := os.Getenv("SIDERA_PARITY_DIR")
+		if dir == "" {
+			t.Skip("SIDERA_PARITY_DIR not set; skipping external golden parity suite")
+		}
+		runParitySuite(t, dir, []config.RootConfig{
+			{ID: "llm-context", Path: "llm-context", DefaultRole: "skill", Exclude: []string{"evolution/**"}},
+			{ID: "korgi-workflow", Path: "chatski-setting", DefaultRole: "reference"},
+			{ID: "korgi-projects", Path: "memory/projects", DefaultRole: "reference"},
+		})
+	})
 }

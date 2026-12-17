@@ -81,7 +81,7 @@ func (idx *Index) Recall(ctx context.Context, req RecallRequest) (RecallResponse
 		}
 		return resp, nil
 	}
-	if err := idx.ensureRootsIndexedForRecall(ctx); err != nil {
+	if err := idx.ensureRootsIndexed(ctx); err != nil {
 		return resp, err
 	}
 	targets, err := idx.recallTargets(ctx, req, limit)

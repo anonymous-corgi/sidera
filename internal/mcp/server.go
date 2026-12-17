@@ -16,11 +16,14 @@ import (
 
 const serverInstructions = `Sidera is a local file index with plain-copy safety backups (5 tools): sidera_discover, sidera_recall, sidera_catalog, sidera_history, sidera_restore.`
 
+const defaultWarnInterval = 10 * time.Minute
+
 type Options struct {
-	Version   string
-	Commit    string
-	AutoScan  time.Duration
-	LogWriter io.Writer
+	Version      string
+	Commit       string
+	AutoScan     time.Duration
+	WarnInterval time.Duration
+	LogWriter    io.Writer
 }
 
 type HistoryRequest struct {
@@ -94,6 +97,26 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 		if logOut == nil {
 			logOut = os.Stderr
 		}
+		warnInterval := opts.WarnInterval
+		if warnInterval <= 0 {
+			warnInterval = defaultWarnInterval
+		}
+		lastLogged := make(map[string]time.Time)
+		logRateLimited := func(key, msg string) {
+			now := time.Now()
+			if prev, ok := lastLogged[key]; ok && now.Sub(prev) < warnInterval {
+				return
+			}
+			if len(lastLogged) >= 256 {
+				for k, ts := range lastLogged {
+					if now.Sub(ts) >= warnInterval {
+						delete(lastLogged, k)
+					}
+				}
+			}
+			lastLogged[key] = now
+			fmt.Fprintln(logOut, msg)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -104,8 +127,18 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 				case <-scanCtx.Done():
 					return
 				case <-ticker.C:
-					if _, err := idx.Discover(scanCtx, index.DiscoverOptions{}); err != nil && scanCtx.Err() == nil {
-						fmt.Fprintf(logOut, "sidera auto-scan error: %v\n", err)
+					res, err := idx.Discover(scanCtx, index.DiscoverOptions{})
+					if err != nil {
+						if scanCtx.Err() == nil {
+							logRateLimited("err:"+err.Error(), fmt.Sprintf("sidera auto-scan error: %v", err))
+						}
+						continue
+					}
+					if res.BackupFailures > 0 {
+						logRateLimited("backup_failures", fmt.Sprintf("sidera auto-scan warning: %d backup failure(s) (status=%s)", res.BackupFailures, res.Status))
+					}
+					for _, w := range res.Warnings {
+						logRateLimited("warn:"+w, fmt.Sprintf("sidera auto-scan warning: %s", w))
 					}
 				}
 			}

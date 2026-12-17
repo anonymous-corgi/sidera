@@ -39,12 +39,25 @@ func scanTarget(scanner interface{ Scan(dest ...any) error }) (Target, error) {
 	return t, nil
 }
 
-// Catalog serves read-only views over the local index: l0, index, roots, and targets.
+// Catalog serves views over the local index: l0, index, roots, and targets.
+// Bootstraps unindexed roots on first call just like Recall.
 func (idx *Index) Catalog(ctx context.Context, req CatalogRequest) (CatalogResponse, error) {
 	view := strings.ToLower(strings.TrimSpace(req.View))
+	hasChangedSince := strings.TrimSpace(req.ChangedSince) != ""
 	if view == "" {
-		view = "l0"
+		if hasChangedSince {
+			view = "targets"
+		} else {
+			view = "l0"
+		}
+	} else if hasChangedSince && view != "targets" {
+		return CatalogResponse{View: view}, fmt.Errorf("%w: --changed-since is only supported for view=targets (got view=%q)", ErrInvalidInput, view)
 	}
+
+	if err := idx.ensureRootsIndexed(ctx); err != nil {
+		return CatalogResponse{View: view}, err
+	}
+
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 50
@@ -64,8 +77,11 @@ func (idx *Index) Catalog(ctx context.Context, req CatalogRequest) (CatalogRespo
 		if err != nil {
 			return resp, err
 		}
-		targets, err := idx.listTargets(ctx, req.Scope, cutoff, limit)
+		targets, total, err := idx.listTargets(ctx, req.Scope, cutoff, limit)
 		resp.Targets = targets
+		resp.TargetsTotal = total
+		resp.TargetsTruncated = total > len(targets)
+		resp.Truncated = resp.TargetsTruncated
 		return resp, err
 	default:
 		return resp, fmt.Errorf("%w: unsupported catalog view %q (expected l0, index, roots, or targets)", ErrInvalidInput, view)
@@ -99,7 +115,7 @@ func extractFrontmatterDescription(rootAbs, rel string) string {
 	if err != nil {
 		return ""
 	}
-	data, err := readFileBounded(confined, maxIndexedFileBytes)
+	data, _, err := fsutil.ReadRegularFile(confined, maxIndexedFileBytes)
 	if err != nil {
 		return ""
 	}
@@ -188,9 +204,11 @@ func (idx *Index) catalogL0(ctx context.Context, req CatalogRequest, resp Catalo
 	if resp.Scopes, err = idx.aggregateScopes(ctx, req.Scope); err != nil {
 		return resp, err
 	}
-	if resp.Targets, err = idx.listTargets(ctx, req.Scope, "", 30); err != nil {
+	var total int
+	if resp.Targets, total, err = idx.listTargets(ctx, req.Scope, "", 30); err != nil {
 		return resp, err
 	}
+	resp.TargetsTotal = total
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = defaultL0MaxTokens
@@ -215,7 +233,7 @@ func (idx *Index) catalogL0(ctx context.Context, req CatalogRequest, resp Catalo
 
 func (idx *Index) listRoots(ctx context.Context) ([]Root, error) {
 	rows, err := idx.ro.QueryContext(ctx, `
-		SELECT r.root_id, r.abs_path, r.default_role, r.exclude_paths_json, r.status, r.created_at, r.updated_at,
+		SELECT r.root_id, r.abs_path, r.default_role, r.exclude_paths_json, r.role_rules_json, r.status, r.created_at, r.updated_at,
 		       COALESCE(cnt.c, 0)
 		FROM knowledge_roots r
 		LEFT JOIN (SELECT root_id, count(*) AS c FROM knowledge_targets WHERE status = 'active' GROUP BY root_id) cnt
@@ -229,11 +247,12 @@ func (idx *Index) listRoots(ctx context.Context) ([]Root, error) {
 	var out []Root
 	for rows.Next() {
 		var r Root
-		var exclJSON string
-		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.DefaultRole, &exclJSON, &r.Status, &r.CreatedAt, &r.UpdatedAt, &r.TargetCount); err != nil {
+		var exclJSON, rulesJSON string
+		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.DefaultRole, &exclJSON, &rulesJSON, &r.Status, &r.CreatedAt, &r.UpdatedAt, &r.TargetCount); err != nil {
 			return nil, err
 		}
 		r.Exclude = unmarshalStringSlice(exclJSON)
+		r.RoleRules = unmarshalRoleRules(rulesJSON)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -272,7 +291,7 @@ func (idx *Index) aggregateScopes(ctx context.Context, prefix string) ([]ScopeSu
 	return out, nil
 }
 
-func (idx *Index) listTargets(ctx context.Context, scopePrefix, changedSinceCutoff string, limit int) ([]Target, error) {
+func (idx *Index) listTargets(ctx context.Context, scopePrefix, changedSinceCutoff string, limit int) ([]Target, int, error) {
 	query := `SELECT ` + targetSelectCols + ` FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id = t.root_id WHERE t.status = 'active' AND r.status = 'active'`
 	var args []any
 	if changedSinceCutoff != "" {
@@ -283,21 +302,23 @@ func (idx *Index) listTargets(ctx context.Context, scopePrefix, changedSinceCuto
 	}
 	rows, err := idx.ro.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	var out []Target
+	total := 0
 	for rows.Next() {
 		t, err := scanTarget(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		if scopePrefixMatch(t.Scope, scopePrefix) {
+		if !scopePrefixMatch(t.Scope, scopePrefix) {
+			continue
+		}
+		total++
+		if len(out) < limit {
 			out = append(out, t)
-			if len(out) >= limit {
-				break
-			}
 		}
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }

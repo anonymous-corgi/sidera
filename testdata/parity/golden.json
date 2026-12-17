@@ -1,0 +1,105 @@
+{
+  "s01": [
+    "skills:deploy/SKILL.md",
+    "skills:cjk_ops/SKILL.md"
+  ],
+  "s02": [
+    "skills:deploy/SKILL.md"
+  ],
+  "s03": [
+    "docs:runbooks/oncall-policy.md",
+    "docs:notes/incident-escalation-note.md",
+    "docs:README.md"
+  ],
+  "s04": [
+    "docs:facts/cluster-topology.md",
+    "docs:specs/storage-design-v2.md",
+    "docs:README.md",
+    "notes:docs-ref.md",
+    "skills:deploy/SKILL.md"
+  ],
+  "s05": [
+    "docs:facts/override-role.md"
+  ],
+  "s06": [
+    "docs:specs/storage-design-v2.md",
+    "docs:README.md",
+    "docs:specs/storage-design-draft.md",
+    "docs:specs/storage-design-v1.md"
+  ],
+  "s07": [
+    "docs:specs/storage-design-v1.md",
+    "docs:specs/storage-design-v2.md",
+    "docs:README.md",
+    "docs:specs/storage-design-draft.md"
+  ],
+  "s08": [
+    "docs:specs/canonical-auth.md"
+  ],
+  "s09": [],
+  "s10": [
+    "docs:i18n/zh-search-guide.md"
+  ],
+  "s11": [
+    "skills:cjk_ops/SKILL.md"
+  ],
+  "s12": [
+    "skills:cjk_ops/SKILL.md"
+  ],
+  "s13": [
+    "notes:cjk-short.md"
+  ],
+  "s14": [
+    "skills:cjk_ops/SKILL.md",
+    "docs:i18n/zh-search-guide.md"
+  ],
+  "s15": [
+    "skills:cjk_ops/SKILL.md",
+    "skills:deploy/SKILL.md"
+  ],
+  "s16": [
+    "skills:cjk_ops/SKILL.md",
+    "skills:deploy/SKILL.md"
+  ],
+  "s17": [
+    "notes:docs-ref.md"
+  ],
+  "s18": [
+    "docs:i18n/zh-search-guide.md"
+  ],
+  "s19": [
+    "skills:cjk_ops/SKILL.md",
+    "skills:deploy/SKILL.md"
+  ],
+  "s20": [
+    "docs:specs/storage-design-v2.md",
+    "docs:README.md",
+    "docs:specs/storage-design-draft.md",
+    "docs:specs/storage-design-v1.md",
+    "docs:shared-name.md",
+    "notes:docs-ref.md",
+    "docs:specs/canonical-auth.md"
+  ],
+  "s21": [
+    "skills:deploy/SKILL.md",
+    "skills:cjk_ops/SKILL.md"
+  ],
+  "s22": [
+    "docs:shared-name.md",
+    "notes:shared-name.md"
+  ],
+  "s23": [
+    "docs:facts/cluster-topology.md",
+    "docs:specs/storage-design-v2.md",
+    "docs:README.md",
+    "notes:docs-ref.md",
+    "skills:deploy/SKILL.md"
+  ],
+  "s24": [
+    "docs:specs/storage-design-v2.md",
+    "docs:specs/storage-design-draft.md",
+    "docs:specs/storage-design-v1.md"
+  ],
+  "s25": [],
+  "s26": []
+}

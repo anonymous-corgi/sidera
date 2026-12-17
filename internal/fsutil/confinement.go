@@ -8,20 +8,28 @@ import (
 	"strings"
 )
 
-// CleanRelPath normalizes a slash-separated relative path without leading "./".
+// CleanRelPath normalizes a slash-separated relative path (trimming whitespace and leading "./").
 func CleanRelPath(p string) string {
-	s := filepath.ToSlash(strings.TrimSpace(p))
+	return CleanRelPathExact(strings.TrimSpace(p))
+}
+
+// CleanRelPathExact normalizes slashes and leading "./" WITHOUT trimming filename whitespace.
+func CleanRelPathExact(p string) string {
+	if p == "" {
+		return ""
+	}
+	s := filepath.ToSlash(p)
 	for strings.HasPrefix(s, "./") {
 		s = strings.TrimPrefix(s, "./")
 	}
 	return filepath.ToSlash(filepath.Clean(s))
 }
 
-// ExpandPath expands leading "~/" and preserves ":memory:".
+// ExpandPath expands leading "~/".
 func ExpandPath(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" || s == ":memory:" {
-		return s, nil
+	if s == "" {
+		return "", nil
 	}
 	if s == "~" || strings.HasPrefix(s, "~/") {
 		home, err := os.UserHomeDir()
@@ -83,8 +91,9 @@ func ResolveSymlinksEvenDangling(p string) string {
 }
 
 // ConfinedPath ensures relPath stays inside rootAbs after resolving symlinks.
+// Preserves exact filename whitespace in relPath.
 func ConfinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
-	if strings.TrimSpace(relPath) == "" || filepath.IsAbs(relPath) {
+	if relPath == "" || filepath.IsAbs(relPath) {
 		return "", fmt.Errorf("invalid rel_path %q", relPath)
 	}
 	cleaned := filepath.Clean(relPath)

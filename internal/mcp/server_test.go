@@ -1,11 +1,15 @@
 package mcpadapter_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +18,23 @@ import (
 	mcpadapter "github.com/anonymous-corgi/sidera/internal/mcp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func TestMCPToolsListAndAutoScan(t *testing.T) {
 	home := t.TempDir()
@@ -29,7 +50,7 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 	cfg.Home = home
 	cfg.Database = filepath.Join(t.TempDir(), "mcp.db")
 	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
-	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: config.Duration(time.Second)}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -93,6 +114,9 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 	if err := os.WriteFile(docPath, []byte("# Guide\nversion two beta\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(docPath, future, future)
+
 	deadline := time.Now().Add(4 * time.Second)
 	captured := false
 	for time.Now().Before(deadline) {
@@ -130,4 +154,113 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 	cancel()
 	_ = session.Close()
 	<-srvDone
+}
+
+func TestMCPAutoScanLogsRateLimitedBackupWarnings(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 0555")
+	}
+	home := t.TempDir()
+	docPath := filepath.Join(home, "kb", "guide.md")
+	_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
+	_ = os.WriteFile(docPath, []byte("# Guide\ncontent\n"), 0o644)
+
+	roBackup := filepath.Join(t.TempDir(), "ro-backup")
+	if err := os.MkdirAll(roBackup, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(roBackup, 0o755) }()
+
+	cfg := config.Default()
+	cfg.Home = home
+	cfg.Database = filepath.Join(t.TempDir(), "warn.db")
+	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+	cfg.Backup = config.BackupConfig{Dir: roBackup, Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	var logBuf syncBuffer
+	srvTransport, cliTransport := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
+			Version:      "0.6.0",
+			AutoScan:     120 * time.Millisecond,
+			WarnInterval: 5 * time.Second,
+			LogWriter:    &logBuf,
+		})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "warn-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cliTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// Wait across ~4 ticks so warning fires once and duplicates are rate-limited (Item 7/F8).
+	time.Sleep(550 * time.Millisecond)
+	cancel()
+	_ = session.Close()
+	<-srvDone
+
+	logs := logBuf.String()
+	count := strings.Count(logs, "backup failure(s)")
+	if count != 1 {
+		t.Fatalf("expected exactly 1 rate-limited backup failure log across multiple ticks, got %d:\n%s", count, logs)
+	}
+}
+
+func TestMCPStdioSubprocess(t *testing.T) {
+	home := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "stdio.db")
+	docPath := filepath.Join(home, "kb", "hello.md")
+	_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
+	_ = os.WriteFile(docPath, []byte("# Hello MCP\nstdio_smoke_probe_token\n"), 0o644)
+
+	cfgYAML := "database: " + dbPath + "\nroots:\n  - {id: kb, path: kb, default_role: knowledge}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
+	if err := os.WriteFile(filepath.Join(home, "sidera.yaml"), []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bin := filepath.Join(t.TempDir(), "sidera")
+	build := exec.Command("go", "build", "-o", bin, "../../cmd/sidera")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build sidera binary: %v\n%s", err, out)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, bin, "--home", home, "mcp")
+	client := mcp.NewClient(&mcp.Implementation{Name: "stdio-smoke", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatalf("connect stdio subprocess: %v", err)
+	}
+
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil || len(toolsRes.Tools) != 5 {
+		t.Fatalf("stdio ListTools: len=%d err=%v", len(toolsRes.Tools), err)
+	}
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_discover", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("stdio sidera_discover: %v", err)
+	}
+	recRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_recall", Arguments: map[string]any{"query": "stdio_smoke_probe_token"}})
+	if err != nil || recRes.IsError || len(recRes.Content) == 0 {
+		t.Fatalf("stdio sidera_recall failed: %+v err=%v", recRes, err)
+	}
+	if tc, ok := recRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, "kb:hello.md") {
+		t.Fatalf("stdio recall content unexpected: %+v", recRes.Content)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatalf("stdio session close: %v", err)
+	}
 }

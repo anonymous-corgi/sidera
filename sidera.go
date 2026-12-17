@@ -12,6 +12,7 @@ import (
 type (
 	Config          = config.Config
 	RootConfig      = config.RootConfig
+	RoleRuleConfig  = config.RoleRuleConfig
 	BackupConfig    = config.BackupConfig
 	Duration        = config.Duration
 	LoadOptions     = config.LoadOptions
@@ -36,7 +37,6 @@ type (
 var (
 	ErrNotFound      = index.ErrNotFound
 	ErrInvalidInput  = index.ErrInvalidInput
-	ErrConflict      = index.ErrConflict
 	ErrInvalidConfig = config.ErrInvalidConfig
 )
 
@@ -53,4 +53,9 @@ func LoadConfig(opts LoadOptions) (Config, error) {
 // Open initializes a local SQLite index and plain-copy backup facade from cfg.
 func Open(ctx context.Context, cfg Config) (*Index, error) {
 	return index.Open(ctx, cfg)
+}
+
+// OpenForRebuild opens an index allowing explicit drop-and-recreate of a corrupted Sidera cache.
+func OpenForRebuild(ctx context.Context, cfg Config) (*Index, error) {
+	return index.OpenForRebuild(ctx, cfg)
 }

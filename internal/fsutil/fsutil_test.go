@@ -1,11 +1,13 @@
 package fsutil_test
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,8 +17,8 @@ import (
 func TestAtomicWriteModes(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "sub", "file.txt")
-	if err := fsutil.AtomicWriteFileExactMode(p, []byte("v1"), 0o755); err != nil {
-		t.Fatal(err)
+	if warn, err := fsutil.AtomicWriteFileExactMode(p, []byte("v1"), 0o755); err != nil || warn != "" {
+		t.Fatalf("AtomicWriteFileExactMode: warn=%q err=%v", warn, err)
 	}
 	fi, err := os.Stat(p)
 	if err != nil {
@@ -34,12 +36,63 @@ func TestAtomicWriteModes(t *testing.T) {
 		t.Fatalf("AtomicWriteFile altered mode to %04o", fi.Mode().Perm())
 	}
 	// AtomicWriteFileExactMode overwrites mode explicitly.
-	if err := fsutil.AtomicWriteFileExactMode(p, []byte("v3"), 0o640); err != nil {
-		t.Fatal(err)
+	if warn, err := fsutil.AtomicWriteFileExactMode(p, []byte("v3"), 0o640); err != nil || warn != "" {
+		t.Fatalf("AtomicWriteFileExactMode 0640: warn=%q err=%v", warn, err)
 	}
 	fi, _ = os.Stat(p)
 	if fi.Mode().Perm() != 0o640 {
 		t.Fatalf("got mode %04o want 0640", fi.Mode().Perm())
+	}
+}
+
+func TestReadRegularFileRejectsFIFOAndSymlinkAndOversize(t *testing.T) {
+	dir := t.TempDir()
+	reg := filepath.Join(dir, "ok.txt")
+	if err := os.WriteFile(reg, []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, fi, err := fsutil.ReadRegularFile(reg, 64)
+	if err != nil || !bytes.Equal(got, []byte("hello world")) || !fi.Mode().IsRegular() {
+		t.Fatalf("ReadRegularFile regular failed: got=%q err=%v", got, err)
+	}
+	// Oversized file rejected.
+	if _, _, err := fsutil.ReadRegularFile(reg, 5); err == nil {
+		t.Fatal("expected oversize rejection")
+	}
+	// Symlink rejected.
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(reg, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fsutil.ReadRegularFile(link, 64); err == nil {
+		t.Fatal("expected symlink rejection")
+	}
+	// FIFO rejected without blocking.
+	fifo := filepath.Join(dir, "pipe.md")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, rerr := fsutil.ReadRegularFile(fifo, 64)
+		done <- rerr
+	}()
+	select {
+	case rerr := <-done:
+		if rerr == nil {
+			t.Fatal("expected FIFO rejection")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadRegularFile blocked on FIFO")
+	}
+}
+
+func TestCleanRelPathExactPreservesWhitespace(t *testing.T) {
+	if got := fsutil.CleanRelPathExact("docs/note .md"); got != "docs/note .md" {
+		t.Fatalf("got %q want %q", got, "docs/note .md")
+	}
+	if got := fsutil.CleanRelPathExact("./ notes/a.md "); got != " notes/a.md " {
+		t.Fatalf("got %q want %q", got, " notes/a.md ")
 	}
 }
 

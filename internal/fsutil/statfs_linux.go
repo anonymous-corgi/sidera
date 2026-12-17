@@ -1,5 +1,3 @@
-//go:build linux
-
 package fsutil
 
 import (
@@ -16,16 +14,7 @@ var networkFSMagics = map[uint64]string{
 	0x47504653: "gpfs", 0x0bd00bd0: "lustre", 0x65735543: "fusectl",
 }
 
-// CheckLocalDisk refuses to open SQLite WAL databases on network/FUSE filesystems.
-func CheckLocalDisk(dbPath string) error {
-	if isNet, fsName := IsNetworkFS(dbPath); isNet {
-		return fmt.Errorf("refusing to open SQLite WAL database %q on network/FUSE filesystem (%s); keep database on local disk", dbPath, fsName)
-	}
-	return nil
-}
-
-// IsNetworkFS reports whether path resides on a detected network/FUSE filesystem.
-func IsNetworkFS(path string) (bool, string) {
+func statfsFor(path string) (unix.Statfs_t, error) {
 	probe := ResolveSymlinksEvenDangling(path)
 	for {
 		if _, err := os.Stat(probe); err == nil {
@@ -41,7 +30,26 @@ func IsNetworkFS(path string) (bool, string) {
 		probe = real
 	}
 	var st unix.Statfs_t
-	if err := unix.Statfs(probe, &st); err != nil {
+	return st, unix.Statfs(probe, &st)
+}
+
+// CheckLocalDisk refuses to open SQLite WAL databases on network/FUSE filesystems
+// or when the filesystem type cannot be determined.
+func CheckLocalDisk(dbPath string) error {
+	st, err := statfsFor(dbPath)
+	if err != nil {
+		return fmt.Errorf("cannot verify local filesystem for database %q: %w", dbPath, err)
+	}
+	if fsName, isNet := networkFSMagics[uint64(st.Type)]; isNet {
+		return fmt.Errorf("refusing to open SQLite WAL database %q on network/FUSE filesystem (%s); keep database on local disk", dbPath, fsName)
+	}
+	return nil
+}
+
+// IsNetworkFS reports whether path resides on a detected network/FUSE filesystem.
+func IsNetworkFS(path string) (bool, string) {
+	st, err := statfsFor(path)
+	if err != nil {
 		return false, ""
 	}
 	name, ok := networkFSMagics[uint64(st.Type)]

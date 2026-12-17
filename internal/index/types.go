@@ -4,23 +4,24 @@ import (
 	"errors"
 
 	"github.com/anonymous-corgi/sidera/internal/backup"
+	"github.com/anonymous-corgi/sidera/internal/config"
 )
 
 var (
 	ErrNotFound     = errors.New("not found")
 	ErrInvalidInput = errors.New("invalid input")
-	ErrConflict     = errors.New("conflict")
 )
 
 type Root struct {
-	RootID      string   `json:"root_id"`
-	AbsPath     string   `json:"abs_path"`
-	DefaultRole string   `json:"default_role"`
-	Exclude     []string `json:"exclude,omitempty"`
-	Status      string   `json:"status"`
-	TargetCount int      `json:"target_count,omitempty"`
-	CreatedAt   string   `json:"created_at,omitempty"`
-	UpdatedAt   string   `json:"updated_at,omitempty"`
+	RootID      string                  `json:"root_id"`
+	AbsPath     string                  `json:"abs_path"`
+	DefaultRole string                  `json:"default_role"`
+	Exclude     []string                `json:"exclude,omitempty"`
+	RoleRules   []config.RoleRuleConfig `json:"role_rules,omitempty"`
+	Status      string                  `json:"status"`
+	TargetCount int                     `json:"target_count,omitempty"`
+	CreatedAt   string                  `json:"created_at,omitempty"`
+	UpdatedAt   string                  `json:"updated_at,omitempty"`
 }
 
 type ScoreBreakdown struct {
@@ -88,7 +89,7 @@ type IndexEntry struct {
 
 type DiscoverOptions struct {
 	Rebuild  bool `json:"rebuild,omitempty" jsonschema:"Drop and rebuild the local SQLite index from scratch"`
-	MaxDepth int  `json:"max_depth,omitempty" jsonschema:"Maximum directory depth to crawl (default 5)"`
+	MaxDepth int  `json:"max_depth,omitempty" jsonschema:"Maximum directory depth to crawl for indexing (default 5)"`
 }
 
 type DiscoverResult struct {
@@ -98,6 +99,7 @@ type DiscoverResult struct {
 	RemovedCount    int      `json:"removed_count,omitempty"`
 	LinksIndexed    int      `json:"links_indexed"`
 	BackupsCaptured int      `json:"backups_captured,omitempty"`
+	BackupFailures  int      `json:"backup_failures,omitempty"`
 	SkippedFiles    int      `json:"skipped_files,omitempty"`
 	SkippedRoots    []string `json:"skipped_roots,omitempty"`
 	Warnings        []string `json:"warnings,omitempty"`
@@ -122,7 +124,7 @@ type RecallResponse struct {
 }
 
 type CatalogRequest struct {
-	View         string `json:"view,omitempty" jsonschema:"View mode: l0 (default), index, roots, or targets"`
+	View         string `json:"view,omitempty" jsonschema:"View mode: l0 (default), index, roots, or targets (implied when changed_since is set)"`
 	Scope        string `json:"scope,omitempty" jsonschema:"Optional scope prefix filter"`
 	MaxTokens    int    `json:"max_tokens,omitempty" jsonschema:"Approximate token budget for view=l0 or view=index"`
 	ChangedSince string `json:"changed_since,omitempty" jsonschema:"For view=targets: filter targets changed within duration (e.g. 24h, 7d) or since RFC3339 timestamp"`
@@ -149,18 +151,19 @@ type HistoryResponse struct {
 }
 
 type DoctorResult struct {
-	Home          string   `json:"home"`
-	ConfigPath    string   `json:"config_path,omitempty"`
-	DatabasePath  string   `json:"database_path"`
-	BackupDir     string   `json:"backup_dir"`
-	SQLiteVersion string   `json:"sqlite_version"`
-	SchemaVersion int      `json:"schema_version"`
-	JournalMode   string   `json:"journal_mode"`
-	FTS5Ready     bool     `json:"fts5_ready"`
-	TrigramReady  bool     `json:"trigram_ready"`
-	LocalDiskOK   bool     `json:"local_disk_ok"`
-	IntegrityOK   bool     `json:"integrity_ok"`
-	TargetCount   int      `json:"target_count"`
-	RootCount     int      `json:"root_count"`
-	Warnings      []string `json:"warnings,omitempty"`
+	Home           string   `json:"home"`
+	ConfigPath     string   `json:"config_path,omitempty"`
+	DatabasePath   string   `json:"database_path"`
+	BackupDir      string   `json:"backup_dir"`
+	BackupWritable bool     `json:"backup_writable"`
+	SQLiteVersion  string   `json:"sqlite_version"`
+	SchemaVersion  int      `json:"schema_version"`
+	JournalMode    string   `json:"journal_mode"`
+	FTS5Ready      bool     `json:"fts5_ready"`
+	TrigramReady   bool     `json:"trigram_ready"`
+	LocalDiskOK    bool     `json:"local_disk_ok"`
+	IntegrityOK    bool     `json:"integrity_ok"`
+	TargetCount    int      `json:"target_count"`
+	RootCount      int      `json:"root_count"`
+	Warnings       []string `json:"warnings,omitempty"`
 }

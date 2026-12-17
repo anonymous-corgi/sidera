@@ -15,7 +15,6 @@ const (
 	ExitInternal = 1
 	ExitUsage    = 2
 	ExitNotFound = 3
-	ExitConflict = 5
 )
 
 func ExitCodeForError(err error) int {
@@ -24,8 +23,6 @@ func ExitCodeForError(err error) int {
 		return ExitOK
 	case errors.Is(err, index.ErrNotFound), errors.Is(err, backup.ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		return ExitNotFound
-	case errors.Is(err, index.ErrConflict):
-		return ExitConflict
 	case errors.Is(err, config.ErrInvalidConfig), errors.Is(err, index.ErrInvalidInput), errors.Is(err, backup.ErrInvalidInput):
 		return ExitUsage
 	}

@@ -1,8 +1,12 @@
 package index
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/backup"
@@ -21,12 +24,13 @@ import (
 )
 
 const (
-	schemaVersion      = 600
+	sideraAppID        = 0x53445241 // "SDRA"
+	schemaVersion      = 601
 	defaultRecallLimit = 8
 	defaultL0MaxTokens = 500
+	metaHomeKey        = "home"
+	metaLinksKey       = "links_computed"
 )
-
-var memDBSeq atomic.Int64
 
 const ftsCols = `title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role`
 
@@ -50,6 +54,7 @@ CREATE TABLE IF NOT EXISTS sidera_meta (key TEXT PRIMARY KEY, value TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS knowledge_roots (
     root_id TEXT PRIMARY KEY, abs_path TEXT NOT NULL UNIQUE,
     default_role TEXT NOT NULL DEFAULT 'reference', exclude_paths_json TEXT NOT NULL DEFAULT '[]',
+    role_rules_json TEXT NOT NULL DEFAULT '[]', config_hash TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS knowledge_targets (
@@ -63,6 +68,7 @@ CREATE TABLE IF NOT EXISTS knowledge_targets (
     canonical_status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT NOT NULL DEFAULT '',
     authority_weight REAL NOT NULL DEFAULT 1.0, verified_at TEXT NOT NULL DEFAULT '',
     content_hash TEXT NOT NULL, content_changed_at TEXT NOT NULL DEFAULT '',
+    file_mtime_ns INTEGER NOT NULL DEFAULT 0, file_size INTEGER NOT NULL DEFAULT 0,
     inlink_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active',
     last_indexed_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (root_id, rel_path)
 );
@@ -87,59 +93,70 @@ DROP TABLE IF EXISTS knowledge_roots; DROP TABLE IF EXISTS sidera_meta;`
 
 // Index is Sidera v0.6.0's local SQLite file index and backup facade.
 type Index struct {
-	cfg     config.Config
-	dbPath  string
-	isMem   bool
-	rw, ro  *sql.DB
-	backups *backup.Store
-	clockMu sync.RWMutex
-	clockFn func() time.Time
+	cfg       config.Config
+	canonHome string
+	dbPath    string
+	rw, ro    *sql.DB
+	backups   *backup.Store
+	clockMu   sync.RWMutex
+	clockFn   func() time.Time
 }
 
-// Open normalizes/validates cfg, enforces local-disk DB placement, opens or
-// rebuilds the SQLite index cache, and syncs configured roots.
+// Open opens or safely upgrades an owned Sidera v0.6+ cache database.
+// Foreign files, unrelated SQLite DBs, home mismatches, and corrupt/transient errors
+// are refused without deleting any file.
 func Open(ctx context.Context, cfg config.Config) (*Index, error) {
+	return openIndex(ctx, cfg, false)
+}
+
+// OpenForRebuild opens the database allowing explicit drop-and-recreate of a
+// corrupted Sidera cache (still refusing foreign files or another home's cache).
+func OpenForRebuild(ctx context.Context, cfg config.Config) (*Index, error) {
+	return openIndex(ctx, cfg, true)
+}
+
+func openIndex(ctx context.Context, cfg config.Config, allowCorruptRebuild bool) (*Index, error) {
 	if err := cfg.Normalize(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	isMem, dbPath, dsnBase := cfg.Database == ":memory:", cfg.Database, ""
-	if isMem {
-		dsnBase = fmt.Sprintf("file:sidera_mem_%d?mode=memory&cache=shared", memDBSeq.Add(1))
-	} else {
-		var err error
-		dbPath, err = fsutil.ResolveRootPath(dbPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolve db path: %w", err)
-		}
-		if fi, serr := os.Stat(dbPath); serr == nil && fi.IsDir() {
-			return nil, fmt.Errorf("%w: database path %q is a directory", ErrInvalidInput, dbPath)
-		}
-		if err := fsutil.CheckLocalDisk(dbPath); err != nil {
-			return nil, err
-		}
-		if err := fsutil.EnsureDir(filepath.Dir(dbPath), 0o755); err != nil {
-			return nil, fmt.Errorf("create db dir: %w", err)
-		}
-		unlock, err := fsutil.AcquireFileLock(ctx, dbPath+".lock")
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = unlock() }()
+	canonHome := filepath.Clean(cfg.Home)
+	if rp, err := fsutil.ResolveRootPath(cfg.Home); err == nil && rp != "" {
+		canonHome = rp
 	}
-	rw, err := openAndEnsureSchema(ctx, dbPath, dsnBase, isMem)
+
+	dbPath, err := fsutil.ResolveRootPath(cfg.Database)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	if fi, serr := os.Stat(dbPath); serr == nil && fi.IsDir() {
+		return nil, fmt.Errorf("%w: database path %q is a directory", ErrInvalidInput, dbPath)
+	}
+	if err := fsutil.CheckLocalDisk(dbPath); err != nil {
+		return nil, err
+	}
+	if err := fsutil.EnsureDir(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create db dir: %w", err)
+	}
+	unlock, err := fsutil.AcquireFileLock(ctx, dbPath+".lock")
 	if err != nil {
 		return nil, err
 	}
-	ro, err := openPool(ctx, buildDSN(dbPath, dsnBase, isMem, true), 4, 2)
+	defer func() { _ = unlock() }()
+
+	rw, err := openAndEnsureSchema(ctx, dbPath, canonHome, allowCorruptRebuild)
+	if err != nil {
+		return nil, err
+	}
+	ro, err := openPool(ctx, buildDSN(dbPath, true), 4, 2)
 	if err != nil {
 		_ = rw.Close()
 		return nil, fmt.Errorf("open ro sqlite: %w", err)
 	}
 	idx := &Index{
-		cfg: cfg, dbPath: dbPath, isMem: isMem, rw: rw, ro: ro,
+		cfg: cfg, canonHome: canonHome, dbPath: dbPath, rw: rw, ro: ro,
 		backups: &backup.Store{Dir: cfg.Backup.Dir, Keep: cfg.Backup.Keep, MaxFileBytes: cfg.Backup.MaxFileBytes},
 	}
 	if err := idx.syncConfigRoots(ctx); err != nil {
@@ -149,12 +166,10 @@ func Open(ctx context.Context, cfg config.Config) (*Index, error) {
 	return idx, nil
 }
 
-func buildDSN(dbPath, memBase string, isMem, readOnly bool) string {
+func buildDSN(dbPath string, readOnly bool) string {
 	q := url.Values{}
 	if readOnly {
-		if !isMem {
-			q.Add("mode", "ro")
-		}
+		q.Add("mode", "ro")
 		q.Add("_pragma", "busy_timeout(10000)")
 		q.Add("_pragma", "query_only(ON)")
 	} else {
@@ -162,9 +177,6 @@ func buildDSN(dbPath, memBase string, isMem, readOnly bool) string {
 		q.Add("_pragma", "busy_timeout(15000)")
 		q.Add("_pragma", "foreign_keys(ON)")
 		q.Add("_pragma", "synchronous(NORMAL)")
-	}
-	if isMem {
-		return memBase + "&" + q.Encode()
 	}
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath), RawQuery: q.Encode()}).String()
 }
@@ -183,58 +195,155 @@ func openPool(ctx context.Context, dsn string, maxOpen, maxIdle int) (*sql.DB, e
 	return db, nil
 }
 
-func isHealthySchema(ctx context.Context, rw *sql.DB) bool {
-	var uv, cnt int
-	var qc string
-	return rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv) == nil && uv == schemaVersion &&
-		rw.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc) == nil && qc == "ok" &&
-		rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sidera_meta','knowledge_roots','knowledge_targets','knowledge_links','targets_fts','targets_fts_trigram')`).Scan(&cnt) == nil && cnt == 6
+func enforceWAL(ctx context.Context, rw *sql.DB) error {
+	var jm string
+	if err := rw.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&jm); err != nil {
+		return fmt.Errorf("enable WAL: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(jm), "wal") {
+		return fmt.Errorf("failed to enable WAL mode (SQLite returned %q)", jm)
+	}
+	return nil
 }
 
-func initFreshSchema(ctx context.Context, rw *sql.DB, isMem bool) error {
-	if !isMem {
-		var jm string
-		if err := rw.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&jm); err != nil {
-			return fmt.Errorf("enable WAL: %w", err)
-		}
+func initFreshSchema(ctx context.Context, rw *sql.DB, canonHome string) error {
+	if _, err := rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA application_id = %d`, sideraAppID)); err != nil {
+		return fmt.Errorf("set application_id: %w", err)
 	}
-	if _, err := rw.ExecContext(ctx, buildSchemaSQL()); err != nil {
+	if _, err := rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+		return fmt.Errorf("set user_version: %w", err)
+	}
+	if err := enforceWAL(ctx, rw); err != nil {
+		return err
+	}
+	tx, err := rw.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, buildSchemaSQL()); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
-	_, err := rw.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
-	return err
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sidera_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, metaHomeKey, canonHome); err != nil {
+		return fmt.Errorf("record home in meta: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, _ = rw.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return nil
 }
 
-func openAndEnsureSchema(ctx context.Context, dbPath, memBase string, isMem bool) (*sql.DB, error) {
-	rwDSN := buildDSN(dbPath, memBase, isMem, false)
-	if !isMem {
-		_, statErr := os.Stat(dbPath)
-		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return nil, fmt.Errorf("stat db %q: %w", dbPath, statErr)
-		}
-		if statErr == nil {
-			if rw, err := openPool(ctx, rwDSN, 1, 1); err == nil && isHealthySchema(ctx, rw) {
-				var jm string
-				if rw.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&jm) == nil && !strings.EqualFold(jm, "wal") {
-					_ = rw.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&jm)
-				}
-				return rw, nil
-			} else if rw != nil {
-				_ = rw.Close()
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			for _, suf := range []string{"", "-wal", "-shm"} {
-				_ = os.Remove(dbPath + suf)
-			}
-		}
+func hasSideraSQLiteHeader(dbPath string) bool {
+	f, err := os.Open(dbPath)
+	if err != nil {
+		return false
 	}
+	defer f.Close()
+	var hdr [100]byte
+	if n, err := f.Read(hdr[:]); err != nil || n < 72 {
+		return false
+	}
+	if !bytes.Equal(hdr[:16], []byte("SQLite format 3\x00")) {
+		return false
+	}
+	return binary.BigEndian.Uint32(hdr[68:72]) == sideraAppID
+}
+
+func removeDBFiles(dbPath string) {
+	for _, suf := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(dbPath + suf)
+	}
+}
+
+func openAndEnsureSchema(ctx context.Context, dbPath, canonHome string, allowCorruptRebuild bool) (*sql.DB, error) {
+	rwDSN := buildDSN(dbPath, false)
+	_, statErr := os.Stat(dbPath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat db %q: %w", dbPath, statErr)
+	}
+
+	if statErr == nil {
+		rw, err := openPool(ctx, rwDSN, 1, 1)
+		if err != nil {
+			if allowCorruptRebuild && hasSideraSQLiteHeader(dbPath) {
+				removeDBFiles(dbPath)
+				return createFreshDB(ctx, rwDSN, canonHome)
+			}
+			return nil, fmt.Errorf("database %q is not a readable sidera cache (%v); move it aside or run 'sidera discover --rebuild' if it is a corrupted sidera cache", dbPath, err)
+		}
+
+		var appID, uv int
+		if err := rw.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&appID); err != nil {
+			_ = rw.Close()
+			if allowCorruptRebuild && hasSideraSQLiteHeader(dbPath) {
+				removeDBFiles(dbPath)
+				return createFreshDB(ctx, rwDSN, canonHome)
+			}
+			return nil, fmt.Errorf("inspect database %q (%v); run 'sidera discover --rebuild' if it is a corrupted sidera cache", dbPath, err)
+		}
+		_ = rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv)
+
+		if appID != sideraAppID {
+			var legacyMeta int
+			_ = rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sidera_meta'`).Scan(&legacyMeta)
+			_ = rw.Close()
+			if appID == 0 && legacyMeta == 1 && uv > 0 && uv < 600 {
+				return nil, fmt.Errorf("database %q appears to be a legacy v0.5 sidera database (user_version=%d); v0.6.0 does not migrate v0.5 data — move it aside or configure a new database path (see %s)", dbPath, uv, config.MigrationDocHintPath)
+			}
+			return nil, fmt.Errorf("refusing to touch non-sidera database %q (application_id=0x%08x, user_version=%d); configure a dedicated sidera cache path", dbPath, uint32(appID), uv)
+		}
+
+		// Positively identified as a Sidera v0.6+ cache: check home ownership first.
+		var recordedHome string
+		if rw.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaHomeKey).Scan(&recordedHome) == nil && recordedHome != "" && recordedHome != canonHome {
+			_ = rw.Close()
+			return nil, fmt.Errorf("database %q belongs to sidera home %q, not %q; configure distinct database paths per home", dbPath, recordedHome, canonHome)
+		}
+
+		// Schema version mismatch on a positively owned Sidera cache -> drop and rebuild.
+		if uv != schemaVersion {
+			_ = rw.Close()
+			removeDBFiles(dbPath)
+			return createFreshDB(ctx, rwDSN, canonHome)
+		}
+
+		// Check integrity & required tables.
+		var qc string
+		var tblCnt int
+		qcErr := rw.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc)
+		tblErr := rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sidera_meta','knowledge_roots','knowledge_targets','knowledge_links','targets_fts','targets_fts_trigram')`).Scan(&tblCnt)
+		if qcErr != nil || qc != "ok" || tblErr != nil || tblCnt != 6 {
+			_ = rw.Close()
+			if allowCorruptRebuild {
+				removeDBFiles(dbPath)
+				return createFreshDB(ctx, rwDSN, canonHome)
+			}
+			return nil, fmt.Errorf("sidera cache %q failed integrity check (quick_check=%q, tables=%d); run 'sidera discover --rebuild' to recreate it", dbPath, qc, tblCnt)
+		}
+
+		var curJM string
+		if rw.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&curJM) != nil || !strings.EqualFold(strings.TrimSpace(curJM), "wal") {
+			if err := enforceWAL(ctx, rw); err != nil {
+				_ = rw.Close()
+				return nil, err
+			}
+		}
+		if recordedHome == "" {
+			_, _ = rw.ExecContext(ctx, `INSERT INTO sidera_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, metaHomeKey, canonHome)
+		}
+		return rw, nil
+	}
+
+	return createFreshDB(ctx, rwDSN, canonHome)
+}
+
+func createFreshDB(ctx context.Context, rwDSN, canonHome string) (*sql.DB, error) {
 	rw, err := openPool(ctx, rwDSN, 1, 1)
 	if err != nil {
-		return nil, fmt.Errorf("open rw sqlite: %w", err)
+		return nil, fmt.Errorf("open fresh sqlite: %w", err)
 	}
-	if err := initFreshSchema(ctx, rw, isMem); err != nil {
+	if err := initFreshSchema(ctx, rw, canonHome); err != nil {
 		_ = rw.Close()
 		return nil, err
 	}
@@ -275,10 +384,17 @@ func (idx *Index) now() time.Time {
 }
 
 func (idx *Index) acquireDBLock(ctx context.Context) (func() error, error) {
-	if idx.isMem {
-		return func() error { return nil }, nil
-	}
 	return fsutil.AcquireFileLock(ctx, idx.dbPath+".lock")
+}
+
+func rootConfigHash(r config.RootConfig) string {
+	b, _ := json.Marshal(struct {
+		Role    string                  `json:"role"`
+		Exclude []string                `json:"exclude"`
+		Rules   []config.RoleRuleConfig `json:"rules"`
+	}{r.DefaultRole, cleanExcludeList(r.Exclude), r.RoleRules})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
 }
 
 func (idx *Index) syncConfigRoots(ctx context.Context) error {
@@ -287,41 +403,56 @@ func (idx *Index) syncConfigRoots(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	nowStr, configured := idx.nowRFC3339(), make(map[string]bool, len(idx.cfg.Roots))
+
+	type desiredRoot struct {
+		cfg     config.RootConfig
+		absPath string
+		cfgHash string
+	}
+	desired := make(map[string]desiredRoot, len(idx.cfg.Roots))
+	desiredList := make([]desiredRoot, 0, len(idx.cfg.Roots))
 	for _, r := range idx.cfg.Roots {
-		absPath, err := fsutil.ResolveRootPath(r.Path)
-		if err != nil {
+		absPath, rerr := fsutil.ResolveRootPath(r.Path)
+		if rerr != nil {
 			absPath = filepath.Clean(r.Path)
 		}
-		configured[r.ID] = true
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO knowledge_roots (root_id, abs_path, default_role, exclude_paths_json, status, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 'active', ?, ?)
-			ON CONFLICT(root_id) DO UPDATE SET
-				abs_path=excluded.abs_path, default_role=excluded.default_role,
-				exclude_paths_json=excluded.exclude_paths_json, status='active', updated_at=excluded.updated_at`,
-			r.ID, absPath, r.DefaultRole, marshalJSONString(cleanExcludeList(r.Exclude), "[]"), nowStr, nowStr,
-		); err != nil {
-			return fmt.Errorf("upsert root %q: %w", r.ID, err)
-		}
+		dr := desiredRoot{cfg: r, absPath: absPath, cfgHash: rootConfigHash(r)}
+		desired[r.ID] = dr
+		desiredList = append(desiredList, dr)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT root_id FROM knowledge_roots`)
+
+	// Read existing roots; delete stale OR path-changed roots FIRST so renames and
+	// path swaps never hit UNIQUE(abs_path).
+	rows, err := tx.QueryContext(ctx, `SELECT root_id, abs_path, config_hash FROM knowledge_roots`)
 	if err != nil {
 		return err
 	}
-	var stale []string
+	type existingRoot struct{ id, absPath, cfgHash string }
+	var existing []existingRoot
 	for rows.Next() {
-		var rid string
-		if rows.Scan(&rid) == nil && !configured[rid] {
-			stale = append(stale, rid)
+		var er existingRoot
+		if rows.Scan(&er.id, &er.absPath, &er.cfgHash) == nil {
+			existing = append(existing, er)
 		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, rid := range stale {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links WHERE src_key LIKE ? OR dst_key LIKE ?`, rid+":%", rid+":%"); err != nil {
+
+	existingHash := make(map[string]string, len(existing))
+	var toDelete []string
+	for _, er := range existing {
+		dr, ok := desired[er.id]
+		if !ok || er.absPath != dr.absPath {
+			toDelete = append(toDelete, er.id)
+		} else {
+			existingHash[er.id] = er.cfgHash
+		}
+	}
+	for _, rid := range toDelete {
+		likePfx := escapeSQLLike(rid) + ":%"
+		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links WHERE src_key LIKE ? ESCAPE '\' OR dst_key LIKE ? ESCAPE '\'`, likePfx, likePfx); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_roots WHERE root_id = ?`, rid); err != nil {
@@ -329,6 +460,33 @@ func (idx *Index) syncConfigRoots(ctx context.Context) error {
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rid); err != nil {
 			return err
+		}
+	}
+
+	nowStr := idx.nowRFC3339()
+	for _, dr := range desiredList {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO knowledge_roots (root_id, abs_path, default_role, exclude_paths_json, role_rules_json, config_hash, status, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+			ON CONFLICT(root_id) DO UPDATE SET
+				abs_path=excluded.abs_path, default_role=excluded.default_role,
+				exclude_paths_json=excluded.exclude_paths_json, role_rules_json=excluded.role_rules_json,
+				config_hash=excluded.config_hash, status='active', updated_at=excluded.updated_at`,
+			dr.cfg.ID, dr.absPath, dr.cfg.DefaultRole,
+			marshalJSONString(cleanExcludeList(dr.cfg.Exclude), "[]"),
+			marshalJSONString(dr.cfg.RoleRules, "[]"),
+			dr.cfgHash, nowStr, nowStr,
+		); err != nil {
+			return fmt.Errorf("upsert root %q: %w", dr.cfg.ID, err)
+		}
+		// Invalidate mtime fast-path for this root if its role/exclude/role_rules changed.
+		if prevH, existed := existingHash[dr.cfg.ID]; existed && prevH != dr.cfgHash {
+			if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET file_mtime_ns = 0 WHERE root_id = ?`, dr.cfg.ID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, metaLinksKey); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -346,12 +504,19 @@ func (idx *Index) Doctor(ctx context.Context) (DoctorResult, error) {
 	res.FTS5Ready = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='targets_fts'`).Scan(&fts) == nil && fts == 1
 	res.TrigramReady = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='targets_fts_trigram'`).Scan(&tri) == nil && tri == 1
 	res.IntegrityOK = idx.ro.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc) == nil && qc == "ok"
-	if !idx.isMem {
-		isNet, _ := fsutil.IsNetworkFS(idx.dbPath)
-		res.LocalDiskOK = !isNet
-	}
+	isNet, _ := fsutil.IsNetworkFS(idx.dbPath)
+	res.LocalDiskOK = !isNet
 	_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_roots WHERE status='active'`).Scan(&res.RootCount)
 	_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id=t.root_id WHERE t.status='active' AND r.status='active'`).Scan(&res.TargetCount)
+
+	if idx.cfg.Backup.Keep > 0 && idx.backups != nil {
+		if err := idx.backups.CheckWritable(); err != nil {
+			res.BackupWritable = false
+			res.Warnings = append(res.Warnings, fmt.Sprintf("backup dir (%s) not writable: %v", idx.cfg.Backup.Dir, err))
+		} else {
+			res.BackupWritable = true
+		}
+	}
 	checkDir := func(label, p string) {
 		if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("%s (%s) is missing or not a directory", label, p))
@@ -377,6 +542,17 @@ func unmarshalStringSlice(raw string) []string {
 		return nil
 	}
 	var out []string
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func unmarshalRoleRules(raw string) []config.RoleRuleConfig {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []config.RoleRuleConfig
 	if json.Unmarshal([]byte(raw), &out) != nil {
 		return nil
 	}

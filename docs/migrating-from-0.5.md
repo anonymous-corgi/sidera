@@ -2,7 +2,7 @@
 
 Sidera v0.6.0 is a clean-break rewrite from a multi-subsystem guardian/proposal/memory server into a **simple local file index with plain-copy backups**.
 
-All file indexing, frontmatter parsing, dual FTS5 (`unicode61` + `trigram`), CJK search, link/inlink graph, version families, skill sub-asset grouping, ranking, and catalog (`l0`, `index`, `roots`, `targets`) capabilities are preserved with golden parity.
+All file indexing, frontmatter parsing, per-root `role_rules`, dual FTS5 (`unicode61` + `trigram`), CJK search, link/inlink graph, version families, skill sub-asset grouping, ranking, and catalog (`l0`, `index`, `roots`, `targets`) capabilities are preserved with golden parity.
 
 ## What Was Removed
 
@@ -13,7 +13,7 @@ All file indexing, frontmatter parsing, dual FTS5 (`unicode61` + `trigram`), CJK
 
 ## Config Changes (`memory.yaml` -> `<home>/sidera.yaml`)
 
-Legacy v0.5 keys (`write_roots`, `scan_roots`, `proposal_store`, `governance`, `lifecycle`, `curation`, `external_sources`) are rejected on load.
+Legacy v0.5 keys (`write_roots`, `scan_roots`, `proposal_store`, `governance`, `lifecycle`, `curation`, `external_sources`, `version`, `server`, `search`, and mapping-typed `database:`) are rejected on load.
 
 ### Before (v0.5 `memory.yaml`)
 
@@ -36,24 +36,34 @@ scan_roots:
     path: /path/to/korgi/chatski-setting
     access_mode: scan_only
     default_role: reference
+    role_rules:
+      - glob: "runbooks/**"
+        role: rule
 ```
 
 ### After (v0.6 `<home>/sidera.yaml`)
 
 ```yaml
-home: /path/to/korgi
-database: ~/.local/share/sidera/korgi.db
+# `home` is optional — omit it to default to the directory containing sidera.yaml.
+# `database` is optional — omit it to default to ~/.local/share/sidera/<home-slug>-<sha8>.db.
 roots:
   - {id: llm-context, path: llm-context, default_role: skill, exclude: ["evolution/**"]}
-  - {id: korgi-workflow, path: chatski-setting, default_role: reference}
+  - id: korgi-workflow
+    path: chatski-setting
+    default_role: reference
+    role_rules:
+      - {glob: "runbooks/**", role: rule}
 backup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 5m}
 ```
 
 Key differences:
-- Top-level `home` replaces repeated absolute prefixes; relative `roots[].path`, `backup.dir`, and `database` resolve against `home`.
-- `write_roots` + `scan_roots` merge into a single `roots` list (`id`, `path`, `default_role`, `exclude`).
-- `database` is a plain string path (still enforced on local disk).
-- Config lookup order: `--config` / `SIDERA_CONFIG`, otherwise `<home>/sidera.yaml` where `<home>` comes from `--home` / `SIDERA_HOME` / default home.
+- Top-level `home` is optional; relative `roots[].path`, `backup.dir`, and `database` resolve against `home`.
+- `write_roots` + `scan_roots` merge into a single `roots` list (`id`, `path`, `default_role`, `exclude`, `role_rules`). Per-root `role_rules` (`glob`, `role`, `volatility`, `knowledge_kind`) is preserved unchanged.
+- `database` is a plain string path (optional; defaults to `~/.local/share/sidera/<home-slug>-<sha8>.db`, enforced on local disk).
+- Precedence:
+  - Config file: `--config` > `<--home>/sidera.yaml` > `SIDERA_CONFIG` > `<SIDERA_HOME>/sidera.yaml` > `<DefaultHome>/sidera.yaml`
+  - Home directory: `--home` > `SIDERA_HOME` > `home:` in YAML > directory containing `sidera.yaml` (or default home)
+  - Database path: `SIDERA_DB` > `database:` in YAML > `~/.local/share/sidera/<home-slug>-<sha8>.db`
 
 ## CLI & MCP Migration
 
@@ -62,12 +72,19 @@ Key differences:
 | `sidera -c memory.yaml mcp --actor worker-1` | `sidera --home <home> mcp` |
 | `sidera discover --presaturate` | `sidera discover` |
 | `sidera recall --include targets "q"` | `sidera recall "q"` (add `--json` for JSON) |
-| `sidera catalog --view index` | `sidera catalog --view index` |
+| `sidera catalog --view index` | `sidera catalog --view index` (`--changed-since` implies `--view targets`) |
 | `sidera write` / `sidera revert` | Edit files directly; use `sidera history` / `sidera restore` to recover |
 | MCP: 7–9 tools with `--enable-resolve` | MCP: 5 tools (`sidera_discover`, `sidera_recall`, `sidera_catalog`, `sidera_history`, `sidera_restore`) |
 
 ## Database Upgrade
 
-v0.6.0 uses `PRAGMA user_version = 600` and treats SQLite as a rebuildable cache. On first open against an existing v0.5 database (`user_version = 7`), Sidera automatically drops and rebuilds the database file cleanly (or delete the old `.db` file manually and run `sidera discover`).
+**Move your v0.5 SQLite database aside — v0.5 data is NOT migrated.**
+
+v0.6.0 stamps its cache with `PRAGMA application_id = 0x53445241` (`"SDRA"`), `PRAGMA user_version = 601`, and `sidera_meta['home']`, and **refuses to touch or overwrite** any legacy v0.5 database (`user_version < 600` without the v0.6 application ID) or unrelated SQLite file.
+
+To upgrade cleanly:
+1. Archive or move your old v0.5 `.db` file aside (if you ever need old v0.5 memories or curation logs, inspect that backup with the v0.5 binary or `sqlite3`).
+2. Either omit `database:` in `sidera.yaml` to use the new per-home default (`~/.local/share/sidera/<home-slug>-<sha8>.db`), or point `database:` at a new path.
+3. Run `sidera discover` to build the fresh v0.6 index cache.
 
 Need the old v0.5 codebase? It is archived at git tag `v0.5.0-legacy` / branch `legacy/v0.5`.

@@ -39,17 +39,25 @@ func NewRootCmd() *cobra.Command {
 	var cfgPath, homeDir string
 	var asJSON bool
 
-	withIndex := func(ctx context.Context, fn func(*index.Index, config.Config) error) error {
+	withIndexMode := func(ctx context.Context, allowRebuild bool, fn func(*index.Index, config.Config) error) error {
 		cfg, err := config.Load(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
 		if err != nil {
 			return err
 		}
-		idx, err := index.Open(ctx, cfg)
+		var idx *index.Index
+		if allowRebuild {
+			idx, err = index.OpenForRebuild(ctx, cfg)
+		} else {
+			idx, err = index.Open(ctx, cfg)
+		}
 		if err != nil {
 			return err
 		}
 		defer idx.Close()
 		return fn(idx, cfg)
+	}
+	withIndex := func(ctx context.Context, fn func(*index.Index, config.Config) error) error {
+		return withIndexMode(ctx, false, fn)
 	}
 	emit := func(w io.Writer, v any, textFn func(io.Writer)) error {
 		if !asJSON {
@@ -74,15 +82,14 @@ func NewRootCmd() *cobra.Command {
 	initCmd := &cobra.Command{
 		Use: "init", Short: "Create starter sidera.yaml and initialize the local SQLite cache",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			resolvedHome, targetCfg, err := config.ResolveHomeAndConfig(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
+			_, targetCfg, err := config.ResolveHomeAndConfig(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
 			if err != nil {
 				return err
 			}
 			if _, statErr := os.Stat(targetCfg); statErr == nil && !initForce {
 				fmt.Fprintf(cmd.OutOrStdout(), "Config %s already exists (use --force to overwrite); initializing index...\n", targetCfg)
 			} else {
-				starter := config.Default()
-				starter.Home = resolvedHome
+				starter := config.Starter(homeDir)
 				if err := config.WriteYAML(targetCfg, starter); err != nil {
 					return err
 				}
@@ -101,14 +108,19 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd := &cobra.Command{
 		Use: "discover", Short: "Scan roots, update index, and capture changed backups",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), func(idx *index.Index, _ config.Config) error {
+			return withIndexMode(cmd.Context(), discRebuild, func(idx *index.Index, _ config.Config) error {
 				res, err := idx.Discover(cmd.Context(), index.DiscoverOptions{Rebuild: discRebuild})
 				if err != nil {
 					return err
 				}
 				return emit(cmd.OutOrStdout(), res, func(w io.Writer) {
-					fmt.Fprintf(w, "indexed=%d removed=%d links=%d backups=%d skipped=%d\n",
-						res.IndexedCount, res.RemovedCount, res.LinksIndexed, res.BackupsCaptured, res.SkippedFiles)
+					if res.BackupFailures > 0 || res.Status != "ok" {
+						fmt.Fprintf(w, "indexed=%d removed=%d links=%d backups=%d backup_failures=%d skipped=%d status=%s\n",
+							res.IndexedCount, res.RemovedCount, res.LinksIndexed, res.BackupsCaptured, res.BackupFailures, res.SkippedFiles, res.Status)
+					} else {
+						fmt.Fprintf(w, "indexed=%d removed=%d links=%d backups=%d skipped=%d\n",
+							res.IndexedCount, res.RemovedCount, res.LinksIndexed, res.BackupsCaptured, res.SkippedFiles)
+					}
 					for _, warn := range res.Warnings {
 						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
 					}
@@ -155,7 +167,7 @@ func NewRootCmd() *cobra.Command {
 		},
 	}
 	cf := catCmd.Flags()
-	cf.StringVar(&catReq.View, "view", "l0", "View: l0, index, roots, targets")
+	cf.StringVar(&catReq.View, "view", "", "View: l0 (default), index, roots, targets (implied by --changed-since)")
 	cf.StringVar(&catReq.Scope, "scope", "", "Filter by scope prefix")
 	cf.IntVar(&catReq.MaxTokens, "max-tokens", 0, "Approximate token budget")
 	cf.StringVar(&catReq.ChangedSince, "changed-since", "", "Filter targets changed within duration (e.g. 24h, 7d) or RFC3339")
@@ -201,8 +213,17 @@ func NewRootCmd() *cobra.Command {
 					return err
 				}
 				return emit(cmd.OutOrStdout(), res, func(w io.Writer) {
-					fmt.Fprintf(w, "restored %s from %s (%s, %d bytes, mode %s)\n",
-						res.TargetKey, res.RestoredFrom.Timestamp, res.RestoredFrom.SHA8, res.Bytes, res.Mode)
+					extra := ""
+					if res.CapturedCurrent != nil {
+						extra = fmt.Sprintf(" (captured current as %s %s)", res.CapturedCurrent.Timestamp, res.CapturedCurrent.SHA8)
+					} else if res.CurrentAlreadyBackedUp {
+						extra = " (current already backed up)"
+					}
+					fmt.Fprintf(w, "restored %s from %s (%s, %d bytes, mode %s)%s\n",
+						res.TargetKey, res.RestoredFrom.Timestamp, res.RestoredFrom.SHA8, res.Bytes, res.Mode, extra)
+					for _, warn := range res.Warnings {
+						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
+					}
 				})
 			})
 		},
@@ -217,9 +238,9 @@ func NewRootCmd() *cobra.Command {
 					return err
 				}
 				return emit(cmd.OutOrStdout(), res, func(w io.Writer) {
-					fmt.Fprintf(w, "home=%s\ndb=%s (local=%v, wal=%s, schema=%d, integrity=%v)\nfts5=%v trigram=%v roots=%d targets=%d\nbackup=%s\n",
+					fmt.Fprintf(w, "home=%s\ndb=%s (local=%v, wal=%s, schema=%d, integrity=%v)\nfts5=%v trigram=%v roots=%d targets=%d\nbackup=%s (writable=%v)\n",
 						res.Home, res.DatabasePath, res.LocalDiskOK, res.JournalMode, res.SchemaVersion, res.IntegrityOK,
-						res.FTS5Ready, res.TrigramReady, res.RootCount, res.TargetCount, res.BackupDir)
+						res.FTS5Ready, res.TrigramReady, res.RootCount, res.TargetCount, res.BackupDir, res.BackupWritable)
 					for _, warn := range res.Warnings {
 						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
 					}
@@ -265,8 +286,8 @@ func printRecallText(w io.Writer, resp index.RecallResponse, explain bool) {
 		}
 		if explain && t.ScoreBreakdown != nil {
 			b := t.ScoreBreakdown
-			fmt.Fprintf(w, "   explain: base=%.3f cov=%.3f rel=%.3f scope=%.2f prior=%.3f(gated=%v) dem=%.2f final=%.3f\n",
-				b.BaseRel, b.Coverage, b.Relevance, b.ScopeBoost, b.PriorClamped, b.PriorGated, b.DemotionMult, b.FinalScore)
+			fmt.Fprintf(w, "   explain: base=%.3f cov=%.3f rel=%.3f scope=%.2f role=%.2f canon=%.2f auth=%.2f inlink=%.2f fresh=%.2f prior=%.3f(gated=%v) dem=%.2f final=%.3f\n",
+				b.BaseRel, b.Coverage, b.Relevance, b.ScopeBoost, b.RolePrior, b.CanonicalPrior, b.AuthorityWeight, b.InlinkBoost, b.FreshnessMult, b.PriorClamped, b.PriorGated, b.DemotionMult, b.FinalScore)
 		}
 	}
 }
