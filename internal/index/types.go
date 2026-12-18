@@ -10,6 +10,8 @@ import (
 var (
 	ErrNotFound     = errors.New("not found")
 	ErrInvalidInput = errors.New("invalid input")
+	ErrAborted      = errors.New("aborted")
+	ErrOlderSchema  = errors.New("older schema")
 )
 
 type Root struct {
@@ -48,7 +50,7 @@ type ScoreBreakdown struct {
 }
 
 type Target struct {
-	TargetID         string          `json:"target_id"`
+	TargetID         string          `json:"-"`
 	Path             string          `json:"path"`
 	RootID           string          `json:"root_id"`
 	FamilyKey        string          `json:"family_key,omitempty"`
@@ -147,6 +149,7 @@ type CatalogResponse struct {
 	TargetsTruncated bool           `json:"targets_truncated,omitempty"`
 	EstimatedTokens  int            `json:"estimated_tokens,omitempty"`
 	Truncated        bool           `json:"truncated,omitempty"`
+	Meta             map[string]any `json:"meta,omitempty"`
 }
 
 type HistoryResponse struct {

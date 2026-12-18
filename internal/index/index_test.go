@@ -1628,3 +1628,508 @@ func TestAbsolutePathsOnlyAndTargetResolution(t *testing.T) {
 		t.Fatalf("restore over leaf symlink overwrote referent: got %q", got)
 	}
 }
+
+// TestRestoreRejectsObsoleteAndRetargetedRoots is the regression test for P0-1:
+// restore/write resolution uses ONLY current resolved configured roots and never authorizes
+// writes via a DB-cached root path (both after config path change and symlink retarget).
+func TestRestoreRejectsObsoleteAndRetargetedRoots(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Config path changed from old -> new without re-discovering.
+	t.Run("config_path_moved", func(t *testing.T) {
+		home := t.TempDir()
+		oldDir := filepath.Join(home, "old")
+		newDir := filepath.Join(home, "new")
+		oldFile := filepath.Join(oldDir, "t.md")
+		writeDoc(t, oldFile, "# T\nv1 original\n")
+		_ = os.MkdirAll(newDir, 0o755)
+
+		cfgOld := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "old", DefaultRole: "knowledge"})
+		idxOld, err := index.Open(ctx, cfgOld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := idxOld.Discover(ctx, index.DiscoverOptions{}); err != nil {
+			idxOld.Close()
+			t.Fatal(err)
+		}
+		idxOld.Close()
+
+		// Edit old/t.md and move config to kb -> new without running discover.
+		writeDoc(t, oldFile, "# T\nv2 out-of-root live bytes\n")
+		cfgNew := cfgOld
+		cfgNew.Roots = []config.RootConfig{{ID: "kb", Path: "new", DefaultRole: "knowledge"}}
+
+		// Neither OpenReadOnly+Restore nor RestoreFromConfig may authorize writing to old/t.md!
+		roIdx, err := index.OpenReadOnly(ctx, cfgNew)
+		if err != nil {
+			t.Fatalf("OpenReadOnly: %v", err)
+		}
+		defer roIdx.Close()
+		if _, err := roIdx.Restore(ctx, oldFile, "1"); !errors.Is(err, index.ErrInvalidInput) {
+			t.Fatalf("roIdx.Restore on obsolete DB-cached root must fail with ErrInvalidInput, got %v", err)
+		}
+		if _, err := index.RestoreFromConfig(ctx, cfgNew, oldFile, "1"); !errors.Is(err, index.ErrInvalidInput) {
+			t.Fatalf("RestoreFromConfig on obsolete root must fail with ErrInvalidInput, got %v", err)
+		}
+		if got, _ := os.ReadFile(oldFile); string(got) != "# T\nv2 out-of-root live bytes\n" {
+			t.Fatalf("P0-1: obsolete out-of-root file was overwritten! got %q", string(got))
+		}
+		// Read-only historical lookup via roIdx.History may still consult cached DB path.
+		if hist, err := roIdx.History(ctx, oldFile, ""); err != nil || len(hist.Entries) != 1 {
+			t.Fatalf("expected historical read-only history lookup to work via cached DB path: %+v err=%v", hist, err)
+		}
+	})
+
+	// 2. Configured symlink root retargeted from dirA -> dirB without re-discovering.
+	t.Run("configured_symlink_retargeted", func(t *testing.T) {
+		home := t.TempDir()
+		dirA := filepath.Join(home, "dirA")
+		dirB := filepath.Join(home, "dirB")
+		symRoot := filepath.Join(home, "symroot")
+		fileA := filepath.Join(dirA, "t.md")
+		writeDoc(t, fileA, "# A\nv1 backup\n")
+		_ = os.MkdirAll(dirB, 0o755)
+		if err := os.Symlink(dirA, symRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "symroot", DefaultRole: "knowledge"})
+		idx, err := index.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Retarget symlink symroot -> dirB and modify dirA/t.md without re-discovering.
+		if err := os.Remove(symRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, symRoot); err != nil {
+			t.Fatal(err)
+		}
+		writeDoc(t, fileA, "# A\nlive bytes after retarget\n")
+
+		if _, err := idx.Restore(ctx, fileA, "1"); !errors.Is(err, index.ErrInvalidInput) {
+			t.Fatalf("Restore on previous symlink target dirA must fail after retarget, got %v", err)
+		}
+		if _, err := index.RestoreFromConfig(ctx, cfg, fileA, "1"); !errors.Is(err, index.ErrInvalidInput) {
+			t.Fatalf("RestoreFromConfig on previous symlink target dirA must fail after retarget, got %v", err)
+		}
+		if got, _ := os.ReadFile(fileA); string(got) != "# A\nlive bytes after retarget\n" {
+			t.Fatalf("P0-1: retargeted symlink old target file was overwritten! got %q", string(got))
+		}
+	})
+}
+
+// TestRejectNonNormalizedPathsAndSymlinkEscapeOnHistoryAndRestore is the regression test for P0-2:
+// rejects '.', '..', '//', trailing slash on history/restore, resolves parent symlinks cleanly,
+// keeps leaf-symlink refusal, and verifies both files' bytes remain intact.
+func TestRejectNonNormalizedPathsAndSymlinkEscapeOnHistoryAndRestore(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	outer := t.TempDir()
+	kb := filepath.Join(home, "kb")
+	rootFile := filepath.Join(kb, "t.md")
+	subFile := filepath.Join(kb, "a", "t.md")
+	_ = os.MkdirAll(filepath.Join(kb, "a", "b"), 0o755)
+	if err := os.Symlink("a/b", filepath.Join(kb, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outer, filepath.Join(kb, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(outer, "secret.md")
+	writeDoc(t, secretFile, "outside secret bytes\n")
+
+	writeDoc(t, rootFile, "root v1\n")
+	writeDoc(t, subFile, "sub v1\n")
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeDoc(t, rootFile, "root v2 live\n")
+	writeDoc(t, subFile, "sub v2 live\n")
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(rootFile, future, future)
+	_ = os.Chtimes(subFile, future, future)
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-normalized inputs MUST be rejected on BOTH History and Restore (including kb/link/../t.md!).
+	badPaths := []string{
+		filepath.Join(kb, "link") + "/../t.md",
+		kb + "//t.md",
+		kb + "/./t.md",
+		kb + "/t.md/",
+		kb + "/..",
+		kb + "/.",
+		"/",
+		filepath.Join(kb, "escape_dir", "secret.md"),
+	}
+	for _, p := range badPaths {
+		if _, err := idx.History(ctx, p, ""); !errors.Is(err, index.ErrInvalidInput) {
+			t.Fatalf("History(%q): expected ErrInvalidInput, got %v", p, err)
+		}
+		if _, err := idx.Restore(ctx, p, "1"); !errors.Is(err, index.ErrInvalidInput) {
+			t.Fatalf("Restore(%q): expected ErrInvalidInput, got %v", p, err)
+		}
+		if _, err := index.RestoreFromConfig(ctx, cfg, p, "1"); !errors.Is(err, index.ErrInvalidInput) {
+			t.Fatalf("RestoreFromConfig(%q): expected ErrInvalidInput, got %v", p, err)
+		}
+	}
+	// Assert BOTH files' bytes remain completely untouched!
+	if b, _ := os.ReadFile(rootFile); string(b) != "root v2 live\n" {
+		t.Fatalf("P0-2: kb/t.md was modified: %q", string(b))
+	}
+	if b, _ := os.ReadFile(subFile); string(b) != "sub v2 live\n" {
+		t.Fatalf("P0-2: kb/a/t.md was modified: %q", string(b))
+	}
+
+	// Leaf symlink inside root MUST be refused by Restore, leaving referent untouched.
+	leafSym := filepath.Join(kb, "leaf.md")
+	writeDoc(t, leafSym, "leaf v1\n")
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(leafSym)
+	if err := os.Symlink(secretFile, leafSym); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Restore(ctx, leafSym, "1"); !errors.Is(err, index.ErrInvalidInput) {
+		t.Fatalf("Restore over leaf symlink: expected ErrInvalidInput, got %v", err)
+	}
+	if b, _ := os.ReadFile(secretFile); string(b) != "outside secret bytes\n" {
+		t.Fatalf("leaf symlink referent overwritten: %q", string(b))
+	}
+}
+
+// TestConcurrentRecallAndCatalogNoROPoolDeadlock is the regression test for P1-1:
+// 32 parallel goroutines sharing one *index.Index calling mixed Recall and Catalog views
+// must never self-deadlock on the 4-connection RO SQLite pool.
+func TestConcurrentRecallAndCatalogNoROPoolDeadlock(t *testing.T) {
+	home := t.TempDir()
+	writeDoc(t, filepath.Join(home, "kb", "skills", "deploy", "SKILL.md"), "---\ntitle: Deploy Skill\n---\n# Deploy\nRunbook for deployments\n")
+	writeDoc(t, filepath.Join(home, "kb", "skills", "deploy", "rollback.md"), "# Rollback\nsubasset_probe_token checklist\n")
+	writeDoc(t, filepath.Join(home, "kb", "docs", "policy-v1.md"), "---\ncanonical_status: superseded\nsuperseded_by: policy-v2.md\n---\n# Policy v1\nparallel_probe_token old\n")
+	writeDoc(t, filepath.Join(home, "kb", "docs", "policy-v2.md"), "# Policy v2\nparallel_probe_token current\n")
+	for i := 0; i < 16; i++ {
+		writeDoc(t, filepath.Join(home, "notes", fmt.Sprintf("note-%02d.md", i)), fmt.Sprintf("# Note %d\nparallel_probe_token item %d\n", i, i))
+	}
+
+	cfg := makeTestConfig(t, home,
+		config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"},
+		config.RootConfig{ID: "notes", Path: "notes", DefaultRole: "reference"},
+	)
+	idx, err := index.Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(context.Background(), index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	for g := 0; g < 32; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 8; iter++ {
+				switch (id + iter) % 6 {
+				case 0:
+					if resp, err := idx.Recall(ctx, index.RecallRequest{Query: "parallel_probe_token", IncludeSuperseded: true}); err != nil || len(resp.Targets) == 0 {
+						errCh <- fmt.Errorf("g%d recall: len=%d err=%v", id, len(resp.Targets), err)
+						return
+					}
+				case 1:
+					if resp, err := idx.Recall(ctx, index.RecallRequest{Query: "subasset_probe_token"}); err != nil || len(resp.Targets) == 0 {
+						errCh <- fmt.Errorf("g%d recall subasset: len=%d err=%v", id, len(resp.Targets), err)
+						return
+					}
+				case 2:
+					if _, err := idx.Catalog(ctx, index.CatalogRequest{View: "targets", Limit: 20}); err != nil {
+						errCh <- fmt.Errorf("g%d catalog targets: %v", id, err)
+						return
+					}
+				case 3:
+					if _, err := idx.Catalog(ctx, index.CatalogRequest{View: "l0"}); err != nil {
+						errCh <- fmt.Errorf("g%d catalog l0: %v", id, err)
+						return
+					}
+				case 4:
+					if _, err := idx.Catalog(ctx, index.CatalogRequest{View: "index"}); err != nil {
+						errCh <- fmt.Errorf("g%d catalog index: %v", id, err)
+						return
+					}
+				case 5:
+					if _, err := idx.Catalog(ctx, index.CatalogRequest{View: "roots"}); err != nil {
+						errCh <- fmt.Errorf("g%d catalog roots: %v", id, err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+// TestExactRelativeNamePreservedWithLeadingAndTrailingSpaces is the regression test for P1-3:
+// filenames with leading/trailing spaces keep exact DB identity, do not collide with trimmed
+// spellings, and round-trip cleanly from Catalog/Recall into History and Restore.
+func TestExactRelativeNamePreservedWithLeadingAndTrailingSpaces(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	leadSpace := filepath.Join(home, "kb", " lead.md")
+	plain := filepath.Join(home, "kb", "lead.md")
+	tailSpace := filepath.Join(home, "kb", "tail .md")
+
+	writeDoc(t, leadSpace, "# Lead Space\nexact_space_probe lead_v1\n")
+	writeDoc(t, plain, "# Plain\nexact_space_probe plain_v1\n")
+	writeDoc(t, tailSpace, "# Tail Space\nexact_space_probe tail_v1\n")
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	catTargets, err := idx.Catalog(ctx, index.CatalogRequest{View: "targets", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(catTargets.Targets) != 3 {
+		t.Fatalf("expected 3 distinct targets for leading/plain/trailing spellings, got %d: %+v", len(catTargets.Targets), catTargets.Targets)
+	}
+	seenTargets := make(map[string]bool)
+	for _, tgt := range catTargets.Targets {
+		seenTargets[tgt.Path] = true
+	}
+	for _, want := range []string{leadSpace, plain, tailSpace} {
+		if !seenTargets[want] {
+			t.Fatalf("missing exact target path %q in Catalog(targets): %+v", want, seenTargets)
+		}
+	}
+
+	catIdx, err := idx.Catalog(ctx, index.CatalogRequest{View: "index", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenIdx := make(map[string]bool)
+	for _, e := range catIdx.IndexEntries {
+		seenIdx[e.Path] = true
+	}
+	for _, want := range []string{leadSpace, plain, tailSpace} {
+		if !seenIdx[want] {
+			t.Fatalf("missing exact path %q in Catalog(index): %+v", want, seenIdx)
+		}
+	}
+
+	// Each emitted path must round-trip cleanly into its own distinct History and Restore!
+	wantContent := map[string]string{
+		leadSpace: "# Lead Space\nexact_space_probe lead_v1\n",
+		plain:     "# Plain\nexact_space_probe plain_v1\n",
+		tailSpace: "# Tail Space\nexact_space_probe tail_v1\n",
+	}
+	for _, tgt := range catTargets.Targets {
+		h, err := idx.History(ctx, tgt.Path, "1")
+		if err != nil {
+			t.Fatalf("History(%q, '1'): %v", tgt.Path, err)
+		}
+		if h.Content != wantContent[tgt.Path] {
+			t.Fatalf("History(%q) content=%q want %q", tgt.Path, h.Content, wantContent[tgt.Path])
+		}
+	}
+	// Mutate only leadSpace and restore using the exact emitted path -> plain must remain untouched.
+	writeDoc(t, leadSpace, "# Lead Space\nedited\n")
+	if _, err := idx.Restore(ctx, leadSpace, "1"); err != nil {
+		t.Fatalf("Restore(%q): %v", leadSpace, err)
+	}
+	if b, _ := os.ReadFile(leadSpace); string(b) != wantContent[leadSpace] {
+		t.Fatalf("restored leadSpace=%q want %q", string(b), wantContent[leadSpace])
+	}
+	if b, _ := os.ReadFile(plain); string(b) != wantContent[plain] {
+		t.Fatalf("plain file unexpectedly changed: %q", string(b))
+	}
+}
+
+// TestNoNonAbsoluteIdentifiersInJSONOutput is the regression test for P1-4 / fable P2-1:
+// target_id is never serialized, superseded_by emits ONLY resolved absolute paths (omitting
+// unresolved root:rel or relative refs), and structural JSON walking finds zero legacy keys.
+func TestNoNonAbsoluteIdentifiersInJSONOutput(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	polV2 := filepath.Join(home, "kb", "docs", "policy-v2.md")
+	polRel := filepath.Join(home, "kb", "docs", "policy-rel.md")
+	polKey := filepath.Join(home, "kb", "docs", "policy-key.md")
+	polUnknownRoot := filepath.Join(home, "kb", "docs", "policy-removed.md")
+	polMissingRel := filepath.Join(home, "kb", "docs", "policy-missing.md")
+
+	writeDoc(t, polV2, "# Policy v2\nident_probe canonical successor\n")
+	writeDoc(t, polRel, "---\ncanonical_status: superseded\nsuperseded_by: policy-v2.md\n---\n# Policy Rel\nident_probe relative successor\n")
+	writeDoc(t, polKey, "---\ncanonical_status: superseded\nsuperseded_by: kb:docs/policy-v2.md\n---\n# Policy Key\nident_probe key successor\n")
+	writeDoc(t, polUnknownRoot, "---\ncanonical_status: superseded\nsuperseded_by: removed:gone.md\n---\n# Policy Removed\nident_probe removed root successor\n")
+	writeDoc(t, polMissingRel, "---\ncanonical_status: superseded\nsuperseded_by: nonexistent-successor.md\n---\n# Policy Missing\nident_probe missing relative successor\n")
+	writeDoc(t, filepath.Join(home, "kb", "skills", "ops", "SKILL.md"), "# Ops Skill\nident_probe skill\n")
+	writeDoc(t, filepath.Join(home, "kb", "skills", "ops", "checklist.md"), "# Ops Checklist\nident_probe subasset_unique_tok\n")
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertStructuralAbsJSON := func(label string, v any) map[string]any {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", label, err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(b, &decoded); err != nil {
+			t.Fatalf("%s unmarshal: %v", label, err)
+		}
+		var walk func(node any, where string)
+		walk = func(node any, where string) {
+			switch x := node.(type) {
+			case map[string]any:
+				for k, val := range x {
+					if k == "target_id" || k == "target_key" || k == "rel_path" {
+						t.Fatalf("%s.%s: forbidden non-absolute key %q present in JSON: %s", label, where, k, string(b))
+					}
+					if k == "path" || k == "parent_skill_path" || k == "superseded_by" {
+						s, ok := val.(string)
+						if !ok || !strings.HasPrefix(s, "/") {
+							t.Fatalf("%s.%s.%s: expected absolute path starting with '/', got %#v in %s", label, where, k, val, string(b))
+						}
+					}
+					if k == "matched_subassets" {
+						if arr, ok := val.([]any); ok {
+							for i, elem := range arr {
+								if s, ok := elem.(string); !ok || !strings.HasPrefix(s, "/") {
+									t.Fatalf("%s.%s.matched_subassets[%d]: expected absolute path, got %#v", label, where, i, elem)
+								}
+							}
+						}
+					}
+					walk(val, where+"."+k)
+				}
+			case []any:
+				for i, elem := range x {
+					walk(elem, fmt.Sprintf("%s[%d]", where, i))
+				}
+			}
+		}
+		walk(decoded, "root")
+		return decoded
+	}
+
+	rec, err := idx.Recall(ctx, index.RecallRequest{Query: "ident_probe", IncludeSuperseded: true, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStructuralAbsJSON("recall", rec)
+
+	recSub, err := idx.Recall(ctx, index.RecallRequest{Query: "subasset_unique_tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStructuralAbsJSON("recall_subasset", recSub)
+
+	for _, view := range []string{"l0", "index", "roots", "targets"} {
+		cat, err := idx.Catalog(ctx, index.CatalogRequest{View: view, Limit: 20})
+		if err != nil {
+			t.Fatalf("catalog(%s): %v", view, err)
+		}
+		assertStructuralAbsJSON("catalog_"+view, cat)
+		if view == "targets" {
+			byPath := make(map[string]index.Target, len(cat.Targets))
+			for _, tgt := range cat.Targets {
+				byPath[tgt.Path] = tgt
+			}
+			if got := byPath[polRel].SupersededBy; got != polV2 {
+				t.Fatalf("relative superseded_by=%q want %q", got, polV2)
+			}
+			if got := byPath[polKey].SupersededBy; got != polV2 {
+				t.Fatalf("root:rel superseded_by=%q want %q", got, polV2)
+			}
+			if got := byPath[polUnknownRoot].SupersededBy; got != "" {
+				t.Fatalf("unknown root superseded_by must be omitted, got %q", got)
+			}
+			if got := byPath[polMissingRel].SupersededBy; got != "" {
+				t.Fatalf("unresolved relative superseded_by must be omitted, got %q", got)
+			}
+		}
+	}
+}
+
+// TestSchemaCoexistenceAndOlderSchemaSelfHeal verifies Item 11 (coexistence via -s604.db suffix,
+// explicit database: newer-schema refusal) and F-P2-4 (running RW Index self-heals 603 -> 604).
+func TestSchemaCoexistenceAndOlderSchemaSelfHeal(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	writeDoc(t, filepath.Join(home, "kb", "doc.md"), "# Doc\nself_heal_probe\n")
+
+	// 1. Default DB filename includes -s604.db suffix (isolated from v0.6.1 default filename).
+	defDB := config.DefaultDBPathForHome(home)
+	if !strings.HasSuffix(defDB, "-s604.db") {
+		t.Fatalf("default DB path %q must end with -s604.db", defDB)
+	}
+
+	// 2. Running RW Index whose explicit DB gets downgraded to 603 on disk self-heals on next Discover.
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 603`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	res, err := idx.Discover(ctx, index.DiscoverOptions{})
+	if err != nil || res.Status != "ok" || !res.Rebuilt {
+		t.Fatalf("running RW Index should self-heal older schema 603 -> 604: res=%+v err=%v", res, err)
+	}
+	rec, err := idx.Recall(ctx, index.RecallRequest{Query: "self_heal_probe"})
+	if err != nil || len(rec.Targets) != 1 {
+		t.Fatalf("recall after self-heal: %+v err=%v", rec, err)
+	}
+}

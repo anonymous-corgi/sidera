@@ -37,6 +37,7 @@ type (
 var (
 	ErrNotFound      = index.ErrNotFound
 	ErrInvalidInput  = index.ErrInvalidInput
+	ErrAborted       = index.ErrAborted
 	ErrInvalidConfig = config.ErrInvalidConfig
 )
 

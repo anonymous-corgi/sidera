@@ -446,8 +446,8 @@ func TestStaleGraphRecomputeDoesNotOverwriteNewerGeneration(t *testing.T) {
 			t.Errorf("commit bump tx: %v", err)
 		}
 	}
-	if _, err := idx.recomputeLinksAndFamilies(ctx, nil); err != nil {
-		t.Fatalf("stale recompute returned error: %v", err)
+	if _, aborted, _, err := idx.recomputeLinksAndFamilies(ctx, nil, schemaVersion, readMetaStr(ctx, idx.ro, metaScanGenKey)); err != nil || !aborted {
+		t.Fatalf("stale recompute should abort cleanly: aborted=%v err=%v", aborted, err)
 	}
 	idx.beforeGraphCommitHook = nil
 
@@ -518,7 +518,7 @@ func TestDiscoverCommitGuardAbortsOnConfigSchemaOrGenerationChange(t *testing.T)
 				t.Errorf("open with new config failed: %v", oerr)
 			}
 		}
-		resOld, err := idxOld.Discover(ctx, DiscoverOptions{})
+		resOld, err := idxOld.discoverLocked(ctx, DiscoverOptions{})
 		idxOld.duringScanHook = nil
 		if idxNew != nil {
 			defer idxNew.Close()
@@ -566,7 +566,7 @@ func TestDiscoverCommitGuardAbortsOnConfigSchemaOrGenerationChange(t *testing.T)
 			_ = invalidateGraphTx(ctx, tx)
 			_ = tx.Commit()
 		}
-		res, err := idx.Discover(ctx, DiscoverOptions{})
+		res, err := idx.discoverLocked(ctx, DiscoverOptions{})
 		idx.duringScanHook = nil
 		if err != nil || res.Status != "aborted" || len(res.Warnings) == 0 {
 			t.Fatalf("expected aborted discover on scan_generation change, got res=%+v err=%v", res, err)
@@ -599,7 +599,7 @@ func TestDiscoverCommitGuardAbortsOnConfigSchemaOrGenerationChange(t *testing.T)
 		idx.duringScanHook = func() {
 			_, _ = idx.rw.ExecContext(ctx, `PRAGMA user_version = 999`)
 		}
-		res, err := idx.Discover(ctx, DiscoverOptions{})
+		res, err := idx.discoverLocked(ctx, DiscoverOptions{})
 		idx.duringScanHook = nil
 		if err != nil || res.Status != "aborted" || len(res.Warnings) == 0 {
 			t.Fatalf("expected aborted discover on schema version change, got res=%+v err=%v", res, err)
@@ -631,5 +631,273 @@ func TestResolveTargetPathLongestPrefix(t *testing.T) {
 	}
 	if root.RootID != "nested" || rel != "a.md" || filepath.Base(dst) != "a.md" {
 		t.Fatalf("expected longest-prefix root 'nested', got root=%q rel=%q dst=%q", root.RootID, rel, dst)
+	}
+}
+
+// TestGraphPhaseAbortsOnSchemaOrGenerationDriftAfterPhase3 is the regression test for P1-6:
+// validates schema version and post-Phase-3 scan_generation both before reusing scannedBytes
+// and inside the graph write transaction, aborting without modifying knowledge_links or links_computed.
+func TestGraphPhaseAbortsOnSchemaOrGenerationDriftAfterPhase3(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name     string
+		atCommit bool // false = beforeGraphHook, true = beforeGraphCommitHook
+		bumpVer  bool // true = PRAGMA user_version = 999, false = bump scan_generation
+	}{
+		{"before_graph_schema_drift", false, true},
+		{"before_graph_gen_drift", false, false},
+		{"before_graph_commit_schema_drift", true, true},
+		{"before_graph_commit_gen_drift", true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			_ = os.MkdirAll(filepath.Join(home, "kb"), 0o755)
+			_ = os.WriteFile(filepath.Join(home, "kb", "a.md"), []byte("# A\nSee [B](b.md)\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(home, "kb", "b.md"), []byte("# B\ntarget\n"), 0o644)
+
+			cfg := config.Default()
+			cfg.Home = home
+			cfg.Database = filepath.Join(t.TempDir(), tc.name+".db")
+			cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+			cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 0, Disabled: true, AutoScan: 0}
+
+			idx, err := Open(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer idx.Close()
+
+			// Seed a sentinel link so we prove the aborted graph write tx does NOT delete it.
+			if _, err := idx.rw.ExecContext(ctx, `INSERT INTO knowledge_links (src_type, src_key, dst_key, link_kind) VALUES ('target', 'kb:sentinel.md', 'kb:b.md', 'md_link')`); err != nil {
+				t.Fatal(err)
+			}
+
+			hook := func() {
+				if tc.bumpVer {
+					_, _ = idx.rw.ExecContext(ctx, `PRAGMA user_version = 999`)
+					return
+				}
+				tx, err := idx.rw.BeginTx(ctx, nil)
+				if err == nil {
+					_ = invalidateGraphTx(ctx, tx)
+					_ = tx.Commit()
+				}
+			}
+			if tc.atCommit {
+				idx.beforeGraphCommitHook = hook
+			} else {
+				idx.beforeGraphHook = hook
+			}
+
+			res, err := idx.discoverLocked(ctx, DiscoverOptions{})
+			idx.beforeGraphHook, idx.beforeGraphCommitHook = nil, nil
+			if err != nil {
+				t.Fatalf("discoverLocked err=%v", err)
+			}
+			if res.Status != "aborted" || len(res.Warnings) == 0 {
+				t.Fatalf("expected aborted graph phase with warning, got %+v", res)
+			}
+			if got := readMetaStr(ctx, idx.ro, metaLinksKey); got != "" {
+				t.Fatalf("aborted graph phase must not set links_computed, got %q", got)
+			}
+			var sentinelCnt int
+			if err := idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_links WHERE src_key = 'kb:sentinel.md'`).Scan(&sentinelCnt); err != nil || sentinelCnt != 1 {
+				t.Fatalf("aborted graph phase deleted sentinel link: count=%d err=%v", sentinelCnt, err)
+			}
+		})
+	}
+}
+
+// TestDiscoverRetriesOnceOnAbortAndStopsAfterSecondAbort is the regression test for Item 9:
+// Discover retries once automatically on commit abort, succeeds on transient drift, and
+// returns status=aborted after 2 attempts on persistent drift (and AutoScanTick handles it cleanly).
+func TestDiscoverRetriesOnceOnAbortAndStopsAfterSecondAbort(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("transient_abort_auto_retries_and_succeeds", func(t *testing.T) {
+		home := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(home, "kb"), 0o755)
+		_ = os.WriteFile(filepath.Join(home, "kb", "a.md"), []byte("# A\nretry_ok_probe\n"), 0o644)
+
+		cfg := config.Default()
+		cfg.Home = home
+		cfg.Database = filepath.Join(t.TempDir(), "retry-ok.db")
+		cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+		cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 0, Disabled: true, AutoScan: 0}
+
+		idx, err := Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		var attempts atomic.Int32
+		idx.duringScanHook = func() {
+			if attempts.Add(1) == 1 {
+				tx, err := idx.rw.BeginTx(ctx, nil)
+				if err == nil {
+					_ = invalidateGraphTx(ctx, tx)
+					_ = tx.Commit()
+				}
+			}
+		}
+		res, err := idx.Discover(ctx, DiscoverOptions{})
+		idx.duringScanHook = nil
+		if err != nil || res.Status != "ok" || res.IndexedCount != 1 {
+			t.Fatalf("expected auto-retry to succeed: res=%+v err=%v", res, err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("expected exactly 2 attempts (initial + 1 retry), got %d", got)
+		}
+	})
+
+	t.Run("persistent_abort_returns_aborted_after_one_retry", func(t *testing.T) {
+		home := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(home, "kb"), 0o755)
+		_ = os.WriteFile(filepath.Join(home, "kb", "a.md"), []byte("# A\nbody\n"), 0o644)
+
+		cfg := config.Default()
+		cfg.Home = home
+		cfg.Database = filepath.Join(t.TempDir(), "retry-abort.db")
+		cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+		cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 0, Disabled: true, AutoScan: 0}
+
+		idx, err := Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		var attempts atomic.Int32
+		idx.duringScanHook = func() {
+			attempts.Add(1)
+			tx, err := idx.rw.BeginTx(ctx, nil)
+			if err == nil {
+				_ = invalidateGraphTx(ctx, tx)
+				_ = tx.Commit()
+			}
+		}
+		res, err := idx.Discover(ctx, DiscoverOptions{})
+		if err != nil || res.Status != "aborted" {
+			t.Fatalf("expected status=aborted after retry: res=%+v err=%v", res, err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("expected exactly 2 attempts, got %d", got)
+		}
+
+		// AutoScanTick also returns status=aborted without returning a fatal error.
+		attempts.Store(0)
+		ares, ran, aerr := idx.AutoScanTick(ctx, time.Minute)
+		idx.duringScanHook = nil
+		if aerr != nil || !ran || ares.Status != "aborted" || attempts.Load() != 2 {
+			t.Fatalf("AutoScanTick persistent abort: res=%+v ran=%v err=%v attempts=%d", ares, ran, aerr, attempts.Load())
+		}
+	})
+}
+
+// TestPerRootFullVerifyNotStuckBySkippedRootAndReadsNewestOnly is the regression test for Item 10
+// (Fable P2-2): last_full_verify_at is stamped per root so a permanently skipped root does not
+// keep healthy roots verifying on every scan, and the 24h verify reads ONLY the newest copy per file.
+func TestPerRootFullVerifyNotStuckBySkippedRootAndReadsNewestOnly(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	healthyDir := filepath.Join(home, "healthy")
+	_ = os.MkdirAll(healthyDir, 0o755)
+	files := make([]string, 4)
+	for i := range files {
+		files[i] = filepath.Join(healthyDir, fmt.Sprintf("doc-%d.md", i))
+		_ = os.WriteFile(files[i], []byte(fmt.Sprintf("# Doc %d\nv1\n", i)), 0o644)
+	}
+
+	cfg := config.Default()
+	cfg.Home = home
+	cfg.Database = filepath.Join(t.TempDir(), "per-root-verify.db")
+	cfg.Roots = []config.RootConfig{
+		{ID: "healthy", Path: "healthy", DefaultRole: "knowledge"},
+		{ID: "missing", Path: "nonexistent-root", DefaultRole: "knowledge"},
+	}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	idx, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	idx.SetClock(func() time.Time { return now })
+
+	// Create 3 distinct backup versions per file (12 total copies on disk) while 'missing' is always skipped.
+	for ver := 1; ver <= 3; ver++ {
+		if ver > 1 {
+			now = now.Add(time.Minute)
+			for i, f := range files {
+				_ = os.WriteFile(f, []byte(fmt.Sprintf("# Doc %d\nv%d body\n", i, ver)), 0o644)
+				mt := time.Now().Add(time.Duration(ver) * time.Second)
+				_ = os.Chtimes(f, mt, mt)
+			}
+		}
+		if ver == 3 {
+			// Wait > 50ms before Discover v3 so stat_checked_ns - ctime_ns >= 50ms (statUnchanged fast path).
+			time.Sleep(60 * time.Millisecond)
+		}
+		res, err := idx.Discover(ctx, DiscoverOptions{})
+		if err != nil || len(res.SkippedRoots) != 1 || res.SkippedRoots[0] != "missing" {
+			t.Fatalf("discover v%d: res=%+v err=%v", ver, res, err)
+		}
+	}
+
+	var listCalls, readCopyCalls atomic.Int32
+	idx.backups.ListHook = func(string) { listCalls.Add(1) }
+	idx.backups.ReadCopyHook = func(string) { readCopyCalls.Add(1) }
+
+	// 1. Immediate no-op scan (within 24h, 'missing' still skipped): 0 backup dir reads, 0 copy reads!
+	res, err := idx.Discover(ctx, DiscoverOptions{})
+	if err != nil || len(res.SkippedRoots) != 1 {
+		t.Fatalf("no-op scan 1: res=%+v err=%v", res, err)
+	}
+	if listCalls.Load() != 0 || readCopyCalls.Load() != 0 {
+		t.Fatalf("healthy root should NOT re-verify when another root is skipped: listCalls=%d readCopyCalls=%d", listCalls.Load(), readCopyCalls.Load())
+	}
+
+	// 2. Advance clock by 25h so 24h verify is due for 'healthy' ('missing' still skipped):
+	//    must read ONLY the newest copy per file (4 copy reads, NOT 4*3=12)!
+	now = now.Add(25 * time.Hour)
+	res, err = idx.Discover(ctx, DiscoverOptions{})
+	if err != nil || len(res.SkippedRoots) != 1 {
+		t.Fatalf("24h verify scan: res=%+v err=%v", res, err)
+	}
+	if listCalls.Load() != 4 || readCopyCalls.Load() != 4 {
+		t.Fatalf("24h verify must read only newest copy per file (4 files x 3 versions -> want 4 list, 4 read): list=%d read=%d", listCalls.Load(), readCopyCalls.Load())
+	}
+
+	// 3. Immediate follow-up no-op scan ('missing' still skipped): per-root timestamp stamped -> 0 reads!
+	listCalls.Store(0)
+	readCopyCalls.Store(0)
+	if _, err := idx.Discover(ctx, DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls.Load() != 0 || readCopyCalls.Load() != 0 {
+		t.Fatalf("follow-up scan after 24h verify should do 0 reads: list=%d read=%d", listCalls.Load(), readCopyCalls.Load())
+	}
+
+	// 4. Corrupt the newest copy of doc-0.md, advance 25h -> 24h verify detects & repairs it!
+	hist, err := idx.History(ctx, files[0], "")
+	if err != nil || len(hist.Entries) != 3 {
+		t.Fatalf("history doc-0: %+v err=%v", hist, err)
+	}
+	if err := os.WriteFile(hist.Entries[0].Path, []byte("torn copy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(25 * time.Hour)
+	res, err = idx.Discover(ctx, DiscoverOptions{})
+	if err != nil || res.BackupsCaptured != 1 {
+		t.Fatalf("expected 24h verify to repair 1 corrupt copy, got res=%+v err=%v", res, err)
+	}
+	if show, err := idx.History(ctx, files[0], "1"); err != nil || show.Content != "# Doc 0\nv3 body\n" {
+		t.Fatalf("repaired copy mismatch: %+v err=%v", show, err)
 	}
 }

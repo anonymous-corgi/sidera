@@ -11,27 +11,94 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anonymous-corgi/sidera/internal/config"
 	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"gopkg.in/yaml.v3"
 )
 
-const targetSelectCols = `
-	t.target_id, t.target_key, t.root_id, t.rel_path, r.abs_path,
-	t.family_key, t.parent_skill_key, t.role, t.scope, t.title, t.summary,
-	t.tags_json, t.aliases_json, t.knowledge_kind, t.volatility, t.canonical_status, t.superseded_by,
-	t.authority_weight, t.verified_at, t.content_hash, t.content_changed_at,
-	t.inlink_count, t.status, t.last_indexed_at, t.updated_at`
+const targetSelectCols = `t.target_id, t.target_key, t.root_id, t.rel_path, r.abs_path, t.family_key, t.parent_skill_key, t.role, t.scope, t.title, t.summary, t.tags_json, t.aliases_json, t.knowledge_kind, t.volatility, t.canonical_status, t.superseded_by, t.authority_weight, t.verified_at, t.content_hash, t.content_changed_at, t.inlink_count, t.status, t.last_indexed_at, t.updated_at`
+
+func validRel(rel string) string {
+	c := fsutil.CleanRelPathExact(rel)
+	if c == "" || c == "." || c == ".." || strings.HasPrefix(c, "../") {
+		return ""
+	}
+	return c
+}
 
 func keyToAbsPath(key, ownRootID, ownRootAbs string, rootAbsByID map[string]string) string {
-	if id, rel, ok := strings.Cut(key, ":"); ok && id != "" && rel != "" {
-		if id == ownRootID && ownRootAbs != "" {
-			return filepath.Join(ownRootAbs, filepath.FromSlash(rel))
+	id, rel, ok := strings.Cut(key, ":")
+	relClean := validRel(rel)
+	if !ok || !config.IsValidRootID(id) || relClean == "" {
+		return ""
+	}
+	abs := rootAbsByID[id]
+	if abs == "" && id == ownRootID {
+		abs = ownRootAbs
+	}
+	if abs == "" {
+		return ""
+	}
+	return filepath.Join(abs, filepath.FromSlash(relClean))
+}
+
+func indexingInProgressMeta() map[string]any {
+	return map[string]any{"indexing_in_progress": true, "note": "indexing in progress; serving current committed snapshot"}
+}
+
+func (idx *Index) resolveSupersededBy(ctx context.Context, raw, ownRootID, ownRootAbs, ownRelPath string, rootAbsByID map[string]string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || idx.ro == nil {
+		return ""
+	}
+	lookup := func(rootID, rel string) string {
+		rootAbs, relClean := rootAbsByID[rootID], validRel(rel)
+		if rootAbs == "" && rootID == ownRootID {
+			rootAbs = ownRootAbs
 		}
-		if abs := rootAbsByID[id]; abs != "" {
-			return filepath.Join(abs, filepath.FromSlash(rel))
+		if rootAbs == "" || relClean == "" {
+			return ""
+		}
+		for _, q := range []string{
+			`SELECT rel_path FROM knowledge_targets WHERE root_id = ? AND rel_path = ? AND status = 'active' LIMIT 1`,
+			`SELECT rel_path FROM knowledge_targets WHERE root_id = ? AND LOWER(rel_path) = LOWER(?) AND status = 'active' LIMIT 1`,
+		} {
+			var found string
+			if idx.ro.QueryRowContext(ctx, q, rootID, relClean).Scan(&found) == nil && found != "" {
+				return filepath.Join(rootAbs, filepath.FromSlash(found))
+			}
+		}
+		return ""
+	}
+	if filepath.IsAbs(raw) {
+		clean, bestID, bestAbs := filepath.Clean(raw), "", ""
+		for id, abs := range rootAbsByID {
+			if abs != "" && clean != abs && fsutil.IsUnderDir(abs, clean) && len(abs) > len(bestAbs) {
+				bestID, bestAbs = id, abs
+			}
+		}
+		if rel, err := filepath.Rel(bestAbs, clean); bestID != "" && err == nil {
+			return lookup(bestID, rel)
+		}
+		return ""
+	}
+	if id, rel, ok := strings.Cut(raw, ":"); ok && config.IsValidRootID(id) && rel != "" {
+		return lookup(id, rel)
+	}
+	if dir := filepath.ToSlash(filepath.Dir(ownRelPath)); dir != "." && dir != "" {
+		if abs := lookup(ownRootID, filepath.ToSlash(filepath.Join(dir, raw))); abs != "" {
+			return abs
 		}
 	}
-	return key
+	return lookup(ownRootID, raw)
+}
+
+func (idx *Index) resolveTargetSuperseded(ctx context.Context, targets []Target, rootAbsByID map[string]string) {
+	for i := range targets {
+		if targets[i].supersededByKey != "" {
+			targets[i].SupersededBy = idx.resolveSupersededBy(ctx, targets[i].supersededByKey, targets[i].RootID, rootAbsByID[targets[i].RootID], targets[i].relPath, rootAbsByID)
+		}
+	}
 }
 
 func scanTarget(scanner interface{ Scan(dest ...any) error }, rootAbsByID map[string]string) (Target, error) {
@@ -48,31 +115,32 @@ func scanTarget(scanner interface{ Scan(dest ...any) error }, rootAbsByID map[st
 	}
 	t.Path = filepath.Join(rootAbs, filepath.FromSlash(t.relPath))
 	t.ParentSkillPath = keyToAbsPath(t.parentSkillKey, t.RootID, rootAbs, rootAbsByID)
-	t.SupersededBy = keyToAbsPath(t.supersededByKey, t.RootID, rootAbs, rootAbsByID)
 	t.Tags = unmarshalStringSlice(tagsJSON)
 	t.Aliases = unmarshalStringSlice(aliasesJSON)
 	return t, nil
 }
 
-// Catalog serves views over the local index: l0, index, roots, and targets.
-// Bootstraps unindexed roots on first call just like Recall.
 func (idx *Index) Catalog(ctx context.Context, req CatalogRequest) (CatalogResponse, error) {
-	view := strings.ToLower(strings.TrimSpace(req.View))
-	hasChangedSince := strings.TrimSpace(req.ChangedSince) != ""
+	return idx.catalog(ctx, req, false)
+}
+func (idx *Index) CatalogNonBlocking(ctx context.Context, req CatalogRequest) (CatalogResponse, error) {
+	return idx.catalog(ctx, req, true)
+}
+
+func (idx *Index) catalog(ctx context.Context, req CatalogRequest, nonBlocking bool) (CatalogResponse, error) {
+	view, hasChangedSince := strings.ToLower(strings.TrimSpace(req.View)), strings.TrimSpace(req.ChangedSince) != ""
 	if view == "" {
+		view = "l0"
 		if hasChangedSince {
 			view = "targets"
-		} else {
-			view = "l0"
 		}
 	} else if hasChangedSince && view != "targets" {
 		return CatalogResponse{View: view}, fmt.Errorf("%w: --changed-since is only supported for view=targets (got view=%q)", ErrInvalidInput, view)
 	}
-
-	if err := idx.ensureRootsIndexed(ctx); err != nil {
+	indexing, err := idx.ensureRootsIndexed(ctx, nonBlocking)
+	if err != nil {
 		return CatalogResponse{View: view}, err
 	}
-
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 50
@@ -80,27 +148,25 @@ func (idx *Index) Catalog(ctx context.Context, req CatalogRequest) (CatalogRespo
 	resp := CatalogResponse{View: view}
 	switch view {
 	case "l0":
-		return idx.catalogL0(ctx, req, resp)
+		resp, err = idx.catalogL0(ctx, req, resp)
 	case "index":
-		return idx.catalogIndex(ctx, req, resp)
+		resp, err = idx.catalogIndex(ctx, req, resp)
 	case "roots":
-		roots, err := idx.listRoots(ctx)
-		resp.Roots = roots
-		return resp, err
+		resp.Roots, err = idx.listRoots(ctx)
 	case "targets":
-		cutoff, err := parseChangedSince(req.ChangedSince, idx.now())
-		if err != nil {
-			return resp, err
+		var cutoff string
+		if cutoff, err = parseChangedSince(req.ChangedSince, idx.now()); err == nil {
+			var total int
+			resp.Targets, total, err = idx.listTargets(ctx, req.Scope, cutoff, limit)
+			resp.TargetsTotal, resp.TargetsTruncated, resp.Truncated = total, total > len(resp.Targets), total > len(resp.Targets)
 		}
-		targets, total, err := idx.listTargets(ctx, req.Scope, cutoff, limit)
-		resp.Targets = targets
-		resp.TargetsTotal = total
-		resp.TargetsTruncated = total > len(targets)
-		resp.Truncated = resp.TargetsTruncated
-		return resp, err
 	default:
 		return resp, fmt.Errorf("%w: unsupported catalog view %q (expected l0, index, roots, or targets)", ErrInvalidInput, view)
 	}
+	if err == nil && indexing {
+		resp.Meta = indexingInProgressMeta()
+	}
+	return resp, err
 }
 
 func parseChangedSince(raw string, now time.Time) (string, error) {
@@ -191,7 +257,7 @@ func (idx *Index) catalogIndex(ctx context.Context, req CatalogRequest, resp Cat
 			when = strings.TrimSpace(summary)
 		}
 		entries = append(entries, IndexEntry{
-			Path: filepath.Join(rootAbs, filepath.FromSlash(cleanRelPath(rel))), RootID: rid,
+			Path: filepath.Join(rootAbs, filepath.FromSlash(rel)), RootID: rid,
 			Title: strings.TrimSpace(title), WhenToUse: strings.Join(strings.Fields(when), " "),
 		})
 	}
@@ -324,6 +390,8 @@ func (idx *Index) aggregateScopes(ctx context.Context, prefix string) ([]ScopeSu
 }
 
 func (idx *Index) listTargets(ctx context.Context, scopePrefix, changedSinceCutoff string, limit int) ([]Target, int, error) {
+	// Load active root paths BEFORE opening target rows so we never nest RO-pool queries.
+	rootAbsByID := idx.activeRootAbsMap(ctx)
 	query := `SELECT ` + targetSelectCols + ` FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id = t.root_id WHERE t.status = 'active' AND r.status = 'active'`
 	var args []any
 	if changedSinceCutoff != "" {
@@ -336,13 +404,12 @@ func (idx *Index) listTargets(ctx context.Context, scopePrefix, changedSinceCuto
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-	rootAbsByID := idx.activeRootAbsMap(ctx)
 	var out []Target
 	total := 0
 	for rows.Next() {
 		t, err := scanTarget(rows, rootAbsByID)
 		if err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
 		if !scopePrefixMatch(t.Scope, scopePrefix) {
@@ -353,5 +420,11 @@ func (idx *Index) listTargets(ctx context.Context, scopePrefix, changedSinceCuto
 			out = append(out, t)
 		}
 	}
-	return out, total, rows.Err()
+	rerr := rows.Err()
+	rows.Close()
+	if rerr != nil {
+		return nil, 0, rerr
+	}
+	idx.resolveTargetSuperseded(ctx, out, rootAbsByID)
+	return out, total, nil
 }

@@ -64,3 +64,19 @@ func AcquireFileLock(ctx context.Context, lockPath string) (func() error, error)
 		}
 	}
 }
+
+// IsFileLockHeld reports whether an exclusive lock is currently held on lockPath
+// (either in-process or by another process) without blocking or contending with other readers.
+func IsFileLockHeld(lockPath string) bool {
+	clean := filepath.Clean(lockPath)
+	f, err := os.Open(clean)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}

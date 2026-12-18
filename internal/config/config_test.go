@@ -252,8 +252,8 @@ func TestDefaultDBPathDerivedPerHomeAndStarterOmitsHome(t *testing.T) {
 	if dbA == dbB {
 		t.Fatalf("distinct homes produced identical default DB path %q", dbA)
 	}
-	if !strings.HasPrefix(dbA, "~/.local/share/sidera/") || !strings.HasSuffix(dbA, ".db") {
-		t.Fatalf("unexpected default DB path format: %q", dbA)
+	if !strings.HasPrefix(dbA, "~/.local/share/sidera/") || !strings.HasSuffix(dbA, "-s604.db") {
+		t.Fatalf("unexpected default DB path format (want -s604.db suffix): %q", dbA)
 	}
 
 	// Starter without explicit home omits `home:` and `database:`.

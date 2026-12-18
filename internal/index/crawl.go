@@ -54,7 +54,9 @@ var (
 
 func cleanRelPath(p string) string { return fsutil.CleanRelPath(p) }
 
-func makeTargetKey(rootID, relPath string) string { return rootID + ":" + cleanRelPath(relPath) }
+func makeTargetKey(rootID, relPath string) string {
+	return rootID + ":" + fsutil.CleanRelPathExact(relPath)
+}
 
 func deterministicTargetID(targetKey string) string {
 	sum := sha256.Sum256([]byte(targetKey))
@@ -176,10 +178,13 @@ func resolveAbsForExclusion(raw string) string {
 		return ""
 	}
 	p, err := fsutil.ResolveRootPath(raw)
-	if err != nil {
-		return ""
+	if p != "" {
+		return p
 	}
-	return p
+	if err != nil {
+		return filepath.Clean(raw)
+	}
+	return ""
 }
 
 func isPathExcluded(fullPath, relSlash string, isDir bool, patterns []string, skipAbs []string) bool {
@@ -662,40 +667,19 @@ func (idx *Index) internalSkipAbs() []string {
 	return out
 }
 
-const upsertTargetSQL = `
-INSERT INTO knowledge_targets (
-	target_id, target_key, root_id, rel_path, family_key, parent_skill_key,
-	role, scope, title, summary, enriched_summary, headings_text, body_excerpt,
-	tags_json, aliases_json, knowledge_kind, volatility, canonical_status, superseded_by,
-	raw_canonical_status, raw_superseded_by,
-	authority_weight, verified_at, content_hash, content_changed_at,
-	file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16,
-	inlink_count, status, last_indexed_at, updated_at
-) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)
-ON CONFLICT(root_id, rel_path) DO UPDATE SET
-	target_id=excluded.target_id, target_key=excluded.target_key, family_key=excluded.family_key,
-	role=excluded.role, scope=excluded.scope, title=excluded.title, summary=excluded.summary,
-	headings_text=excluded.headings_text, body_excerpt=excluded.body_excerpt,
-	tags_json=excluded.tags_json, aliases_json=excluded.aliases_json,
-	knowledge_kind=excluded.knowledge_kind, volatility=excluded.volatility,
-	canonical_status=excluded.canonical_status, superseded_by=excluded.superseded_by,
-	raw_canonical_status=excluded.raw_canonical_status, raw_superseded_by=excluded.raw_superseded_by,
-	authority_weight=excluded.authority_weight, verified_at=excluded.verified_at,
-	content_hash=excluded.content_hash, content_changed_at=excluded.content_changed_at,
-	file_mtime_ns=excluded.file_mtime_ns, file_ctime_ns=excluded.file_ctime_ns,
-	file_inode=excluded.file_inode, file_size=excluded.file_size, stat_checked_ns=excluded.stat_checked_ns,
-	backup_sha16=excluded.backup_sha16,
-	status='active', last_indexed_at=excluded.last_indexed_at, updated_at=excluded.updated_at`
+const upsertTargetSQL = `INSERT INTO knowledge_targets (target_id, target_key, root_id, rel_path, family_key, parent_skill_key, role, scope, title, summary, enriched_summary, headings_text, body_excerpt, tags_json, aliases_json, knowledge_kind, volatility, canonical_status, superseded_by, raw_canonical_status, raw_superseded_by, authority_weight, verified_at, content_hash, content_changed_at, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16, inlink_count, status, last_indexed_at, updated_at)
+VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)
+ON CONFLICT(root_id, rel_path) DO UPDATE SET target_id=excluded.target_id, target_key=excluded.target_key, family_key=excluded.family_key, role=excluded.role, scope=excluded.scope, title=excluded.title, summary=excluded.summary, headings_text=excluded.headings_text, body_excerpt=excluded.body_excerpt, tags_json=excluded.tags_json, aliases_json=excluded.aliases_json, knowledge_kind=excluded.knowledge_kind, volatility=excluded.volatility, canonical_status=excluded.canonical_status, superseded_by=excluded.superseded_by, raw_canonical_status=excluded.raw_canonical_status, raw_superseded_by=excluded.raw_superseded_by, authority_weight=excluded.authority_weight, verified_at=excluded.verified_at, content_hash=excluded.content_hash, content_changed_at=excluded.content_changed_at, file_mtime_ns=excluded.file_mtime_ns, file_ctime_ns=excluded.file_ctime_ns, file_inode=excluded.file_inode, file_size=excluded.file_size, stat_checked_ns=excluded.stat_checked_ns, backup_sha16=excluded.backup_sha16, status='active', last_indexed_at=excluded.last_indexed_at, updated_at=excluded.updated_at`
 
-const upsertBackupStateSQL = `
-INSERT INTO backup_state (root_id, rel_path, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(root_id, rel_path) DO UPDATE SET
-	file_mtime_ns=excluded.file_mtime_ns, file_ctime_ns=excluded.file_ctime_ns,
-	file_inode=excluded.file_inode, file_size=excluded.file_size,
-	stat_checked_ns=excluded.stat_checked_ns, backup_sha16=excluded.backup_sha16`
+const upsertBackupStateSQL = `INSERT INTO backup_state (root_id, rel_path, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(root_id, rel_path) DO UPDATE SET file_mtime_ns=excluded.file_mtime_ns, file_ctime_ns=excluded.file_ctime_ns, file_inode=excluded.file_inode, file_size=excluded.file_size, stat_checked_ns=excluded.stat_checked_ns, backup_sha16=excluded.backup_sha16`
 
-func (idx *Index) rebuildSchemaTx(ctx context.Context) error {
+func (idx *Index) rebuildSchemaLocked(ctx context.Context) error {
+	dbUnlock, err := idx.acquireDBLock(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbUnlock() }()
 	var uv int
 	if err := idx.rw.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv); err == nil && uv > schemaVersion {
 		return fmt.Errorf("database %q has newer schema version %d (this sidera binary supports %d); upgrade sidera or set database: to a distinct path", idx.dbPath, uv, schemaVersion)
@@ -718,16 +702,37 @@ func (idx *Index) readMetaTime(ctx context.Context, key string) (time.Time, bool
 	return t.UTC(), err == nil
 }
 
-// AutoScanTick runs a coordinated background scan: skips quietly if another process on
-// the same DB is scanning (try-lock fails) or if the last scan started < interval/2 ago.
+func (idx *Index) TryStartScan(ctx context.Context) (func() (DiscoverResult, error), bool, error) {
+	if idx.rw == nil {
+		return nil, false, fmt.Errorf("%w: index opened read-only", ErrInvalidInput)
+	}
+	unlock, acquired, err := idx.tryAcquireScanLock()
+	if err != nil || !acquired {
+		return nil, false, err
+	}
+	return func() (DiscoverResult, error) {
+		defer func() { _ = unlock() }()
+		return idx.discoverLockedWithRetry(ctx, DiscoverOptions{})
+	}, true, nil
+}
+
+func (idx *Index) StartupScanTick(ctx context.Context) (DiscoverResult, bool, error) {
+	run, ok, err := idx.TryStartScan(ctx)
+	if err != nil || !ok {
+		return DiscoverResult{Status: "skipped"}, false, err
+	}
+	res, err := run()
+	return res, true, err
+}
+
 func (idx *Index) AutoScanTick(ctx context.Context, interval time.Duration) (DiscoverResult, bool, error) {
 	if idx.rw == nil {
 		return DiscoverResult{Status: "skipped"}, false, fmt.Errorf("%w: index opened read-only", ErrInvalidInput)
 	}
 	tooRecent := func() bool {
 		last, ok := idx.readMetaTime(ctx, metaLastScanKey)
-		delta := idx.now().Sub(last)
-		return interval > 0 && ok && delta >= 0 && delta < interval/2
+		d := idx.now().Sub(last)
+		return interval > 0 && ok && d >= 0 && d < interval/2
 	}
 	if tooRecent() {
 		return DiscoverResult{Status: "skipped"}, false, nil
@@ -740,12 +745,10 @@ func (idx *Index) AutoScanTick(ctx context.Context, interval time.Duration) (Dis
 	if tooRecent() {
 		return DiscoverResult{Status: "skipped"}, false, nil
 	}
-	res, err := idx.discoverLocked(ctx, DiscoverOptions{})
+	res, err := idx.discoverLockedWithRetry(ctx, DiscoverOptions{})
 	return res, true, err
 }
 
-// Discover crawls all configured roots in parallel outside any DB write lock/transaction,
-// applies all changes in one short transaction, and recomputes links/families when needed.
 func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverResult, error) {
 	if idx.rw == nil {
 		return DiscoverResult{}, fmt.Errorf("%w: index opened read-only", ErrInvalidInput)
@@ -755,12 +758,23 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 		return DiscoverResult{}, err
 	}
 	defer func() { _ = unlock() }()
-	return idx.discoverLocked(ctx, opts)
+	return idx.discoverLockedWithRetry(ctx, opts)
+}
+
+func (idx *Index) discoverLockedWithRetry(ctx context.Context, opts DiscoverOptions) (DiscoverResult, error) {
+	res, err := idx.discoverLocked(ctx, opts)
+	if err == nil && res.Status == "aborted" {
+		retryOpts, rebuilt := opts, res.Rebuilt
+		retryOpts.Rebuild = false
+		res, err = idx.discoverLocked(ctx, retryOpts)
+		res.Rebuilt = res.Rebuilt || rebuilt
+	}
+	return res, err
 }
 
 type walkCandidate struct {
-	path, relSlash, relExact, cleanRel string
-	wantIndex                          bool
+	path, relSlash, relExact string
+	wantIndex                bool
 }
 
 func parallelFor(ctx context.Context, n, workers int, fn func(i int)) {
@@ -832,32 +846,28 @@ func walkRootParallel(ctx context.Context, rootAbs string, maxDepth int, backupE
 					lw = append(lw, fmt.Sprintf("scan error under %s: %v", job.absDir, rerr))
 					if job.relDir == "" {
 						le = append(le, ".")
-					} else if cRel := cleanRelPath(job.relDir); cRel != "" && cRel != "." {
+					} else if cRel := fsutil.CleanRelPathExact(job.relDir); cRel != "" && cRel != "." {
 						le = append(le, cRel)
 					}
 				} else {
 					for _, de := range des {
-						name := de.Name()
-						fullPath := filepath.Join(job.absDir, name)
-						relSlash := name
+						name, typ, depth := de.Name(), de.Type(), job.depth+1
+						fullPath, relSlash := filepath.Join(job.absDir, name), name
 						if job.relDir != "" {
 							relSlash = job.relDir + "/" + name
 						}
-						cleanRel, depth, typ := cleanRelPath(relSlash), job.depth+1, de.Type()
+						relExact := fsutil.CleanRelPathExact(relSlash)
 						if typ&fs.ModeSymlink != 0 {
 							if isIndexableFile(name, depth, maxDepth) && !isPathExcluded(fullPath, relSlash, false, exclPatterns, skipAbs) {
-								lnr = append(lnr, cleanRel)
-								ls++
+								lnr, ls = append(lnr, relExact), ls+1
 							}
 							continue
 						}
 						if de.IsDir() {
-							if skipDirNames[name] || strings.HasPrefix(name, ".") ||
-								isPathExcluded(fullPath, relSlash, true, exclPatterns, skipAbs) ||
-								(!backupEnabled && depth > maxDepth) {
-								continue
+							if !skipDirNames[name] && !strings.HasPrefix(name, ".") &&
+								!isPathExcluded(fullPath, relSlash, true, exclPatterns, skipAbs) && (backupEnabled || depth <= maxDepth) {
+								subDirs = append(subDirs, dirJob{fullPath, relSlash, depth})
 							}
-							subDirs = append(subDirs, dirJob{absDir: fullPath, relDir: relSlash, depth: depth})
 							continue
 						}
 						if isPathExcluded(fullPath, relSlash, false, exclPatterns, skipAbs) {
@@ -866,25 +876,19 @@ func walkRootParallel(ctx context.Context, rootAbs string, maxDepth int, backupE
 						wantIdx := isIndexableFile(name, depth, maxDepth)
 						if !typ.IsRegular() {
 							if wantIdx {
-								lnr = append(lnr, cleanRel)
-								ls++
+								lnr, ls = append(lnr, relExact), ls+1
 							}
 							continue
 						}
 						if wantIdx || backupEnabled {
-							lc = append(lc, walkCandidate{fullPath, relSlash, fsutil.CleanRelPathExact(relSlash), cleanRel, wantIdx})
+							lc = append(lc, walkCandidate{fullPath, relSlash, relExact, wantIdx})
 						}
 					}
 				}
 
 				mu.Lock()
-				queue = append(queue, subDirs...)
-				active += len(subDirs) - 1
-				cands = append(cands, lc...)
-				nonRegSeen = append(nonRegSeen, lnr...)
-				errPrefixes = append(errPrefixes, le...)
-				warnings = append(warnings, lw...)
-				walkSkipped += ls
+				queue, active = append(queue, subDirs...), active+len(subDirs)-1
+				cands, nonRegSeen, errPrefixes, warnings, walkSkipped = append(cands, lc...), append(nonRegSeen, lnr...), append(errPrefixes, le...), append(warnings, lw...), walkSkipped+ls
 				if active == 0 || ctx.Err() != nil || len(subDirs) > 0 {
 					cond.Broadcast()
 				}
@@ -906,13 +910,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 	res := DiscoverResult{Status: "ok"}
 	scanStart := idx.now()
 	if opts.Rebuild {
-		dbUnlock, err := idx.acquireDBLock(ctx)
-		if err != nil {
-			return res, err
-		}
-		err = idx.rebuildSchemaTx(ctx)
-		_ = dbUnlock()
-		if err != nil {
+		if err := idx.rebuildSchemaLocked(ctx); err != nil {
 			return res, err
 		}
 		res.Rebuilt = true
@@ -922,8 +920,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 	if maxDepth <= 0 {
 		maxDepth = defaultMaxDepth
 	}
-	scanNow, skipAbs := idx.nowRFC3339(), idx.internalSkipAbs()
-	workers := idx.scanWorkers()
+	scanNow, skipAbs, workers := idx.nowRFC3339(), idx.internalSkipAbs(), idx.scanWorkers()
 	backupEnabled := idx.backups != nil && strings.TrimSpace(idx.backups.Dir) != "" && idx.backups.Keep > 0
 	maxReadBytes := int64(maxIndexedFileBytes)
 	if backupEnabled && idx.backups.MaxFileBytes > maxReadBytes {
@@ -935,20 +932,19 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		hash, changedAt, backupSHA16 string
 		statCheckedNs                int64
 	}
-	type rootSnap struct {
-		absPath, cfgHash string
-	}
+	type rootSnap struct{ absPath, cfgHash string }
 
 	// Phase 1: Snapshot schema version, scan_generation, active roots (with config_hash),
 	// and cached file metadata from ONE consistent RO WAL transaction before any FS work.
 	var snapSchemaVer int
 	var snapScanGen, snapAbortMsg string
 	var roots []Root
-	snapRoots := make(map[string]rootSnap)
-	existingMetaByRoot := make(map[string]map[string]cachedFile)
-	existingBackupByRoot := make(map[string]map[string]cachedFile)
-	fullVerifyDue := opts.Rebuild
-	if err := func() error {
+	var snapRoots map[string]rootSnap
+	var existingMetaByRoot, existingBackupByRoot map[string]map[string]cachedFile
+	var fullVerifyDueByRoot map[string]bool
+	loadSnapshot := func() error {
+		snapRoots, existingMetaByRoot, existingBackupByRoot, fullVerifyDueByRoot, snapAbortMsg =
+			make(map[string]rootSnap), make(map[string]map[string]cachedFile), make(map[string]map[string]cachedFile), make(map[string]bool), ""
 		snapTx, err := idx.ro.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return err
@@ -970,12 +966,14 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		}
 		for _, root := range roots {
 			snapRoots[root.RootID] = rootSnap{absPath: root.Path, cfgHash: root.configHash}
+			if opts.Rebuild {
+				fullVerifyDueByRoot[root.RootID] = true
+			} else if backupEnabled {
+				lastVer, perr := time.Parse(time.RFC3339Nano, readMetaStr(ctx, snapTx, metaLastVerifyPrefix+root.RootID))
+				fullVerifyDueByRoot[root.RootID] = perr != nil || idx.now().Sub(lastVer.UTC()) >= fullVerifyInterval
+			}
 		}
-		if !fullVerifyDue && backupEnabled {
-			lastVer, perr := time.Parse(time.RFC3339Nano, readMetaStr(ctx, snapTx, metaLastVerifyKey))
-			fullVerifyDue = perr != nil || idx.now().Sub(lastVer.UTC()) >= fullVerifyInterval
-		}
-		loadAll := func(q string, cleanKey bool, dst map[string]map[string]cachedFile) error {
+		loadAll := func(q string, isTarget bool, dst map[string]map[string]cachedFile) error {
 			rows, err := snapTx.QueryContext(ctx, q)
 			if err != nil {
 				return err
@@ -985,14 +983,13 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 				var rid, rp string
 				var rec cachedFile
 				var ino int64
-				if cleanKey {
+				if isTarget {
 					err = rows.Scan(&rid, &rp, &rec.hash, &rec.changedAt, &rec.MtimeNs, &rec.CtimeNs, &ino, &rec.Size, &rec.statCheckedNs, &rec.backupSHA16)
-					rp = cleanRelPath(rp)
 				} else {
 					err = rows.Scan(&rid, &rp, &rec.MtimeNs, &rec.CtimeNs, &ino, &rec.Size, &rec.statCheckedNs, &rec.backupSHA16)
 				}
 				if err == nil {
-					rec.Inode = uint64(ino)
+					rp, rec.Inode = fsutil.CleanRelPathExact(rp), uint64(ino)
 					if dst[rid] == nil {
 						dst[rid] = make(map[string]cachedFile)
 					}
@@ -1008,8 +1005,18 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 			return loadAll(`SELECT root_id, rel_path, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16 FROM backup_state`, false, existingBackupByRoot)
 		}
 		return nil
-	}(); err != nil {
+	}
+	if err := loadSnapshot(); err != nil {
 		return res, err
+	}
+	if snapAbortMsg != "" && snapSchemaVer > 0 && snapSchemaVer < schemaVersion {
+		if err := idx.rebuildSchemaLocked(ctx); err != nil {
+			return res, err
+		}
+		res.Rebuilt = true
+		if err := loadSnapshot(); err != nil {
+			return res, err
+		}
 	}
 	if snapAbortMsg != "" {
 		res.Status = "aborted"
@@ -1035,6 +1042,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		statUpdates, backupUpserts   []statRefresh
 		deleteRels, deleteBackupRels []string
 		rootReadErr                  bool
+		stampFullVerify              bool
 	}
 
 	// Phase 2: Execute ALL filesystem work outside DB write lock/tx.
@@ -1044,7 +1052,6 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 
 	scannedBytes := make(map[string][]byte)
 	var plans []rootPlan
-	totalWalkErrors := 0
 
 	for _, root := range roots {
 		if info, serr := os.Stat(root.Path); serr != nil || !info.IsDir() {
@@ -1055,6 +1062,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 
 		existingMeta := existingMetaByRoot[root.RootID]
 		existingBackup := existingBackupByRoot[root.RootID]
+		rootVerifyDue := fullVerifyDueByRoot[root.RootID]
 
 		exclPatterns := cleanExcludeList(root.Exclude)
 		cands, nonRegSeen, errPrefixes, walkWarns, walkSkipped, werr := walkRootParallel(ctx, root.Path, maxDepth, backupEnabled, exclPatterns, skipAbs, workers)
@@ -1063,7 +1071,6 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		}
 		res.SkippedFiles += walkSkipped
 		res.Warnings = append(res.Warnings, walkWarns...)
-		totalWalkErrors += len(errPrefixes)
 
 		type candOutcome struct {
 			seen, indexed, backupSeen                bool
@@ -1101,14 +1108,14 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 			}
 
 			if wantIndex {
-				if prev, ok := existingMeta[c.cleanRel]; ok && statUnchanged(prev.FileStat, prev.statCheckedNs, st) {
+				if prev, ok := existingMeta[c.relExact]; ok && statUnchanged(prev.FileStat, prev.statCheckedNs, st) {
 					wantSHA := ""
 					if len(prev.hash) >= 16 {
 						wantSHA = prev.hash[:16]
 					}
 					backupOK, verifiedSHA := !wantBackup, prev.backupSHA16
 					if wantBackup {
-						if prev.backupSHA16 == backupSkipBinary || (!fullVerifyDue && prev.backupSHA16 != "" && prev.backupSHA16 == wantSHA) {
+						if prev.backupSHA16 == backupSkipBinary || (!rootVerifyDue && prev.backupSHA16 != "" && prev.backupSHA16 == wantSHA) {
 							backupOK = true
 						} else if newestSHA, nok := idx.backups.NewestSHA16(root.RootID, c.relExact); nok && wantSHA != "" && newestSHA == wantSHA {
 							backupOK, verifiedSHA = true, newestSHA
@@ -1117,7 +1124,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 					if backupOK {
 						out.seen, out.indexed = true, true
 						if verifiedSHA != prev.backupSHA16 {
-							out.statUp = &statRefresh{c.cleanRel, verifiedSHA, st, prev.statCheckedNs}
+							out.statUp = &statRefresh{c.relExact, verifiedSHA, st, prev.statCheckedNs}
 						}
 						outcomes[i] = out
 						return
@@ -1125,7 +1132,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 				}
 			} else if wantBackup {
 				if bprev, ok := existingBackup[c.relExact]; ok && bprev.backupSHA16 != "" && statUnchanged(bprev.FileStat, bprev.statCheckedNs, st) {
-					if !fullVerifyDue || bprev.backupSHA16 == backupSkipBinary {
+					if !rootVerifyDue || bprev.backupSHA16 == backupSkipBinary {
 						out.backupSeen = true
 						outcomes[i] = out
 						return
@@ -1180,13 +1187,13 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 			if wantIndex {
 				out.seen = true
 				hashHex := sha256Hex(data)
-				if prev, ok := existingMeta[c.cleanRel]; ok && prev.MtimeNs != 0 && prev.hash == hashHex {
+				if prev, ok := existingMeta[c.relExact]; ok && prev.MtimeNs != 0 && prev.hash == hashHex {
 					out.indexed = true
-					out.statUp = &statRefresh{c.cleanRel, backupSHA, rstat, checkedNs}
+					out.statUp = &statRefresh{c.relExact, backupSHA, rstat, checkedNs}
 				} else {
 					meta, _ := extractFileMetadataFromBytes(data, rfi.ModTime().UTC().Format(time.RFC3339), c.relSlash, root)
 					out.scannedData = data
-					out.crawled = &crawledFile{c.cleanRel, hashHex, computeVersionFamily(c.relSlash).FamilyKey, backupSHA, rstat, checkedNs, meta}
+					out.crawled = &crawledFile{c.relExact, hashHex, computeVersionFamily(c.relSlash).FamilyKey, backupSHA, rstat, checkedNs, meta}
 				}
 			} else if wantBackup {
 				out.backupSeen = true
@@ -1201,22 +1208,19 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		}
 
 		// Deterministic merge of parallel worker outcomes.
-		seenRelPaths := make(map[string]bool, len(cands))
-		seenBackupPaths := make(map[string]bool)
-		rootReadErr := false
+		seenRelPaths, seenBackupPaths := make(map[string]bool, len(cands)), make(map[string]bool)
+		rootReadErr, rootBackupFailures := false, 0
 		for _, nr := range nonRegSeen {
 			seenRelPaths[nr] = true
 		}
 		for _, ep := range errPrefixes {
-			if ep == "." {
-				rootReadErr = true
-			}
+			rootReadErr = rootReadErr || ep == "."
 			seenRelPaths[ep] = true
 		}
 		plan := rootPlan{root: root, existingMeta: existingMeta, rootReadErr: rootReadErr}
 		for i, o := range outcomes {
 			if o.seen {
-				seenRelPaths[cands[i].cleanRel] = true
+				seenRelPaths[cands[i].relExact] = true
 			}
 			if o.backupSeen {
 				seenBackupPaths[cands[i].relExact] = true
@@ -1224,9 +1228,8 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 			if o.indexed {
 				res.IndexedCount++
 			}
-			res.SkippedFiles += o.skipped
-			res.BackupsCaptured += o.backupsCaptured
-			res.BackupFailures += o.backupFailures
+			res.SkippedFiles, res.BackupsCaptured, res.BackupFailures, rootBackupFailures =
+				res.SkippedFiles+o.skipped, res.BackupsCaptured+o.backupsCaptured, res.BackupFailures+o.backupFailures, rootBackupFailures+o.backupFailures
 			res.Warnings = append(res.Warnings, o.warnings...)
 			if o.statUp != nil {
 				plan.statUpdates = append(plan.statUpdates, *o.statUp)
@@ -1239,6 +1242,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 				plan.backupUpserts = append(plan.backupUpserts, *o.backupUp)
 			}
 		}
+		plan.stampFullVerify = rootVerifyDue && backupEnabled && len(errPrefixes) == 0 && rootBackupFailures == 0
 
 		underErrSubtree := func(rel string) bool {
 			for _, ep := range errPrefixes {
@@ -1275,7 +1279,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		plan.deleteRels = deleteRels
 
 		for rel := range existingBackup {
-			if !seenBackupPaths[rel] && !underErrSubtree(cleanRelPath(rel)) {
+			if !seenBackupPaths[rel] && !underErrSubtree(fsutil.CleanRelPathExact(rel)) {
 				plan.deleteBackupRels = append(plan.deleteBackupRels, rel)
 			}
 		}
@@ -1286,7 +1290,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 	// Phase 3: Apply ALL root changes in ONE short local SQLite transaction under <db>.lock,
 	// guarded by schema version, scan_generation, and per-root abs_path + config_hash.
 	errCommitAborted := errors.New("discover commit aborted")
-	var abortReason string
+	var abortReason, postPhase3Gen string
 
 	dbUnlock, err := idx.acquireDBLock(ctx)
 	if err != nil {
@@ -1300,16 +1304,10 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 	txErr := func() error {
 		defer func() { _ = tx.Rollback() }()
 
-		var curSchemaVer int
-		if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&curSchemaVer); err != nil {
+		if reason, err := checkSchemaAndGen(ctx, tx, snapSchemaVer, snapScanGen, "during scan"); err != nil {
 			return err
-		}
-		if curSchemaVer != snapSchemaVer || curSchemaVer != schemaVersion {
-			abortReason = fmt.Sprintf("schema version changed during scan (started=%d current=%d); aborted commit, retry discover", snapSchemaVer, curSchemaVer)
-			return errCommitAborted
-		}
-		if curGen := readMetaStr(ctx, tx, metaScanGenKey); curGen != snapScanGen {
-			abortReason = fmt.Sprintf("scan generation changed during scan (started=%q current=%q); aborted commit, retry discover", snapScanGen, curGen)
+		} else if reason != "" {
+			abortReason = reason
 			return errCommitAborted
 		}
 		curRoots, err := listRootsQ(ctx, tx)
@@ -1369,7 +1367,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 					f.stat.MtimeNs, f.stat.CtimeNs, int64(f.stat.Inode), f.stat.Size, f.statCheckedNs, f.backupSHA16,
 					scanNow, scanNow,
 				); err != nil {
-					return fmt.Errorf("upsert target %s: %w", targetKey, err)
+					return fmt.Errorf("upsert target %s: %w", filepath.Join(root.Path, filepath.FromSlash(f.relSlash)), err)
 				}
 				res.IndexedCount++
 			}
@@ -1397,6 +1395,11 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 					return err
 				}
 			}
+			if plan.stampFullVerify {
+				if err := upsertMetaTx(ctx, tx, metaLastVerifyPrefix+root.RootID, idx.now().Format(time.RFC3339Nano)); err != nil {
+					return err
+				}
+			}
 		}
 		if anyGraphMutation {
 			if err := invalidateGraphTx(ctx, tx); err != nil {
@@ -1406,56 +1409,73 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		if err := upsertMetaTx(ctx, tx, metaLastScanKey, scanStart.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
-		if fullVerifyDue && backupEnabled && res.BackupFailures == 0 && len(res.SkippedRoots) == 0 && totalWalkErrors == 0 {
-			if err := upsertMetaTx(ctx, tx, metaLastVerifyKey, idx.now().Format(time.RFC3339Nano)); err != nil {
-				return err
-			}
-		}
+		postPhase3Gen = readMetaStr(ctx, tx, metaScanGenKey)
 		return tx.Commit()
 	}()
 	_ = dbUnlock()
 	if errors.Is(txErr, errCommitAborted) {
-		res.Status = "aborted"
-		res.IndexedCount, res.RemovedCount, res.LinksIndexed = 0, 0, 0
+		res.Status, res.IndexedCount, res.RemovedCount, res.LinksIndexed = "aborted", 0, 0, 0
 		res.Warnings = append(res.Warnings, abortReason)
 		return res, nil
 	}
 	if txErr != nil {
 		return res, txErr
 	}
-
 	if idx.beforeGraphHook != nil {
 		idx.beforeGraphHook()
 	}
-
 	if readMetaStr(ctx, idx.ro, metaLinksKey) == "" {
-		linksCount, err := idx.recomputeLinksAndFamilies(ctx, scannedBytes)
+		linksCount, graphAborted, graphAbortReason, err := idx.recomputeLinksAndFamilies(ctx, scannedBytes, snapSchemaVer, postPhase3Gen)
 		if err != nil {
 			return res, fmt.Errorf("recompute links and families: %w", err)
+		}
+		if graphAborted {
+			res.Status, res.LinksIndexed = "aborted", 0
+			res.Warnings = append(res.Warnings, graphAbortReason)
+			return res, nil
 		}
 		res.LinksIndexed = linksCount
 	} else {
 		_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_links`).Scan(&res.LinksIndexed)
 	}
-
 	if res.BackupFailures > 0 {
 		res.Status = "partial"
 	}
 	return res, nil
 }
 
-func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes map[string][]byte) (int, error) {
+func checkSchemaAndGen(ctx context.Context, q queryRower, expectSchemaVer int, expectGen, phase string) (string, error) {
+	var curVer int
+	if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&curVer); err != nil {
+		return "", err
+	}
+	if curVer != expectSchemaVer || curVer != schemaVersion {
+		return fmt.Sprintf("schema version changed %s (expected=%d current=%d); aborted commit, retry discover", phase, expectSchemaVer, curVer), nil
+	}
+	if curGen := readMetaStr(ctx, q, metaScanGenKey); curGen != expectGen {
+		return fmt.Sprintf("scan generation changed %s (expected=%q current=%q); aborted commit, retry discover", phase, expectGen, curGen), nil
+	}
+	return "", nil
+}
+
+func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes map[string][]byte, expectSchemaVer int, expectGen string) (int, bool, string, error) {
 	type targetRec struct {
 		TargetID, TargetKey, RootID, RootAbs, RelPath                               string
 		FamilyKey, ParentSkillKey, RawCanonicalStatus, RawSupersededBy, BodyExcerpt string
 	}
 
-	// Read scan_generation and active targets from one consistent WAL snapshot.
+	// Read schema version, scan_generation, and active targets from one consistent WAL snapshot.
 	rtx, err := idx.ro.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
-	snapGen := readMetaStr(ctx, rtx, metaScanGenKey)
+	if reason, cerr := checkSchemaAndGen(ctx, rtx, expectSchemaVer, expectGen, "before graph phase"); cerr != nil {
+		_ = rtx.Rollback()
+		return 0, false, "", cerr
+	} else if reason != "" {
+		_ = rtx.Rollback()
+		return 0, true, reason, nil
+	}
 	rows, err := rtx.QueryContext(ctx, `
 		SELECT t.target_id, t.target_key, t.root_id, r.abs_path, t.rel_path,
 		       t.family_key, t.raw_canonical_status, t.raw_superseded_by, t.body_excerpt
@@ -1463,7 +1483,7 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		WHERE t.status = 'active' AND r.status = 'active'`)
 	if err != nil {
 		_ = rtx.Rollback()
-		return 0, err
+		return 0, false, "", err
 	}
 	var all []targetRec
 	for rows.Next() {
@@ -1471,7 +1491,7 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		if err := rows.Scan(&r.TargetID, &r.TargetKey, &r.RootID, &r.RootAbs, &r.RelPath, &r.FamilyKey, &r.RawCanonicalStatus, &r.RawSupersededBy, &r.BodyExcerpt); err != nil {
 			rows.Close()
 			_ = rtx.Rollback()
-			return 0, err
+			return 0, false, "", err
 		}
 		all = append(all, r)
 	}
@@ -1479,7 +1499,7 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 	rerr := rows.Err()
 	_ = rtx.Rollback()
 	if rerr != nil {
-		return 0, rerr
+		return 0, false, "", rerr
 	}
 
 	byKey := make(map[string]bool, len(all))
@@ -1489,7 +1509,13 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 
 	for i := range all {
 		r := &all[i]
-		byKey[r.TargetKey], byRootRel[r.RootID+":"+strings.ToLower(r.RelPath)] = true, r.TargetKey
+		byKey[r.TargetKey] = true
+		byRootRel[r.RootID+":"+strings.ToLower(r.RelPath)] = r.TargetKey
+		if norm := strings.ToLower(cleanRelPath(r.RelPath)); norm != "" {
+			if _, exists := byRootRel[r.RootID+":"+norm]; !exists {
+				byRootRel[r.RootID+":"+norm] = r.TargetKey
+			}
+		}
 		bn := strings.ToLower(filepath.Base(r.RelPath))
 		if bn != "readme.md" && bn != "index.md" && bn != "skill.md" && bn != "00-index.md" && len(bn) >= 6 {
 			byBasename[bn] = append(byBasename[bn], r.TargetKey)
@@ -1539,7 +1565,7 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		contents[i] = r.BodyExcerpt
 	})
 	if ctx.Err() != nil {
-		return 0, ctx.Err()
+		return 0, false, "", ctx.Err()
 	}
 
 	edges := make(map[linkEdge]struct{})
@@ -1624,29 +1650,31 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 	}
 	dbUnlock, err := idx.acquireDBLock(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
 	defer func() { _ = dbUnlock() }()
 
 	tx, err := idx.rw.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Guard against stale overwrites: only publish if no newer scan/root change committed.
-	if readMetaStr(ctx, tx, metaScanGenKey) != snapGen {
-		return 0, nil
+	// Guard against stale overwrites: verify both schema version and scan_generation inside write tx.
+	if reason, cerr := checkSchemaAndGen(ctx, tx, expectSchemaVer, expectGen, "during graph phase"); cerr != nil {
+		return 0, false, "", cerr
+	} else if reason != "" {
+		return 0, true, reason, nil
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links`); err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
 	for edge := range edges {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT OR IGNORE INTO knowledge_links (src_type, src_key, dst_key, link_kind) VALUES (?, ?, ?, ?)`,
 			edge.srcType, edge.srcKey, edge.dstKey, edge.kind,
 		); err != nil {
-			return 0, err
+			return 0, false, "", err
 		}
 	}
 
@@ -1665,140 +1693,259 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 			WHERE target_id = ?`,
 			r.FamilyKey, r.ParentSkillKey, inCnt, effStatus, effSuperseded, r.TargetID,
 		); err != nil {
-			return 0, err
+			return 0, false, "", err
 		}
 	}
 
 	if err := upsertMetaTx(ctx, tx, metaLinksKey, idx.nowRFC3339()); err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, false, "", err
 	}
-	return len(edges), nil
+	return len(edges), false, "", nil
 }
 
-func (idx *Index) ensureRootsIndexed(ctx context.Context) error {
+func (idx *Index) ensureRootsIndexed(ctx context.Context, nonBlocking bool) (bool, error) {
 	if idx.rw == nil {
-		return nil
+		return false, nil
+	}
+	if nonBlocking && idx.isScanActive() {
+		return true, nil
 	}
 	roots, err := idx.listRoots(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
+	need := false
 	for _, r := range roots {
-		if readMetaStr(ctx, idx.ro, rootFullScannedMetaPrefix+r.RootID) != "" {
-			continue
-		}
-		if fi, serr := os.Stat(r.Path); serr == nil && fi.IsDir() {
-			_, err := idx.Discover(ctx, DiscoverOptions{})
-			return err
+		if readMetaStr(ctx, idx.ro, rootFullScannedMetaPrefix+r.RootID) == "" && isReadableDir(r.Path) {
+			need = true
+			break
 		}
 	}
-	return nil
+	if !need {
+		return false, nil
+	}
+	if nonBlocking {
+		unlock, acquired, lerr := idx.tryAcquireScanLock()
+		if lerr != nil || !acquired {
+			return !acquired && lerr == nil, lerr
+		}
+		defer func() { _ = unlock() }()
+		_, err := idx.discoverLockedWithRetry(ctx, DiscoverOptions{})
+		return false, err
+	}
+	res, err := idx.Discover(ctx, DiscoverOptions{})
+	if err != nil {
+		return false, err
+	}
+	if res.Status == "aborted" {
+		return false, fmt.Errorf("%w: discover commit aborted after retry; re-run command", ErrAborted)
+	}
+	return false, nil
 }
 
-// ResolveTargetPath maps an absolute filesystem path to (root, rel, dstAbs) via longest-prefix
-// match against configured roots after resolving parent symlinks (never dereferencing the leaf).
-// Legacy <root>:<rel> syntax and paths outside every configured root are rejected.
-func (idx *Index) ResolveTargetPath(ctx context.Context, rawPath string) (Root, string, string, error) {
+func validateAbsoluteInputPath(rawPath string, cfgRoots []config.RootConfig) (string, string, error) {
 	if strings.TrimSpace(rawPath) == "" {
-		return Root{}, "", "", fmt.Errorf("%w: file path is required", ErrInvalidInput)
+		return "", "", fmt.Errorf("%w: file path is required", ErrInvalidInput)
 	}
 	if !filepath.IsAbs(rawPath) {
 		if rid, rest, ok := strings.Cut(rawPath, ":"); ok && rest != "" && config.IsValidRootID(rid) {
-			for _, r := range idx.cfg.Roots {
+			for _, r := range cfgRoots {
 				if r.ID == rid {
 					hint := filepath.Join(resolveConfiguredRoot(r).absPath, filepath.FromSlash(fsutil.CleanRelPathExact(rest)))
-					return Root{}, "", "", fmt.Errorf("%w: legacy root:path %q is no longer supported; pass the absolute path instead (e.g. %s)", ErrInvalidInput, rawPath, hint)
+					return "", "", fmt.Errorf("%w: legacy root:path %q is no longer supported; pass the absolute path instead (e.g. %s)", ErrInvalidInput, rawPath, hint)
 				}
 			}
-			return Root{}, "", "", fmt.Errorf("%w: legacy root:path %q is no longer supported; pass an absolute filesystem path instead", ErrInvalidInput, rawPath)
+			return "", "", fmt.Errorf("%w: legacy root:path %q is no longer supported; pass an absolute filesystem path instead", ErrInvalidInput, rawPath)
 		}
-		return Root{}, "", "", fmt.Errorf("%w: path %q must be an absolute filesystem path", ErrInvalidInput, rawPath)
+		return "", "", fmt.Errorf("%w: path %q must be an absolute filesystem path", ErrInvalidInput, rawPath)
 	}
+	nonNormErr := fmt.Errorf("%w: path %q must be a normalized absolute file path (no trailing slash, '//', '.', or '..' segments)", ErrInvalidInput, rawPath)
+	if rawPath == "/" || strings.HasSuffix(rawPath, "/") || strings.Contains(rawPath, "//") || strings.IndexByte(rawPath, 0) >= 0 {
+		return "", "", nonNormErr
+	}
+	for _, seg := range strings.Split(rawPath[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", nonNormErr
+		}
+	}
+	if slash := strings.LastIndexByte(rawPath, '/'); slash == 0 {
+		return "/", rawPath[1:], nil
+	} else {
+		return rawPath[:slash], rawPath[slash+1:], nil
+	}
+}
 
-	cleanAbs := filepath.Clean(rawPath)
-	parentReal, _ := fsutil.ResolvePathExact(filepath.Dir(cleanAbs))
-	if parentReal == "" {
-		parentReal = filepath.Dir(cleanAbs)
+func resolveDirStrict(dir string) (string, error) {
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(real), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
-	candidate, dbRoots := filepath.Join(parentReal, filepath.Base(cleanAbs)), idx.activeRootAbsMap(ctx)
+	return fsutil.ResolvePathExact(dir)
+}
+
+// ResolveConfigTargetPath maps a normalized absolute file path to (root, rel, dstAbs) using
+// ONLY the current configured roots (resolved). Never consults DB-cached root paths.
+func ResolveConfigTargetPath(cfgRoots []config.RootConfig, rawPath string) (Root, string, string, error) {
+	return resolveTargetPath(cfgRoots, nil, rawPath, false)
+}
+
+func resolveTargetPath(cfgRoots []config.RootConfig, dbRoots map[string]string, rawPath string, allowHistorical bool) (Root, string, string, error) {
+	parentRaw, leaf, err := validateAbsoluteInputPath(rawPath, cfgRoots)
+	if err != nil {
+		return Root{}, "", "", err
+	}
+	parentReal, perr := resolveDirStrict(parentRaw)
+	if perr != nil && !allowHistorical {
+		return Root{}, "", "", fmt.Errorf("resolve parent directory of %q: %w", rawPath, perr)
+	}
+	cand := rawPath
+	if perr == nil {
+		cand = filepath.Join(parentReal, leaf)
+	}
 
 	var bestRoot config.RootConfig
-	var bestPrefix, bestCandidate string
-	bestLen := 0
-	tryMatch := func(r config.RootConfig, pfx, cand string, scoreLen int) {
-		if pfx != "" && cand != pfx && fsutil.IsUnderDir(pfx, cand) && scoreLen > bestLen {
-			bestRoot, bestPrefix, bestCandidate, bestLen = r, pfx, cand, scoreLen
+	var bestPrefix, bestCand string
+	var bestLen int
+	var firstRootErr error
+	tryMatch := func(r config.RootConfig, pfx, c string, scoreLen int) {
+		if pfx != "" && c != pfx && fsutil.IsUnderDir(pfx, c) && scoreLen > bestLen {
+			bestRoot, bestPrefix, bestCand, bestLen = r, pfx, c, scoreLen
 		}
 	}
-	for _, r := range idx.cfg.Roots {
-		rr, dbAbs := resolveConfiguredRoot(r), dbRoots[r.ID]
-		tryMatch(r, rr.absPath, candidate, len(rr.absPath))
-		if dbAbs != "" && dbAbs != rr.absPath {
-			tryMatch(r, dbAbs, candidate, len(dbAbs))
+	for _, r := range cfgRoots {
+		rootReal, rerr := resolveDirStrict(r.Path)
+		if rerr != nil {
+			if firstRootErr == nil && fsutil.IsUnderDir(filepath.Clean(r.Path), rawPath) {
+				firstRootErr = fmt.Errorf("resolve configured root %q (%s): %w", r.ID, r.Path, rerr)
+			}
+			continue
 		}
-		if rr.resolveErr != nil && cleanAbs != rr.configPath && fsutil.IsUnderDir(rr.configPath, cleanAbs) {
-			if rel, rerr := filepath.Rel(rr.configPath, cleanAbs); rerr == nil {
-				useAbs := rr.absPath
-				if dbAbs != "" {
-					useAbs = dbAbs
+		if perr == nil {
+			tryMatch(r, rootReal, cand, len(rootReal))
+		}
+	}
+	if bestLen == 0 && allowHistorical {
+		for _, r := range cfgRoots {
+			cfgP, dbAbs := filepath.Clean(r.Path), dbRoots[r.ID]
+			if _, rerr := resolveDirStrict(r.Path); rerr != nil && rawPath != cfgP && fsutil.IsUnderDir(cfgP, rawPath) {
+				if rel, err := filepath.Rel(cfgP, rawPath); err == nil {
+					useAbs := cfgP
+					if dbAbs != "" {
+						useAbs = dbAbs
+					}
+					tryMatch(r, useAbs, filepath.Join(useAbs, rel), len(cfgP))
 				}
-				tryMatch(r, useAbs, filepath.Join(useAbs, rel), len(rr.configPath))
+			}
+			if dbAbs != "" {
+				tryMatch(r, dbAbs, cand, len(dbAbs))
 			}
 		}
 	}
 	if bestLen == 0 {
+		if firstRootErr != nil {
+			return Root{}, "", "", firstRootErr
+		}
 		return Root{}, "", "", fmt.Errorf("%w: path %q is outside all configured roots", ErrInvalidInput, rawPath)
 	}
-	relRaw, err := filepath.Rel(bestPrefix, bestCandidate)
-	rel := fsutil.CleanRelPathExact(relRaw)
-	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+	relRaw, err := filepath.Rel(bestPrefix, bestCand)
+	rel := validRel(relRaw)
+	if err != nil || rel == "" {
 		return Root{}, "", "", fmt.Errorf("%w: invalid path %q", ErrInvalidInput, rawPath)
 	}
-	return Root{RootID: bestRoot.ID, Path: bestPrefix, DefaultRole: bestRoot.DefaultRole, Exclude: bestRoot.Exclude, RoleRules: bestRoot.RoleRules}, rel, bestCandidate, nil
+	return Root{RootID: bestRoot.ID, Path: bestPrefix, DefaultRole: bestRoot.DefaultRole, Exclude: bestRoot.Exclude, RoleRules: bestRoot.RoleRules}, rel, bestCand, nil
 }
 
-func (idx *Index) History(ctx context.Context, targetPath, show string) (HistoryResponse, error) {
-	root, rel, liveAbs, err := idx.ResolveTargetPath(ctx, targetPath)
+func (idx *Index) ResolveTargetPath(_ context.Context, rawPath string) (Root, string, string, error) {
+	return ResolveConfigTargetPath(idx.cfg.Roots, rawPath)
+}
+
+func runHistory(cfgRoots []config.RootConfig, dbRootsFn func() map[string]string, store *backup.Store, targetPath, show string) (HistoryResponse, error) {
+	root, rel, liveAbs, err := ResolveConfigTargetPath(cfgRoots, targetPath)
 	if err != nil {
-		return HistoryResponse{}, err
+		if _, _, verr := validateAbsoluteInputPath(targetPath, cfgRoots); verr != nil {
+			return HistoryResponse{}, verr
+		}
+		var dbRoots map[string]string
+		if dbRootsFn != nil {
+			dbRoots = dbRootsFn()
+		}
+		if root, rel, liveAbs, err = resolveTargetPath(cfgRoots, dbRoots, targetPath, true); err != nil {
+			return HistoryResponse{}, err
+		}
 	}
 	if strings.TrimSpace(show) != "" {
-		data, ent, warns, err := idx.backups.ShowForPath(root.RootID, rel, liveAbs, show)
+		data, ent, warns, err := store.ShowForPath(root.RootID, rel, liveAbs, show)
 		if err != nil {
 			return HistoryResponse{}, mapBackupErr(err)
 		}
 		return HistoryResponse{Path: liveAbs, RootID: root.RootID, Showing: &ent, Content: string(data), Warnings: warns}, nil
 	}
-	entries, err := idx.backups.History(root.RootID, rel)
+	entries, err := store.History(root.RootID, rel)
 	return HistoryResponse{Path: liveAbs, RootID: root.RootID, Entries: entries}, mapBackupErr(err)
 }
 
-func (idx *Index) Restore(ctx context.Context, targetPath, selector string) (backup.RestoreResult, error) {
-	root, rel, dstAbs, err := idx.ResolveTargetPath(ctx, targetPath)
+// HistoryFromConfig reads backup history directly from cfg without requiring a SQLite cache.
+func HistoryFromConfig(ctx context.Context, cfg config.Config, targetPath, show string) (HistoryResponse, error) {
+	p, err := prepareConfigPaths(cfg, false)
+	if err != nil {
+		return HistoryResponse{}, err
+	}
+	store := &backup.Store{Dir: p.bkpDir, Keep: p.cfg.Backup.Keep, MaxFileBytes: p.cfg.Backup.MaxFileBytes}
+	return runHistory(p.cfg.Roots, func() map[string]string {
+		if roIdx, roErr := OpenReadOnly(ctx, p.cfg); roErr == nil {
+			defer roIdx.Close()
+			return roIdx.activeRootAbsMap(ctx)
+		}
+		return nil
+	}, store, targetPath, show)
+}
+
+// RestoreFromConfig restores a backup copy directly from cfg without requiring a SQLite cache,
+// authorizing writes strictly against current resolved configured roots.
+func RestoreFromConfig(_ context.Context, cfg config.Config, targetPath, selector string) (backup.RestoreResult, error) {
+	p, err := prepareConfigPaths(cfg, false)
 	if err != nil {
 		return backup.RestoreResult{}, err
 	}
-	res, err := idx.backups.Restore(root.RootID, rel, dstAbs, selector)
+	return restoreWithStore(p.cfg.Roots, &backup.Store{Dir: p.bkpDir, Keep: p.cfg.Backup.Keep, MaxFileBytes: p.cfg.Backup.MaxFileBytes}, targetPath, selector)
+}
+
+func restoreWithStore(cfgRoots []config.RootConfig, store *backup.Store, targetPath, selector string) (backup.RestoreResult, error) {
+	root, rel, dstAbs, err := ResolveConfigTargetPath(cfgRoots, targetPath)
+	if err != nil {
+		return backup.RestoreResult{}, err
+	}
+	res, err := store.Restore(root.RootID, rel, dstAbs, selector)
 	return res, mapBackupErr(err)
 }
 
-func mapBackupErr(err error) error {
-	if errors.Is(err, backup.ErrNotFound) {
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
-	}
-	if errors.Is(err, backup.ErrInvalidInput) {
-		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
-	}
-	return err
+func (idx *Index) History(ctx context.Context, targetPath, show string) (HistoryResponse, error) {
+	return runHistory(idx.cfg.Roots, func() map[string]string { return idx.activeRootAbsMap(ctx) }, idx.backups, targetPath, show)
 }
-
-func (idx *Index) getTargetByKey(ctx context.Context, targetKey string) (Target, error) {
-	t, err := scanTarget(idx.ro.QueryRowContext(ctx, `SELECT `+targetSelectCols+` FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id = t.root_id WHERE t.target_key = ? AND r.status = 'active'`, targetKey), idx.activeRootAbsMap(ctx))
+func (idx *Index) Restore(_ context.Context, targetPath, selector string) (backup.RestoreResult, error) {
+	return restoreWithStore(idx.cfg.Roots, idx.backups, targetPath, selector)
+}
+func mapBackupErr(err error) error {
+	switch {
+	case errors.Is(err, backup.ErrNotFound):
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	case errors.Is(err, backup.ErrInvalidInput):
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	default:
+		return err
+	}
+}
+func (idx *Index) getTargetByKeyWithRoots(ctx context.Context, targetKey string, rootAbsByID map[string]string) (Target, error) {
+	t, err := scanTarget(idx.ro.QueryRowContext(ctx, `SELECT `+targetSelectCols+` FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id = t.root_id WHERE t.target_key = ? AND r.status = 'active'`, targetKey), rootAbsByID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Target{}, ErrNotFound
 	}
 	return t, err
+}
+func (idx *Index) getTargetByKey(ctx context.Context, targetKey string) (Target, error) {
+	return idx.getTargetByKeyWithRoots(ctx, targetKey, idx.activeRootAbsMap(ctx))
 }

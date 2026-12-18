@@ -70,6 +70,15 @@ func targetHasAnyTag(targetTags, wantLower []string) bool {
 // Recall searches indexed targets using dual FTS5 (unicode61 + trigram), short-term
 // LIKE, exact filename/root:path lookup, and deterministic relevance + prior ranking.
 func (idx *Index) Recall(ctx context.Context, req RecallRequest) (RecallResponse, error) {
+	return idx.recall(ctx, req, false)
+}
+
+// RecallNonBlocking searches the committed snapshot without blocking on an active scan lock.
+func (idx *Index) RecallNonBlocking(ctx context.Context, req RecallRequest) (RecallResponse, error) {
+	return idx.recall(ctx, req, true)
+}
+
+func (idx *Index) recall(ctx context.Context, req RecallRequest, nonBlocking bool) (RecallResponse, error) {
 	limit := req.Limit
 	if limit <= 0 {
 		limit = defaultRecallLimit
@@ -81,7 +90,8 @@ func (idx *Index) Recall(ctx context.Context, req RecallRequest) (RecallResponse
 		}
 		return resp, nil
 	}
-	if err := idx.ensureRootsIndexed(ctx); err != nil {
+	indexing, err := idx.ensureRootsIndexed(ctx, nonBlocking)
+	if err != nil {
 		return resp, err
 	}
 	targets, err := idx.recallTargets(ctx, req, limit)
@@ -90,6 +100,9 @@ func (idx *Index) Recall(ctx context.Context, req RecallRequest) (RecallResponse
 	}
 	resp.Targets = targets
 	resp.Total = len(targets)
+	if indexing {
+		resp.Meta = indexingInProgressMeta()
+	}
 	return resp, nil
 }
 
@@ -437,11 +450,12 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		}
 	}
 
+	// Load active root paths BEFORE opening target rows so we never nest RO-pool queries.
+	rootAbsByID := idx.activeRootAbsMap(ctx)
 	rows, err := idx.ro.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	queryGroups := decomposeQueryGroups(req.Query)
 	type scoredTarget struct {
@@ -457,7 +471,6 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		explicit     bool
 		exactFile    bool
 	}
-	rootAbsByID := idx.activeRootAbsMap(ctx)
 	var cands []scoredTarget
 
 	for rows.Next() {
@@ -471,6 +484,7 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 			&t.InlinkCount, &t.Status, &t.LastIndexedAt, &t.UpdatedAt,
 			&enrichedSummary, &headingsText, &bodyExcerpt,
 		); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		ok, boost := scopeMatches(t.Scope, req.Scope)
@@ -479,7 +493,6 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		}
 		t.Path = filepath.Join(rootAbs, filepath.FromSlash(t.relPath))
 		t.ParentSkillPath = keyToAbsPath(t.parentSkillKey, t.RootID, rootAbs, rootAbsByID)
-		t.SupersededBy = keyToAbsPath(t.supersededByKey, t.RootID, rootAbs, rootAbsByID)
 		t.Tags = unmarshalStringSlice(tagsJSON)
 		t.Aliases = unmarshalStringSlice(aliasesJSON)
 
@@ -509,8 +522,10 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 			exactFile:    exactFile,
 		})
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	rerr := rows.Err()
+	rows.Close()
+	if rerr != nil {
+		return nil, rerr
 	}
 	if len(cands) == 0 {
 		return nil, nil
@@ -704,7 +719,7 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		}
 		parent, hasParent := scoredMap[t.parentSkillKey]
 		if !hasParent {
-			loaded, err := idx.getTargetByKey(ctx, t.parentSkillKey)
+			loaded, err := idx.getTargetByKeyWithRoots(ctx, t.parentSkillKey, rootAbsByID)
 			if err != nil {
 				continue
 			}
@@ -834,6 +849,7 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 	if len(out) > limit {
 		out = out[:limit]
 	}
+	idx.resolveTargetSuperseded(ctx, out, rootAbsByID)
 	return out, nil
 }
 

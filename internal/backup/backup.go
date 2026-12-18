@@ -30,6 +30,7 @@ type Store struct {
 	Now          func() time.Time
 	TouchFunc    func(path string) error // defaults to unix.UtimesNano(path, nil); injectable for tests
 	ListHook     func(dir string)        // optional test hook called before os.ReadDir in listDesc
+	ReadCopyHook func(path string)       // optional test hook called before reading a backup copy
 }
 
 type Entry struct {
@@ -103,7 +104,10 @@ func sha16Of(data []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func readCopy(e Entry) ([]byte, error) {
+func (s *Store) readCopy(e Entry) ([]byte, error) {
+	if s != nil && s.ReadCopyHook != nil {
+		s.ReadCopyHook(e.Path)
+	}
 	data, _, err := fsutil.ReadRegularFile(e.Path, 0)
 	if err != nil {
 		return nil, fmt.Errorf("read backup copy %q: %w", e.Filename, err)
@@ -164,14 +168,13 @@ func (s *Store) NewestSHA16(rootID, relPath string) (string, bool) {
 		return "", false
 	}
 	if entries, err := s.History(rootID, relPath); err == nil && len(entries) > 0 {
-		if _, rerr := readCopy(entries[0]); rerr == nil {
+		if _, rerr := s.readCopy(entries[0]); rerr == nil {
 			return entries[0].SHA16, true
 		}
 	}
 	return "", false
 }
 
-// CheckWritable verifies that s.Dir can be created and written to (used by doctor).
 func (s *Store) CheckWritable() error {
 	if s == nil || strings.TrimSpace(s.Dir) == "" {
 		return fmt.Errorf("backup dir is not configured")
@@ -186,7 +189,6 @@ func (s *Store) CheckWritable() error {
 	_ = tmp.Close()
 	return os.Remove(tmp.Name())
 }
-
 func (s *Store) pruneDir(bdir string, keep int, retain map[string]bool) error {
 	if keep <= 0 {
 		return nil
@@ -308,14 +310,14 @@ func (s *Store) History(rootID, relPath string) ([]Entry, error) {
 	return s.listDesc(bdir)
 }
 
-func selectVersion(entries []Entry, selector string, hasCur bool, curBytes []byte, label string) (Entry, []byte, []string, error) {
+func (s *Store) selectVersion(entries []Entry, selector string, hasCur bool, curBytes []byte, label string) (Entry, []byte, []string, error) {
 	if len(entries) == 0 {
 		return Entry{}, nil, nil, fmt.Errorf("%w: no backups for %s", ErrNotFound, label)
 	}
 	sel := strings.TrimSpace(selector)
 	if sel != "" && !strings.EqualFold(sel, "previous") {
 		if idx, err := strconv.Atoi(sel); err == nil && strconv.Itoa(idx) == sel && idx >= 1 && idx <= len(entries) {
-			data, err := readCopy(entries[idx-1])
+			data, err := s.readCopy(entries[idx-1])
 			return entries[idx-1], data, nil, err
 		}
 		selL := strings.ToLower(sel)
@@ -331,12 +333,12 @@ func selectVersion(entries []Entry, selector string, hasCur bool, curBytes []byt
 		if len(matches) > 1 {
 			return Entry{}, nil, nil, fmt.Errorf("%w: selector %q is ambiguous (%d versions match)", ErrInvalidInput, selector, len(matches))
 		}
-		data, err := readCopy(matches[0])
+		data, err := s.readCopy(matches[0])
 		return matches[0], data, nil, err
 	}
 	var warnings []string
 	for _, e := range entries {
-		eBytes, rerr := readCopy(e)
+		eBytes, rerr := s.readCopy(e)
 		if rerr != nil {
 			warnings = append(warnings, fmt.Sprintf("skipped %v", rerr))
 			continue
@@ -372,7 +374,7 @@ func (s *Store) ShowForPath(rootID, relPath, dstAbs, selector string) ([]byte, E
 	if label == "" {
 		label = rootID + "/" + fsutil.CleanRelPathExact(relPath)
 	}
-	chosen, data, warnings, err := selectVersion(entries, selector, hasCur, curBytes, label)
+	chosen, data, warnings, err := s.selectVersion(entries, selector, hasCur, curBytes, label)
 	return data, chosen, warnings, err
 }
 
@@ -385,7 +387,7 @@ func (s *Store) Show(rootID, relPath, selector string) ([]byte, Entry, error) {
 		if len(entries) < 2 {
 			return nil, Entry{}, fmt.Errorf("%w: no previous backup version", ErrNotFound)
 		}
-		chosen, data, _, err := selectVersion(entries[1:], "previous", false, nil, rootID+"/"+fsutil.CleanRelPathExact(relPath))
+		chosen, data, _, err := s.selectVersion(entries[1:], "previous", false, nil, rootID+"/"+fsutil.CleanRelPathExact(relPath))
 		return data, chosen, err
 	}
 	data, chosen, _, err := s.ShowForPath(rootID, relPath, "", selector)
@@ -420,7 +422,7 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	chosen, chosenBytes, warnings, err := selectVersion(entries, selector, hasCur, curBytes, dstAbs)
+	chosen, chosenBytes, warnings, err := s.selectVersion(entries, selector, hasCur, curBytes, dstAbs)
 	if err != nil {
 		return RestoreResult{}, err
 	}

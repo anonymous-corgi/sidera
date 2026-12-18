@@ -278,25 +278,33 @@ func TestPublicLibraryAPI(t *testing.T) {
 	}
 }
 
-// TestReadOnlyCommandsNeverMutateRoots is part of the regression test for v0.6.2 Bug 1:
-// recall, catalog, history, and doctor must never mutate knowledge_roots records.
+// TestReadOnlyCommandsNeverMutateRoots verifies Item 4 read-only semantics:
+//   - steady-state recall/catalog and history/restore/doctor never mutate knowledge_roots
+//   - transient FS errors never cause recall/catalog/doctor/history to delete or rewrite roots
+//   - config changes never cause history/restore/doctor to mutate roots, while recall/catalog
+//     run a normal guarded discover and return updated results.
 func TestReadOnlyCommandsNeverMutateRoots(t *testing.T) {
-	home := t.TempDir()
+	realHome := t.TempDir()
+	symParent := t.TempDir()
+	symHome := filepath.Join(symParent, "home-link")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
 	dbPath := filepath.Join(t.TempDir(), "ro.db")
 	t.Setenv("SIDERA_DB", dbPath)
 	t.Setenv("SIDERA_HOME", "")
 	t.Setenv("SIDERA_CONFIG", "")
 
-	docPath := filepath.Join(home, "docs", "guide.md")
+	docPath := filepath.Join(realHome, "docs", "guide.md")
 	_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
 	_ = os.WriteFile(docPath, []byte("# Guide\nro_mutation_probe\n"), 0o644)
 
-	cfgPath := filepath.Join(home, "sidera.yaml")
+	cfgPath := filepath.Join(realHome, "sidera.yaml")
 	cfg1 := "database: " + dbPath + "\nroots:\n  - {id: docs, path: docs, default_role: knowledge}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
 	if err := os.WriteFile(cfgPath, []byte(cfg1), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runCLI(t, "--home", home, "discover"); err != nil {
+	if _, _, err := runCLI(t, "--home", symHome, "discover"); err != nil {
 		t.Fatalf("discover: %v", err)
 	}
 
@@ -321,24 +329,173 @@ func TestReadOnlyCommandsNeverMutateRoots(t *testing.T) {
 	}
 	before := readRoots()
 
-	// Edit sidera.yaml to change roots (would trigger syncConfigRoots on a RW Open!).
-	_ = os.MkdirAll(filepath.Join(home, "other"), 0o755)
+	// 1. Steady-state read commands must never mutate knowledge_roots.
+	for _, args := range [][]string{
+		{"--home", symHome, "recall", "ro_mutation_probe"},
+		{"--home", symHome, "catalog", "--view", "roots"},
+		{"--home", symHome, "history", docPath},
+		{"--home", symHome, "doctor"},
+	} {
+		if _, _, err := runCLI(t, args...); err != nil {
+			t.Fatalf("steady-state %v failed: %v", args, err)
+		}
+		if after := readRoots(); after != before {
+			t.Fatalf("steady-state %v mutated knowledge_roots!\nbefore:\n%safter:\n%s", args, before, after)
+		}
+	}
+
+	// 2. Transient FS error on symlinked root must never delete or rewrite roots/targets.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(filepath.Join(realHome, "docs"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(filepath.Join(realHome, "docs"), 0o755) }()
+		out, _, err := runCLI(t, "--home", symHome, "recall", "ro_mutation_probe")
+		if err != nil || !strings.Contains(out, docPath) {
+			t.Fatalf("recall during transient FS outage failed: out=%q err=%v", out, err)
+		}
+		if _, _, err := runCLI(t, "--home", symHome, "catalog", "--view", "roots"); err != nil {
+			t.Fatalf("catalog during outage: %v", err)
+		}
+		if _, _, err := runCLI(t, "--home", symHome, "doctor"); err != nil {
+			t.Fatalf("doctor during outage: %v", err)
+		}
+		if after := readRoots(); after != before {
+			t.Fatalf("transient outage mutated knowledge_roots!\nbefore:\n%safter:\n%s", before, after)
+		}
+		_ = os.Chmod(filepath.Join(realHome, "docs"), 0o755)
+	}
+
+	// 3. After genuine config edit: history, restore, and doctor must NEVER mutate knowledge_roots;
+	//    recall and catalog run a guarded discover and reflect the new config!
+	otherDoc := filepath.Join(realHome, "other", "guide.md")
+	_ = os.MkdirAll(filepath.Dir(otherDoc), 0o755)
+	_ = os.WriteFile(otherDoc, []byte("# Other\nother_config_probe\n"), 0o644)
 	cfg2 := "database: " + dbPath + "\nroots:\n  - {id: docs, path: other, default_role: rule}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
 	if err := os.WriteFile(cfgPath, []byte(cfg2), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	for _, args := range [][]string{
-		{"--home", home, "recall", "ro_mutation_probe"},
-		{"--home", home, "catalog", "--view", "roots"},
-		{"--home", home, "history", filepath.Join(home, "other", "guide.md")},
-		{"--home", home, "doctor"},
+		{"--home", symHome, "history", otherDoc},
+		{"--home", symHome, "doctor"},
 	} {
 		if _, _, err := runCLI(t, args...); err != nil {
-			t.Fatalf("read-only %v failed: %v", args, err)
+			t.Fatalf("non-mutating %v failed: %v", args, err)
 		}
 		if after := readRoots(); after != before {
-			t.Fatalf("read-only %v mutated knowledge_roots!\nbefore:\n%safter:\n%s", args, before, after)
+			t.Fatalf("%v mutated knowledge_roots!\nbefore:\n%safter:\n%s", args, before, after)
 		}
+	}
+	// Restore on old out-of-root path must be rejected (P0-1) and leave knowledge_roots & file untouched.
+	_ = os.WriteFile(docPath, []byte("edited old file"), 0o644)
+	if _, _, err := runCLI(t, "--home", symHome, "restore", docPath, "1"); err == nil {
+		t.Fatal("expected restore on old out-of-root path to fail (P0-1)")
+	}
+	if b, _ := os.ReadFile(docPath); string(b) != "edited old file" {
+		t.Fatalf("P0-1: obsolete file was overwritten: %q", string(b))
+	}
+	if after := readRoots(); after != before {
+		t.Fatalf("restore mutated knowledge_roots!\nbefore:\n%safter:\n%s", before, after)
+	}
+
+	// recall and catalog detect config_hash/root change, run guarded discover, and return new role & file.
+	out, _, err := runCLI(t, "--home", symHome, "--json", "recall", "other_config_probe")
+	if err != nil {
+		t.Fatalf("recall after config change: %v", err)
+	}
+	if !strings.Contains(out, otherDoc) || !strings.Contains(out, `"rule"`) {
+		t.Fatalf("expected recall after config change to return new root/role, got:\n%s", out)
+	}
+}
+
+// TestCLIDBFreeRecoveryAndAutoBootstrap verifies Item 4 (F-P1-1, F-P1-2, P2-1) and Item 9 (exit 75).
+func TestCLIDBFreeRecoveryAndAutoBootstrap(t *testing.T) {
+	t.Setenv("SIDERA_HOME", "")
+	t.Setenv("SIDERA_CONFIG", "")
+	t.Setenv("SIDERA_DB", "")
+
+	// 1. init -> add root -> recall & catalog auto-bootstrap cleanly (F-P1-2).
+	home := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "boot.db")
+	t.Setenv("SIDERA_DB", dbPath)
+	if _, _, err := runCLI(t, "--home", home, "init"); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	docPath := filepath.Join(home, "kb", "platypus.md")
+	_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
+	_ = os.WriteFile(docPath, []byte("# Platypus\nplatypus_bootstrap_v1\n"), 0o644)
+	cfgYAML := "database: " + dbPath + "\nroots:\n  - {id: kb, path: kb, default_role: knowledge}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
+	if err := os.WriteFile(filepath.Join(home, "sidera.yaml"), []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runCLI(t, "--home", home, "recall", "platypus_bootstrap_v1")
+	if err != nil || !strings.Contains(out, docPath) {
+		t.Fatalf("recall after init+add-root failed: out=%q err=%v", out, err)
+	}
+
+	// Capture a second version so restore has a distinct previous copy.
+	_ = os.WriteFile(docPath, []byte("# Platypus\nplatypus_bootstrap_v2\n"), 0o644)
+	if _, _, err := runCLI(t, "--home", home, "discover"); err != nil {
+		t.Fatalf("discover v2: %v", err)
+	}
+
+	// 2. Delete the SQLite DB completely: history, restore, and doctor must ALL work WITHOUT the DB!
+	for _, suf := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(dbPath + suf)
+	}
+	docOut, docErr, err := runCLI(t, "--home", home, "doctor")
+	if err != nil || !strings.Contains(docErr, "not initialized") {
+		t.Fatalf("doctor with missing DB: out=%q stderr=%q err=%v", docOut, docErr, err)
+	}
+	if _, serr := os.Stat(dbPath); !os.IsNotExist(serr) {
+		t.Fatalf("doctor must not create missing DB, stat err=%v", serr)
+	}
+	histOut, _, err := runCLI(t, "--home", home, "history", docPath)
+	if err != nil || len(strings.Split(strings.TrimSpace(histOut), "\n")) < 2 {
+		t.Fatalf("history without DB failed: out=%q err=%v", histOut, err)
+	}
+	if _, _, err := runCLI(t, "--home", home, "restore", docPath); err != nil {
+		t.Fatalf("restore without DB failed: %v", err)
+	}
+	if got, _ := os.ReadFile(docPath); !strings.Contains(string(got), "platypus_bootstrap_v1") {
+		t.Fatalf("restore without DB content=%q", string(got))
+	}
+	if _, serr := os.Stat(dbPath); !os.IsNotExist(serr) {
+		t.Fatalf("history/restore must not create DB, stat err=%v", serr)
+	}
+
+	// 3. Older schema 603 DB: doctor, history, restore succeed without mutating schema;
+	//    recall transparently upgrades and answers!
+	if _, _, err := runCLI(t, "--home", home, "discover"); err != nil {
+		t.Fatalf("discover to recreate DB: %v", err)
+	}
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 603`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	if _, stderr, err := runCLI(t, "--home", home, "doctor"); err != nil || !strings.Contains(stderr, "older schema version 603") {
+		t.Fatalf("doctor on 603 DB: stderr=%q err=%v", stderr, err)
+	}
+	if _, _, err := runCLI(t, "--home", home, "history", docPath); err != nil {
+		t.Fatalf("history on 603 DB failed: %v", err)
+	}
+	if _, _, err := runCLI(t, "--home", home, "restore", docPath); err != nil {
+		t.Fatalf("restore on 603 DB failed: %v", err)
+	}
+	out, _, err = runCLI(t, "--home", home, "recall", "platypus_bootstrap")
+	if err != nil || !strings.Contains(out, docPath) {
+		t.Fatalf("recall on 603 DB failed to upgrade+answer: out=%q err=%v", out, err)
+	}
+
+	// 4. Item 9: ErrAborted maps to ExitTempFail (75).
+	if code := cli.ExitCodeForError(index.ErrAborted); code != 75 || cli.ExitTempFail != 75 {
+		t.Fatalf("ExitCodeForError(ErrAborted)=%d want 75", code)
 	}
 }

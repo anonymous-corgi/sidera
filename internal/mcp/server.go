@@ -54,8 +54,8 @@ func NewServer(idx *index.Index, opts Options) *mcp.Server {
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "sidera", Version: ver}, &mcp.ServerOptions{Instructions: serverInstructions})
 	addTool(s, "sidera_discover", "Scan all configured roots, update the local SQLite FTS5 index, and capture plain-copy backups of changed files.", idx.Discover)
-	addTool(s, "sidera_recall", "Search indexed files across roots with dual FTS5 (unicode61 + CJK trigram), short-term LIKE, filename/path matching, and ranking.", idx.Recall)
-	addTool(s, "sidera_catalog", "Inspect read-only catalog views: l0 (default atlas), index (compact doc map), roots, or targets (with optional changed_since).", idx.Catalog)
+	addTool(s, "sidera_recall", "Search indexed files across roots with dual FTS5 (unicode61 + CJK trigram), short-term LIKE, filename/path matching, and ranking.", idx.RecallNonBlocking)
+	addTool(s, "sidera_catalog", "Inspect read-only catalog views: l0 (default atlas), index (compact doc map), roots, or targets (with optional changed_since).", idx.CatalogNonBlocking)
 	addTool(s, "sidera_history", "List content-addressed backup versions for an absolute file path, or pass show=<index|sha-prefix|previous> to read raw bytes.", func(ctx context.Context, in HistoryRequest) (index.HistoryResponse, error) {
 		return idx.History(ctx, in.Path, in.Show)
 	})
@@ -72,15 +72,13 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 	scanCtx, cancelScan := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	if opts.AutoScan > 0 {
-		logOut := opts.LogWriter
+		logOut, warnInterval, lastLogged := opts.LogWriter, opts.WarnInterval, make(map[string]time.Time)
 		if logOut == nil {
 			logOut = os.Stderr
 		}
-		warnInterval := opts.WarnInterval
 		if warnInterval <= 0 {
 			warnInterval = defaultWarnInterval
 		}
-		lastLogged := make(map[string]time.Time)
 		logRateLimited := func(key, msg string) {
 			now := time.Now()
 			if prev, ok := lastLogged[key]; ok && now.Sub(prev) < warnInterval {
@@ -96,16 +94,15 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 			lastLogged[key] = now
 			fmt.Fprintln(logOut, msg)
 		}
-		runTick := func() {
-			res, ran, err := idx.AutoScanTick(scanCtx, opts.AutoScan)
+		logResult := func(res index.DiscoverResult, err error) {
 			if err != nil {
 				if scanCtx.Err() == nil {
 					logRateLimited("err:"+err.Error(), fmt.Sprintf("sidera auto-scan error: %v", err))
 				}
 				return
 			}
-			if !ran {
-				return
+			if res.Status == "aborted" {
+				logRateLimited("aborted", fmt.Sprintf("sidera auto-scan aborted after retry: %s", strings.Join(res.Warnings, "; ")))
 			}
 			if res.BackupFailures > 0 {
 				logRateLimited("backup_failures", fmt.Sprintf("sidera auto-scan warning: %d backup failure(s) (status=%s)", res.BackupFailures, res.Status))
@@ -114,10 +111,16 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 				logRateLimited("warn:"+w, fmt.Sprintf("sidera auto-scan warning: %s", w))
 			}
 		}
+		startupRun, startupStarted, startupErr := idx.TryStartScan(scanCtx)
+		if startupErr != nil {
+			logResult(index.DiscoverResult{}, startupErr)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runTick()
+			if startupStarted {
+				logResult(startupRun())
+			}
 			ticker := time.NewTicker(opts.AutoScan)
 			defer ticker.Stop()
 			for {
@@ -125,7 +128,9 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 				case <-scanCtx.Done():
 					return
 				case <-ticker.C:
-					runTick()
+					if res, ran, err := idx.AutoScanTick(scanCtx, opts.AutoScan); err != nil || ran {
+						logResult(res, err)
+					}
 				}
 			}
 		}()

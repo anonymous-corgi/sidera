@@ -45,7 +45,7 @@ scan_roots:
 
 ```yaml
 # `home` is optional — omit it to default to the directory containing sidera.yaml.
-# `database` is optional — omit it to default to ~/.local/share/sidera/<home-slug>-<sha8>.db.
+# `database` is optional — omit it to default to ~/.local/share/sidera/<home-slug>-<sha8>-s604.db.
 roots:
   - {id: llm-context, path: llm-context, default_role: skill, exclude: ["evolution/**"]}
   - id: korgi-workflow
@@ -59,12 +59,12 @@ backup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 5m}
 Key differences:
 - Top-level `home` is optional (`sidera init` omits `home:` unless `--home` is passed, in which case it stores the absolute path); relative `roots[].path`, `backup.dir`, and `database` resolve against `home`.
 - `write_roots` + `scan_roots` merge into a single `roots` list (`id`, `path`, `default_role`, `exclude`, `role_rules`). Per-root `role_rules` (`glob`, `role`, `volatility`, `knowledge_kind`) is preserved unchanged.
-- `database` is a plain string path (optional; defaults to `~/.local/share/sidera/<home-slug>-<sha8>.db`, enforced on local disk).
+- `database` is a plain string path (optional; defaults to `~/.local/share/sidera/<home-slug>-<sha8>-s604.db`, enforced on local disk).
 - `backup.keep` must be `0` (disabled) or `>= 2` (default `10`); `backup.auto_scan` must be `0` (disabled) or `>= 10s`. Copies are content-addressed (`<sha16><ext>`), ordered by `mtime`, and selected via 1-based index, `sha` prefix, or `previous`.
 - Precedence:
   - Config file: `--config` > `<--home>/sidera.yaml` > `SIDERA_CONFIG` > `<SIDERA_HOME>/sidera.yaml` > `<DefaultHome>/sidera.yaml`
   - Home directory: `--home` > `SIDERA_HOME` > `home:` in YAML (relative resolves against config dir) > directory containing `sidera.yaml` (or default home)
-  - Database path: `SIDERA_DB` > `database:` in YAML > `~/.local/share/sidera/<home-slug>-<sha8>.db`
+  - Database path: `SIDERA_DB` > `database:` in YAML > `~/.local/share/sidera/<home-slug>-<sha8>-s604.db`
 
 ## CLI & MCP Migration
 
@@ -85,7 +85,7 @@ v0.6.2 stamps its cache with `PRAGMA application_id = 0x53445241` (`"SDRA"`), `P
 
 To upgrade cleanly:
 1. Archive or move your old v0.5 `.db` file aside (if you ever need old v0.5 memories or curation logs, inspect that backup with the v0.5 binary or `sqlite3`).
-2. Either omit `database:` in `sidera.yaml` to use the new per-home default (`~/.local/share/sidera/<home-slug>-<sha8>.db`), or point `database:` at a new path.
+2. Either omit `database:` in `sidera.yaml` to use the new per-home default (`~/.local/share/sidera/<home-slug>-<sha8>-s604.db`), or point `database:` at a new path.
 3. Run `sidera discover` to build the fresh v0.6 index cache.
 
 Need the old v0.5 codebase? It is archived at git tag `v0.5.0-legacy` / branch `legacy/v0.5`.

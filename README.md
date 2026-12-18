@@ -8,9 +8,9 @@ Files under your configured roots are the source of truth. Agents edit files dir
 
 - **Zero-regression search & ranking**: Dual SQLite FTS5 (`unicode61` + `trigram`), CJK particle subrun segmentation, short-term `LIKE` fallback, exact filename / path matching, IDF-weighted query coverage, per-root `role_rules`, role priors, scope boosts, authority weights, inlink boosts, stateful freshness decay, skill sub-asset grouping, version family heuristics, and `--explain` score breakdowns. Every `recall` and `catalog` result identifies files by absolute filesystem `path` (with `root_id` as an attribute).
 - **Catalog views**: `l0` (token-budgeted atlas showing roots with absolute paths, scopes, and targets), `index` (compact one-line-per-doc map with `--max-tokens`), `roots`, and `targets` (with `--changed-since 24h` / `7d`, which automatically implies `--view targets`).
-- **Race-free content-addressed safety backups**: Every `discover` (and background `mcp` auto-scan, including an immediate non-blocking scan at `sidera mcp` startup) snapshots regular non-binary files under each root (not bounded by the index depth limit of 5), skipping configured `exclude` globs, dot directories (e.g. `.git`), common VCS/build/vendor directories (`node_modules`, `vendor`, `dist`, `build`, `target`, `__pycache__`), and files over `max_file_bytes` (default 1 MiB) — see [Backup Design](docs/design.md#plain-copy-backup-design). Copies live at `<home>/.sidera/backup/<root_id>/<rel_path>/<sha16><ext>` (ordered by mtime, published atomically via temp + `fsync` + `rename`, zero writes on unchanged files, pruned deterministically to `keep`). Torn or corrupted existing copies (whose SHA-256 prefix does not match their filename) are repaired atomically on capture and skipped with a warning during `previous` selection. Inspect with `history <abs-path>` and undo with `restore <abs-path>` (`history --show previous` and `restore previous` select the same version; prefer sha prefixes over numeric indexes when auto-scan is active).
-- **Safe rebuildable local cache**: SQLite WAL database defaults to `~/.local/share/sidera/<home-slug>-<sha8>.db` on local disk (`statfs` refuses NFS/FUSE). Read-only commands (`recall`, `catalog`, `history`, `doctor`) never acquire `<db>.scan.lock` and never mutate `knowledge_roots` records. Normal opens skip `PRAGMA quick_check` for fast startup (`doctor` and `discover --rebuild` run `PRAGMA quick_check`). Sidera never unlinks a database file; it verifies `PRAGMA application_id`, readable `user_version` (refusing newer schemas rather than dropping them), and `sidera_meta['home']` before any transactional in-place rebuild, refusing foreign files, legacy v0.5 DBs, other homes, and unreadable caches with an actionable error.
-- **Minimal MCP server**: 5 stdio tools (`sidera_discover`, `sidera_recall`, `sidera_catalog`, `sidera_history`, `sidera_restore`), no auth/actor ceremony, optional background `auto_scan` (`0` disables; minimum `10s`) with one immediate non-blocking scan at startup.
+- **Content-addressed safety backups**: Every `discover` (and background `mcp` auto-scan, including an immediate non-blocking scan at `sidera mcp` startup) snapshots regular non-binary files under each root (not bounded by the index depth limit of 5), skipping configured `exclude` globs, dot directories (e.g. `.git`), common VCS/build/vendor directories (`node_modules`, `vendor`, `dist`, `build`, `target`, `__pycache__`), and files over `max_file_bytes` (default 1 MiB) — see [Backup Design](docs/design.md#plain-copy-backup-design). Copies live at `<home>/.sidera/backup/<root_id>/<rel_path>/<sha16><ext>` (ordered by mtime, published atomically via temp + file `fsync` + `rename`, zero writes on unchanged files, pruned deterministically to `keep`; concurrent captures of identical bytes converge safely, while concurrent `restore` calls targeting the same file with different selectors are not serialized across processes and parent directory `fsync` errors are best-effort). Torn or corrupted existing copies (whose SHA-256 prefix does not match their filename) are repaired atomically on capture and skipped with a warning during `previous` selection. Inspect with `history <abs-path>` and undo with `restore <abs-path>` — both work directly from `sidera.yaml` and the backup store without needing the SQLite cache (`history --show previous` and `restore previous` select the same version; prefer sha prefixes over numeric indexes when auto-scan is active).
+- **Safe rebuildable local cache**: SQLite WAL database defaults to `~/.local/share/sidera/<home-slug>-<sha8>-s604.db` on local disk (`statfs` refuses NFS/FUSE; the `-s604` suffix isolates default caches by schema generation). `history`, `restore`, and `doctor` never mutate root records; `recall` and `catalog` stay strictly read-only (`OpenReadOnly`) in steady state and never delete/rewrite root or target records on transient FS errors, while transparently running a guarded `discover` when the cache is missing, older-schema, unscanned, or its root config changed. Normal opens skip `PRAGMA quick_check` for fast startup (`doctor` and `discover --rebuild` run `PRAGMA quick_check`). Sidera never unlinks a database file; it verifies `PRAGMA application_id`, readable `user_version` (refusing newer schemas rather than dropping them), and `sidera_meta['home']` before any transactional in-place rebuild, refusing foreign files, legacy v0.5 DBs, other homes, and unreadable caches with an actionable error.
+- **Minimal MCP server**: 5 stdio tools (`sidera_discover`, `sidera_recall`, `sidera_catalog`, `sidera_history`, `sidera_restore`), no auth/actor ceremony, optional background `auto_scan` (`0` disables; minimum `10s`) with one immediate non-blocking startup scan (bypassing the cadence throttle while skipping if a scan is already running). While any scan holds `<db>.scan.lock`, MCP `sidera_recall` and `sidera_catalog` serve the committed snapshot immediately with an `indexing_in_progress` note rather than blocking.
 
 ## Install
 
@@ -22,7 +22,7 @@ CGO_ENABLED=0 go build -trimpath -o ~/bin/sidera ./cmd/sidera
 
 ```yaml
 # `home` is optional (defaults to the directory containing sidera.yaml).
-# `database` is optional (defaults to ~/.local/share/sidera/<home-slug>-<sha8>.db).
+# `database` is optional (defaults to ~/.local/share/sidera/<home-slug>-<sha8>-s604.db).
 roots:
   - id: llm-context
     path: llm-context
@@ -45,7 +45,7 @@ backup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 5m}
 | --- | --- |
 | Config file | `--config` > `<--home>/sidera.yaml` > `SIDERA_CONFIG` > `<SIDERA_HOME>/sidera.yaml` > `<DefaultHome>/sidera.yaml` |
 | Home directory | `--home` > `SIDERA_HOME` > `home:` in YAML (relative resolves against config dir) > directory containing `sidera.yaml` (or default home) |
-| Database path | `SIDERA_DB` > `database:` in YAML > `~/.local/share/sidera/<home-slug>-<sha8>.db` |
+| Database path | `SIDERA_DB` > `database:` in YAML > `~/.local/share/sidera/<home-slug>-<sha8>-s604.db` |
 
 - `scan_workers` controls parallel filesystem walk/stat/hash/backup workers (default `16`, min `1`).
 - Relative `roots[].path`, `backup.dir`, and `database` paths resolve against `home`.
@@ -88,8 +88,9 @@ sidera version
 | --- | --- |
 | `0` | Success |
 | `1` | Internal / I/O error (including DB ownership/inspection refusal or failed restore capture) |
-| `2` | Invalid input, flags, or config (including legacy v0.5 config keys) |
+| `2` | Invalid input, flags, or config (including legacy v0.5 config keys or non-normalized paths) |
 | `3` | Target or backup version not found |
+| `75` | Temporary conflict: `discover` commit aborted after automatic retry due to concurrent config/schema/generation drift (re-run `sidera discover`) |
 
 ## MCP Server
 

@@ -39,30 +39,31 @@ func NewRootCmd() *cobra.Command {
 	var cfgPath, homeDir string
 	var asJSON bool
 
-	withIndex := func(ctx context.Context, mode string, fn func(*index.Index, config.Config) error) error {
+	withCfg := func(fn func(config.Config) error) error {
 		cfg, err := config.Load(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
 		if err != nil {
 			return err
 		}
-		if mode == "ro-or-bootstrap" {
-			if _, serr := os.Stat(cfg.Database); os.IsNotExist(serr) {
-				mode = "rw"
-			} else {
-				mode = "ro"
+		return fn(cfg)
+	}
+	withIndex := func(ctx context.Context, mode string, fn func(*index.Index, config.Config) error) error {
+		return withCfg(func(cfg config.Config) error {
+			openFn := index.Open
+			switch mode {
+			case "rebuild":
+				openFn = index.OpenForRebuild
+			case "ro":
+				openFn = index.OpenReadOnly
+			case "read-cmd":
+				openFn = index.OpenForReadCommand
 			}
-		}
-		openFn := index.Open
-		if mode == "rebuild" {
-			openFn = index.OpenForRebuild
-		} else if mode == "ro" {
-			openFn = index.OpenReadOnly
-		}
-		idx, err := openFn(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		defer idx.Close()
-		return fn(idx, cfg)
+			idx, err := openFn(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			defer idx.Close()
+			return fn(idx, cfg)
+		})
 	}
 	emit := func(cmd *cobra.Command, v any, warns []string, textFn func(io.Writer)) error {
 		if asJSON {
@@ -129,7 +130,7 @@ func NewRootCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return emit(cmd, res, res.Warnings, func(w io.Writer) {
+				if err := emit(cmd, res, res.Warnings, func(w io.Writer) {
 					if res.BackupFailures > 0 || res.Status != "ok" {
 						fmt.Fprintf(w, "indexed=%d removed=%d links=%d backups=%d backup_failures=%d skipped=%d status=%s\n",
 							res.IndexedCount, res.RemovedCount, res.LinksIndexed, res.BackupsCaptured, res.BackupFailures, res.SkippedFiles, res.Status)
@@ -137,7 +138,13 @@ func NewRootCmd() *cobra.Command {
 						fmt.Fprintf(w, "indexed=%d removed=%d links=%d backups=%d skipped=%d\n",
 							res.IndexedCount, res.RemovedCount, res.LinksIndexed, res.BackupsCaptured, res.SkippedFiles)
 					}
-				})
+				}); err != nil {
+					return err
+				}
+				if res.Status == "aborted" {
+					return fmt.Errorf("%w: discover commit aborted after retry; re-run 'sidera discover'", index.ErrAborted)
+				}
+				return nil
 			})
 		},
 	}
@@ -147,7 +154,7 @@ func NewRootCmd() *cobra.Command {
 	recallCmd := &cobra.Command{
 		Use: "recall [query]", Short: "Search indexed files with dual FTS5, CJK trigram, path lookup, and ranking",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), "ro-or-bootstrap", func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), "read-cmd", func(idx *index.Index, _ config.Config) error {
 				req := recReq
 				req.Query = strings.Join(args, " ")
 				resp, err := idx.Recall(cmd.Context(), req)
@@ -170,7 +177,7 @@ func NewRootCmd() *cobra.Command {
 	catCmd := &cobra.Command{
 		Use: "catalog", Short: "Inspect read-only catalog views: l0, index, roots, targets",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), "ro-or-bootstrap", func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), "read-cmd", func(idx *index.Index, _ config.Config) error {
 				resp, err := idx.Catalog(cmd.Context(), catReq)
 				if err != nil {
 					return err
@@ -190,8 +197,8 @@ func NewRootCmd() *cobra.Command {
 	historyCmd := &cobra.Command{
 		Use: "history <path>", Short: "List backup copies for an absolute file path, or output one copy with --show", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), "ro", func(idx *index.Index, _ config.Config) error {
-				resp, err := idx.History(cmd.Context(), args[0], histShow)
+			return withCfg(func(cfg config.Config) error {
+				resp, err := index.HistoryFromConfig(cmd.Context(), cfg, args[0], histShow)
 				if err != nil {
 					return err
 				}
@@ -216,12 +223,12 @@ func NewRootCmd() *cobra.Command {
 	restoreCmd := &cobra.Command{
 		Use: "restore <path> [<index|sha-prefix|previous>]", Short: "Restore a previous (or selected) backup copy for an absolute file path", Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), "ro", func(idx *index.Index, _ config.Config) error {
+			return withCfg(func(cfg config.Config) error {
 				sel := ""
 				if len(args) == 2 {
 					sel = args[1]
 				}
-				res, err := idx.Restore(cmd.Context(), args[0], sel)
+				res, err := index.RestoreFromConfig(cmd.Context(), cfg, args[0], sel)
 				if err != nil {
 					return err
 				}
@@ -232,8 +239,7 @@ func NewRootCmd() *cobra.Command {
 					} else if res.CurrentAlreadyBackedUp {
 						extra = " (current already backed up)"
 					}
-					fmt.Fprintf(w, "restored %s from %s (%s, %d bytes, mode %s)%s\n",
-						res.Path, res.RestoredFrom.SHA16, res.RestoredFrom.ModTime, res.Bytes, res.Mode, extra)
+					fmt.Fprintf(w, "restored %s from %s (%s, %d bytes, mode %s)%s\n", res.Path, res.RestoredFrom.SHA16, res.RestoredFrom.ModTime, res.Bytes, res.Mode, extra)
 				})
 			})
 		},
@@ -242,8 +248,8 @@ func NewRootCmd() *cobra.Command {
 	doctorCmd := &cobra.Command{
 		Use: "doctor", Short: "Check config, roots, backup store, and SQLite FTS5 health",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), "ro", func(idx *index.Index, _ config.Config) error {
-				res, err := idx.Doctor(cmd.Context())
+			return withCfg(func(cfg config.Config) error {
+				res, err := index.DoctorFromConfig(cmd.Context(), cfg)
 				if err != nil {
 					return err
 				}

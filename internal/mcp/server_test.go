@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/internal/index"
 	mcpadapter "github.com/anonymous-corgi/sidera/internal/mcp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -427,6 +428,268 @@ func TestMCPStartupScanRunsImmediatelyAndNonBlocking(t *testing.T) {
 	}
 	if tc, ok := recRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, docPath) {
 		t.Fatalf("sidera_recall after startup scan unexpected: %+v", recRes.Content)
+	}
+
+	cancel()
+	_ = session.Close()
+	<-srvDone
+}
+
+// TestMCPStartupScanBypassesCadenceThrottleOnRecentIdleDB is the regression test for P1-2 (first half):
+// even when last_scan_at is very recent (< auto_scan/2), MCP startup still runs one immediate
+// discover to capture fresh edits (only skipping if another scan actually holds .scan.lock).
+func TestMCPStartupScanBypassesCadenceThrottleOnRecentIdleDB(t *testing.T) {
+	home := t.TempDir()
+	v1Path := filepath.Join(home, "kb", "v1.md")
+	freshPath := filepath.Join(home, "kb", "fresh_edit.md")
+	_ = os.MkdirAll(filepath.Dir(v1Path), 0o755)
+	_ = os.WriteFile(v1Path, []byte("# V1\nexisting doc\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Home = home
+	cfg.Database = filepath.Join(t.TempDir(), "recent-startup.db")
+	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	// Run a discover right now so last_scan_at is < 1 second old (far less than 5m / 2).
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a brand-new file immediately after discover.
+	_ = os.WriteFile(freshPath, []byte("# Fresh\nstartup_bypass_cadence_probe\n"), 0o644)
+
+	srvTransport, cliTransport := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
+			Version:  "0.6.2",
+			AutoScan: 5 * time.Minute,
+		})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "recent-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cliTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	captured := false
+	for time.Now().Before(deadline) {
+		if entries, err := idx.Backup().History("kb", "fresh_edit.md"); err == nil && len(entries) == 1 {
+			captured = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !captured {
+		t.Fatal("MCP startup scan skipped fresh_edit.md due to cadence throttle despite idle scan lock")
+	}
+
+	cancel()
+	_ = session.Close()
+	<-srvDone
+}
+
+// TestMCPReadToolsNonBlockingDuringActiveScanLock is the regression test for P1-2 (second half):
+// while a scan holds <db>.scan.lock on a fresh/unindexed DB, MCP sidera_recall and sidera_catalog
+// must NOT block on .scan.lock; they immediately serve the committed snapshot with an indexing note.
+func TestMCPReadToolsNonBlockingDuringActiveScanLock(t *testing.T) {
+	home := t.TempDir()
+	docPath := filepath.Join(home, "kb", "doc.md")
+	_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
+	_ = os.WriteFile(docPath, []byte("# Doc\nnonblocking_mcp_probe\n"), 0o644)
+
+	dbPath := filepath.Join(t.TempDir(), "paused-first-scan.db")
+	cfg := config.Default()
+	cfg.Home = home
+	cfg.Database = dbPath
+	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	// Hold <db>.scan.lock to simulate a paused first scan on an unindexed DB.
+	unlock, acquired, err := fsutil.TryAcquireFileLock(dbPath + ".scan.lock")
+	if err != nil || !acquired {
+		t.Fatalf("acquire scan lock: acquired=%v err=%v", acquired, err)
+	}
+	defer func() { _ = unlock() }()
+
+	srvTransport, cliTransport := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
+			Version:  "0.6.2",
+			AutoScan: 5 * time.Minute,
+		})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "nb-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cliTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	callCtx, callCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer callCancel()
+
+	recRes, err := session.CallTool(callCtx, &mcp.CallToolParams{Name: "sidera_recall", Arguments: map[string]any{"query": "nonblocking_mcp_probe"}})
+	if err != nil || recRes.IsError || len(recRes.Content) == 0 {
+		t.Fatalf("sidera_recall blocked or failed while scan lock held: res=%+v err=%v", recRes, err)
+	}
+	if tc, ok := recRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, "indexing_in_progress") || !strings.Contains(tc.Text, "indexing in progress") {
+		t.Fatalf("sidera_recall missing indexing_in_progress note: %+v", recRes.Content)
+	}
+
+	for _, view := range []string{"l0", "targets", "roots", "index"} {
+		catRes, err := session.CallTool(callCtx, &mcp.CallToolParams{Name: "sidera_catalog", Arguments: map[string]any{"view": view}})
+		if err != nil || catRes.IsError || len(catRes.Content) == 0 {
+			t.Fatalf("sidera_catalog(%s) blocked or failed while scan lock held: res=%+v err=%v", view, catRes, err)
+		}
+		if tc, ok := catRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, "indexing_in_progress") {
+			t.Fatalf("sidera_catalog(%s) missing indexing_in_progress note: %+v", view, catRes.Content)
+		}
+	}
+
+	// Release lock, run discover, and verify reads now return the doc without the indexing note.
+	_ = unlock()
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_discover", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("sidera_discover after unlock: %v", err)
+	}
+	recAfter, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_recall", Arguments: map[string]any{"query": "nonblocking_mcp_probe"}})
+	if err != nil || recAfter.IsError || len(recAfter.Content) == 0 {
+		t.Fatalf("sidera_recall after discover: res=%+v err=%v", recAfter, err)
+	}
+	if tc, ok := recAfter.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, docPath) || strings.Contains(tc.Text, "indexing_in_progress") {
+		t.Fatalf("sidera_recall after discover unexpected: %+v", recAfter.Content)
+	}
+
+	cancel()
+	_ = session.Close()
+	<-srvDone
+}
+
+// TestMCPOutputsHaveNoNonAbsoluteIdentifiersOrTargetID is the MCP structural JSON check for P1-4 / fable P2-1.
+func TestMCPOutputsHaveNoNonAbsoluteIdentifiersOrTargetID(t *testing.T) {
+	home := t.TempDir()
+	polV2 := filepath.Join(home, "kb", "policy-v2.md")
+	polOld := filepath.Join(home, "kb", "policy-old.md")
+	polBad := filepath.Join(home, "kb", "policy-bad.md")
+	_ = os.MkdirAll(filepath.Dir(polV2), 0o755)
+	_ = os.WriteFile(polV2, []byte("# Policy v2\nmcp_struct_probe live\n"), 0o644)
+	_ = os.WriteFile(polOld, []byte("---\ncanonical_status: superseded\nsuperseded_by: policy-v2.md\n---\n# Policy Old\nmcp_struct_probe old\n"), 0o644)
+	_ = os.WriteFile(polBad, []byte("---\ncanonical_status: superseded\nsuperseded_by: removed:gone.md\n---\n# Policy Bad\nmcp_struct_probe bad\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Home = home
+	cfg.Database = filepath.Join(t.TempDir(), "mcp-struct.db")
+	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	srvTransport, cliTransport := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{Version: "0.6.2", AutoScan: 0})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "struct-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cliTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_discover", Arguments: map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkJSON := func(label, raw string) {
+		t.Helper()
+		var decoded any
+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+			t.Fatalf("%s invalid json: %v\n%s", label, err, raw)
+		}
+		var walk func(node any, where string)
+		walk = func(node any, where string) {
+			switch x := node.(type) {
+			case map[string]any:
+				for k, v := range x {
+					if k == "target_id" || k == "target_key" || k == "rel_path" {
+						t.Fatalf("%s.%s: forbidden key %q in MCP output: %s", label, where, k, raw)
+					}
+					if k == "path" || k == "parent_skill_path" || k == "superseded_by" {
+						if s, ok := v.(string); !ok || !strings.HasPrefix(s, "/") {
+							t.Fatalf("%s.%s.%s: non-absolute %#v in %s", label, where, k, v, raw)
+						}
+					}
+					walk(v, where+"."+k)
+				}
+			case []any:
+				for _, elem := range x {
+					walk(elem, where)
+				}
+			}
+		}
+		walk(decoded, "root")
+	}
+
+	for _, call := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"sidera_recall", map[string]any{"query": "mcp_struct_probe", "include_superseded": true}},
+		{"sidera_catalog", map[string]any{"view": "l0"}},
+		{"sidera_catalog", map[string]any{"view": "index"}},
+		{"sidera_catalog", map[string]any{"view": "roots"}},
+		{"sidera_catalog", map[string]any{"view": "targets"}},
+		{"sidera_history", map[string]any{"path": polV2}},
+	} {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: call.name, Arguments: call.args})
+		if err != nil || res.IsError || len(res.Content) == 0 {
+			t.Fatalf("%s(%v) failed: %+v err=%v", call.name, call.args, res, err)
+		}
+		tc, ok := res.Content[0].(*mcp.TextContent)
+		if !ok {
+			t.Fatalf("%s non-text content: %+v", call.name, res.Content)
+		}
+		checkJSON(call.name, tc.Text)
+		if call.name == "sidera_recall" {
+			if strings.Contains(tc.Text, "removed:gone.md") {
+				t.Fatalf("unresolved superseded_by leaked into MCP recall: %s", tc.Text)
+			}
+			if !strings.Contains(tc.Text, `"superseded_by":"`+polV2+`"`) {
+				t.Fatalf("expected resolved absolute superseded_by %q in MCP recall: %s", polV2, tc.Text)
+			}
+		}
 	}
 
 	cancel()

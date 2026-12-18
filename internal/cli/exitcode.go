@@ -15,12 +15,15 @@ const (
 	ExitInternal = 1
 	ExitUsage    = 2
 	ExitNotFound = 3
+	ExitTempFail = 75
 )
 
 func ExitCodeForError(err error) int {
 	switch {
 	case err == nil:
 		return ExitOK
+	case errors.Is(err, index.ErrAborted):
+		return ExitTempFail
 	case errors.Is(err, index.ErrNotFound), errors.Is(err, backup.ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		return ExitNotFound
 	case errors.Is(err, config.ErrInvalidConfig), errors.Is(err, index.ErrInvalidInput), errors.Is(err, backup.ErrInvalidInput):

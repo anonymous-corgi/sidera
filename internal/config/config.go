@@ -27,6 +27,7 @@ const (
 	DefaultAutoScan      = 5 * time.Minute
 	MinAutoScan          = 10 * time.Second
 	DefaultScanWorkers   = 16
+	SchemaVersion        = 604
 	MigrationDocHintPath = "docs/migrating-from-0.5.md"
 )
 
@@ -184,7 +185,7 @@ func DefaultDBPathForHome(home string) string {
 		slug = "home"
 	}
 	sum := sha256.Sum256([]byte(canon))
-	return fmt.Sprintf("~/.local/share/sidera/%s-%s.db", slug, hex.EncodeToString(sum[:4]))
+	return fmt.Sprintf("~/.local/share/sidera/%s-%s-s%d.db", slug, hex.EncodeToString(sum[:4]), SchemaVersion)
 }
 
 func resolvePath(baseDir, raw string) (string, error) {
