@@ -457,15 +457,16 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		explicit     bool
 		exactFile    bool
 	}
+	rootAbsByID := idx.activeRootAbsMap(ctx)
 	var cands []scoredTarget
 
 	for rows.Next() {
 		var t Target
 		var rootAbs, tagsJSON, aliasesJSON, enrichedSummary, headingsText, bodyExcerpt string
 		if err := rows.Scan(
-			&t.TargetID, &t.TargetKey, &t.RootID, &t.RelPath, &rootAbs,
-			&t.FamilyKey, &t.ParentSkillKey, &t.Role, &t.Scope, &t.Title, &t.Summary,
-			&tagsJSON, &aliasesJSON, &t.KnowledgeKind, &t.Volatility, &t.CanonicalStatus, &t.SupersededBy,
+			&t.TargetID, &t.targetKey, &t.RootID, &t.relPath, &rootAbs,
+			&t.FamilyKey, &t.parentSkillKey, &t.Role, &t.Scope, &t.Title, &t.Summary,
+			&tagsJSON, &aliasesJSON, &t.KnowledgeKind, &t.Volatility, &t.CanonicalStatus, &t.supersededByKey,
 			&t.AuthorityWeight, &t.VerifiedAt, &t.ContentHash, &t.ContentChangedAt,
 			&t.InlinkCount, &t.Status, &t.LastIndexedAt, &t.UpdatedAt,
 			&enrichedSummary, &headingsText, &bodyExcerpt,
@@ -476,7 +477,9 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		if !ok {
 			continue
 		}
-		t.AbsPath = filepath.Join(rootAbs, t.RelPath)
+		t.Path = filepath.Join(rootAbs, filepath.FromSlash(t.relPath))
+		t.ParentSkillPath = keyToAbsPath(t.parentSkillKey, t.RootID, rootAbs, rootAbsByID)
+		t.SupersededBy = keyToAbsPath(t.supersededByKey, t.RootID, rootAbs, rootAbsByID)
 		t.Tags = unmarshalStringSlice(tagsJSON)
 		t.Aliases = unmarshalStringSlice(aliasesJSON)
 
@@ -487,13 +490,13 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		exactFile := false
 		if hasQuery {
 			indexedLower = strings.ToLower(strings.Join([]string{
-				t.Title, aliasesJSON, tagsJSON, headingsText, enrichedSummary, t.Summary, bodyExcerpt, t.RelPath,
+				t.Title, aliasesJSON, tagsJSON, headingsText, enrichedSummary, t.Summary, bodyExcerpt, t.relPath,
 			}, " "))
-			titleLower = strings.ToLower(strings.Join([]string{t.Title, aliasesJSON, tagsJSON, t.RelPath}, " "))
+			titleLower = strings.ToLower(strings.Join([]string{t.Title, aliasesJSON, tagsJSON, t.relPath}, " "))
 			indexedLatin = extractLatinTokenSet(indexedLower)
 			titleLatin = extractLatinTokenSet(titleLower)
 			exactFile = matchedExactTargets[t.TargetID]
-			explicit = exactFile || queryExplicitlyTargetsVersion(req.Query, t.RelPath)
+			explicit = exactFile || queryExplicitlyTargetsVersion(req.Query, t.relPath)
 		}
 		cands = append(cands, scoredTarget{
 			target:       t,
@@ -683,8 +686,8 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 				FinalScore:      finalScore,
 			}
 		}
-		scoredMap[t.TargetKey] = t
-		explicitMap[t.TargetKey] = c.explicit
+		scoredMap[t.targetKey] = t
+		explicitMap[t.targetKey] = c.explicit
 	}
 
 	scoredKeys := make([]string, 0, len(scoredMap))
@@ -696,12 +699,12 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 	collapsed := make(map[string]bool)
 	for _, tk := range scoredKeys {
 		t := scoredMap[tk]
-		if t.ParentSkillKey == "" || explicitMap[tk] {
+		if t.parentSkillKey == "" || explicitMap[tk] {
 			continue
 		}
-		parent, hasParent := scoredMap[t.ParentSkillKey]
+		parent, hasParent := scoredMap[t.parentSkillKey]
 		if !hasParent {
-			loaded, err := idx.getTargetByKey(ctx, t.ParentSkillKey)
+			loaded, err := idx.getTargetByKey(ctx, t.parentSkillKey)
 			if err != nil {
 				continue
 			}
@@ -737,7 +740,7 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 				parent.ScoreBreakdown = &cp
 			}
 		} else {
-			parentDem := computeTargetDemotion(parent, explicitMap[t.ParentSkillKey])
+			parentDem := computeTargetDemotion(parent, explicitMap[t.parentSkillKey])
 			lifted := t.Score * 0.95 * parentDem
 			if lifted > parent.Score {
 				parent.Score = lifted
@@ -748,15 +751,15 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 				}
 			}
 		}
-		parent.MatchedSubassets = append(parent.MatchedSubassets, t.RelPath)
-		scoredMap[t.ParentSkillKey] = parent
+		parent.MatchedSubassets = append(parent.MatchedSubassets, t.Path)
+		scoredMap[t.parentSkillKey] = parent
 		collapsed[tk] = true
 	}
 
 	if !req.IncludeSuperseded {
 		hasLiveSuccessorInSet := func(startKey string) bool {
 			visited := map[string]bool{startKey: true}
-			cur := scoredMap[startKey].SupersededBy
+			cur := scoredMap[startKey].supersededByKey
 			for hop := 0; hop < 8 && cur != ""; hop++ {
 				if visited[cur] {
 					return false
@@ -769,7 +772,7 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 				if !collapsed[cur] && succ.Status == "active" && succ.CanonicalStatus != "archived" && succ.CanonicalStatus != "superseded" {
 					return true
 				}
-				cur = succ.SupersededBy
+				cur = succ.supersededByKey
 			}
 			return false
 		}
@@ -790,10 +793,10 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 	for pass := 0; pass < 3; pass++ {
 		changed := false
 		for tk, t := range scoredMap {
-			if collapsed[tk] || t.SupersededBy == "" || explicitMap[tk] {
+			if collapsed[tk] || t.supersededByKey == "" || explicitMap[tk] {
 				continue
 			}
-			if succ, ok := scoredMap[t.SupersededBy]; ok && !collapsed[t.SupersededBy] && succ.Score > 0 && t.Score >= succ.Score {
+			if succ, ok := scoredMap[t.supersededByKey]; ok && !collapsed[t.supersededByKey] && succ.Score > 0 && t.Score >= succ.Score {
 				t.Score = succ.Score * 0.99
 				if t.ScoreBreakdown != nil {
 					t.ScoreBreakdown.FinalScore = t.Score
@@ -826,7 +829,7 @@ func (idx *Index) recallTargets(ctx context.Context, req RecallRequest, limit in
 		if out[i].UpdatedAt != out[j].UpdatedAt {
 			return out[i].UpdatedAt > out[j].UpdatedAt
 		}
-		return out[i].TargetKey < out[j].TargetKey
+		return out[i].targetKey < out[j].targetKey
 	})
 	if len(out) > limit {
 		out = out[:limit]

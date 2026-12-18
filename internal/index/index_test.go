@@ -3,6 +3,7 @@ package index_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -157,7 +158,7 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 		t.Fatal("version-mismatch rebuild unlinked DB instead of transactional in-place rebuild")
 	}
 	doc, err := idxRebuilt.Doctor(ctx)
-	if err != nil || doc.SchemaVersion != 603 || !doc.FTS5Ready || !doc.TrigramReady || !doc.IntegrityOK || !doc.BackupWritable {
+	if err != nil || doc.SchemaVersion != 604 || !doc.FTS5Ready || !doc.TrigramReady || !doc.IntegrityOK || !doc.BackupWritable {
 		t.Fatalf("unexpected doctor after version rebuild: %+v err=%v", doc, err)
 	}
 	_ = idxRebuilt.Close()
@@ -321,10 +322,10 @@ func TestBackupDecoupledFromIndexDepthAndFailuresReported(t *testing.T) {
 		t.Fatalf("deep file should not be indexed: %+v", r.Targets)
 	}
 	// Both deep.md and tool.sh ARE backed up (Item 6/F4)!
-	if hDeep, err := idx.History(ctx, "kb:a/b/c/d/e/f/deep.md", ""); err != nil || len(hDeep.Entries) != 1 {
+	if hDeep, err := idx.History(ctx, filepath.Join(home, "kb", "a", "b", "c", "d", "e", "f", "deep.md"), ""); err != nil || len(hDeep.Entries) != 1 {
 		t.Fatalf("deep file should be backed up: entries=%+v err=%v", hDeep.Entries, err)
 	}
-	if hSh, err := idx.History(ctx, "kb:scripts/tool.sh", ""); err != nil || len(hSh.Entries) != 1 {
+	if hSh, err := idx.History(ctx, filepath.Join(home, "kb", "scripts", "tool.sh"), ""); err != nil || len(hSh.Entries) != 1 {
 		t.Fatalf(".sh file should be backed up: entries=%+v err=%v", hSh.Entries, err)
 	}
 
@@ -394,7 +395,7 @@ func TestUnchangedScanFastPathAndConfigChangeInvalidation(t *testing.T) {
 	}
 	for _, tgt := range cat.Targets {
 		if tgt.UpdatedAt != t1.Format(time.RFC3339) {
-			t.Fatalf("unchanged target %s had updated_at=%s want %s", tgt.TargetKey, tgt.UpdatedAt, t1.Format(time.RFC3339))
+			t.Fatalf("unchanged target %s had updated_at=%s want %s", tgt.Path, tgt.UpdatedAt, t1.Format(time.RFC3339))
 		}
 	}
 
@@ -407,15 +408,15 @@ func TestUnchangedScanFastPathAndConfigChangeInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	cat2, _ := idx.Catalog(ctx, index.CatalogRequest{View: "targets", Limit: 10})
-	byKey := map[string]index.Target{}
+	byPath := map[string]index.Target{}
 	for _, tgt := range cat2.Targets {
-		byKey[tgt.TargetKey] = tgt
+		byPath[tgt.Path] = tgt
 	}
-	if byKey["kb:a.md"].UpdatedAt != t1.Format(time.RFC3339) {
-		t.Fatalf("unchanged a.md updated_at changed to %s", byKey["kb:a.md"].UpdatedAt)
+	if byPath[docA].UpdatedAt != t1.Format(time.RFC3339) {
+		t.Fatalf("unchanged a.md updated_at changed to %s", byPath[docA].UpdatedAt)
 	}
-	if byKey["kb:b.md"].UpdatedAt != curTime.Format(time.RFC3339) {
-		t.Fatalf("edited b.md updated_at=%s want %s", byKey["kb:b.md"].UpdatedAt, curTime.Format(time.RFC3339))
+	if byPath[docB].UpdatedAt != curTime.Format(time.RFC3339) {
+		t.Fatalf("edited b.md updated_at=%s want %s", byPath[docB].UpdatedAt, curTime.Format(time.RFC3339))
 	}
 	_ = idx.Close()
 
@@ -431,7 +432,7 @@ func TestUnchangedScanFastPathAndConfigChangeInvalidation(t *testing.T) {
 	}
 	cat3, _ := idx2.Catalog(ctx, index.CatalogRequest{View: "targets", Limit: 10})
 	for _, tgt := range cat3.Targets {
-		if tgt.TargetKey == "kb:a.md" && tgt.Role != "rule" {
+		if tgt.Path == docA && tgt.Role != "rule" {
 			t.Fatalf("expected a.md role=rule after role_rules update, got %q", tgt.Role)
 		}
 	}
@@ -506,18 +507,18 @@ func TestRoleRulesFirstMatchAndFrontmatterOverride(t *testing.T) {
 	}
 
 	cat, _ := idx.Catalog(ctx, index.CatalogRequest{View: "targets", Limit: 10})
-	byKey := map[string]index.Target{}
+	byPath := map[string]index.Target{}
 	for _, tgt := range cat.Targets {
-		byKey[tgt.TargetKey] = tgt
+		byPath[tgt.Path] = tgt
 	}
-	if byKey["kb:runbooks/oncall.md"].Role != "rule" {
-		t.Fatalf("first-match role_rule failed: %+v", byKey["kb:runbooks/oncall.md"])
+	if byPath[filepath.Join(home, "kb", "runbooks", "oncall.md")].Role != "rule" {
+		t.Fatalf("first-match role_rule failed: %+v", byPath[filepath.Join(home, "kb", "runbooks", "oncall.md")])
 	}
-	inv := byKey["kb:facts/inventory.md"]
+	inv := byPath[filepath.Join(home, "kb", "facts", "inventory.md")]
 	if inv.Role != "knowledge" || inv.KnowledgeKind != "fact_sheet" || inv.Volatility != "stateful" {
 		t.Fatalf("facts role_rule failed: %+v", inv)
 	}
-	ov := byKey["kb:facts/override.md"]
+	ov := byPath[filepath.Join(home, "kb", "facts", "override.md")]
 	if ov.Role != "domain" || ov.Volatility != "evergreen" || ov.KnowledgeKind != "fact_sheet" {
 		t.Fatalf("frontmatter override of role_rule failed: %+v", ov)
 	}
@@ -582,35 +583,41 @@ System architecture overview linking [[hosts-inventory]].
 	if err != nil {
 		t.Fatal(err)
 	}
-	byKey := map[string]index.Target{}
+	byPath := map[string]index.Target{}
 	for _, tgt := range cat.Targets {
-		byKey[tgt.TargetKey] = tgt
+		byPath[tgt.Path] = tgt
 	}
-	skill := byKey["kb:skills/deploy/SKILL.md"]
+	skillPath := filepath.Join(home, "kb", "skills", "deploy", "SKILL.md")
+	canaryPath := filepath.Join(home, "kb", "skills", "deploy", "refs", "canary.md")
+	readmePath := filepath.Join(home, "kb", "docs", "README.md")
+	invPath := filepath.Join(home, "kb", "docs", "hosts-inventory.md")
+	polV1Path := filepath.Join(home, "kb", "docs", "policy-v1.md")
+	polV2Path := filepath.Join(home, "kb", "docs", "policy-v2.md")
+	skill := byPath[skillPath]
 	if skill.Role != "skill" || skill.Title != "deploy_tool" || skill.CanonicalStatus != "canonical" || skill.AuthorityWeight != 1.5 {
 		t.Fatalf("unexpected SKILL.md target: %+v", skill)
 	}
-	sub := byKey["kb:skills/deploy/refs/canary.md"]
-	if sub.ParentSkillKey != "kb:skills/deploy/SKILL.md" {
-		t.Fatalf("subasset parent_skill_key=%q want kb:skills/deploy/SKILL.md", sub.ParentSkillKey)
+	sub := byPath[canaryPath]
+	if sub.ParentSkillPath != skillPath {
+		t.Fatalf("subasset parent_skill_path=%q want %q", sub.ParentSkillPath, skillPath)
 	}
-	if byKey["kb:docs/README.md"].Role != "knowledge" {
-		t.Fatalf("README.md role=%q want knowledge", byKey["kb:docs/README.md"].Role)
+	if byPath[readmePath].Role != "knowledge" {
+		t.Fatalf("README.md role=%q want knowledge", byPath[readmePath].Role)
 	}
-	inv := byKey["kb:docs/hosts-inventory.md"]
+	inv := byPath[invPath]
 	if inv.KnowledgeKind != "fact_sheet" || inv.Volatility != "stateful" || inv.InlinkCount < 2 {
 		t.Fatalf("hosts-inventory metadata/inlinks unexpected: %+v", inv)
 	}
-	if byKey["kb:docs/policy-v1.md"].CanonicalStatus != "superseded_heuristic" || byKey["kb:docs/policy-v1.md"].SupersededBy != "kb:docs/policy-v2.md" {
-		t.Fatalf("version family heuristic unexpected: %+v", byKey["kb:docs/policy-v1.md"])
+	if byPath[polV1Path].CanonicalStatus != "superseded_heuristic" || byPath[polV1Path].SupersededBy != polV2Path {
+		t.Fatalf("version family heuristic unexpected: %+v", byPath[polV1Path])
 	}
 
 	rSub, err := idx.Recall(ctx, index.RecallRequest{Query: "zebra_canary_step", Explain: true})
-	if err != nil || len(rSub.Targets) == 0 || rSub.Targets[0].TargetKey != "kb:skills/deploy/SKILL.md" {
+	if err != nil || len(rSub.Targets) == 0 || rSub.Targets[0].Path != skillPath {
 		t.Fatalf("subasset collapse failed: %+v err=%v", rSub.Targets, err)
 	}
-	if len(rSub.Targets[0].MatchedSubassets) != 1 || rSub.Targets[0].ScoreBreakdown == nil || !rSub.Targets[0].ScoreBreakdown.LiftedFromSubasset {
-		t.Fatalf("expected lifted subasset explain: %+v", rSub.Targets[0])
+	if len(rSub.Targets[0].MatchedSubassets) != 1 || rSub.Targets[0].MatchedSubassets[0] != canaryPath || rSub.Targets[0].ScoreBreakdown == nil || !rSub.Targets[0].ScoreBreakdown.LiftedFromSubasset {
+		t.Fatalf("expected lifted subasset explain with abs path: %+v", rSub.Targets[0])
 	}
 
 	if rEx, _ := idx.Recall(ctx, index.RecallRequest{Query: "never_index_me"}); len(rEx.Targets) != 0 {
@@ -642,20 +649,23 @@ func TestRecallEnglishCJKShortPathFiltersAndExplain(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	r1Coffee := filepath.Join(home, "r1", "coffee.md")
+	r1Lock := filepath.Join(home, "r1", "lock.md")
+	r2Deploy := filepath.Join(home, "r2", "deploy.md")
 	en, err := idx.Recall(ctx, index.RecallRequest{Query: "rollout procedure", Explain: true})
-	if err != nil || len(en.Targets) == 0 || en.Targets[0].TargetKey != "r2:deploy.md" || en.Targets[0].ScoreBreakdown == nil || en.Targets[0].ScoreBreakdown.FinalScore <= 0 {
+	if err != nil || len(en.Targets) == 0 || en.Targets[0].Path != r2Deploy || en.Targets[0].ScoreBreakdown == nil || en.Targets[0].ScoreBreakdown.FinalScore <= 0 {
 		t.Fatalf("English recall/explain failed: %+v err=%v", en, err)
 	}
 	cjk, err := idx.Recall(ctx, index.RecallRequest{Query: "咖啡豆的偏好"})
-	if err != nil || len(cjk.Targets) == 0 || cjk.Targets[0].TargetKey != "r1:coffee.md" {
+	if err != nil || len(cjk.Targets) == 0 || cjk.Targets[0].Path != r1Coffee {
 		t.Fatalf("CJK recall failed: %+v err=%v", cjk, err)
 	}
 	shortCJK, err := idx.Recall(ctx, index.RecallRequest{Query: "锁"})
-	if err != nil || len(shortCJK.Targets) == 0 || shortCJK.Targets[0].TargetKey != "r1:lock.md" {
+	if err != nil || len(shortCJK.Targets) == 0 || shortCJK.Targets[0].Path != r1Lock {
 		t.Fatalf("short CJK recall failed: %+v err=%v", shortCJK, err)
 	}
 	byPath, err := idx.Recall(ctx, index.RecallRequest{Query: "r2:deploy.md"})
-	if err != nil || len(byPath.Targets) == 0 || byPath.Targets[0].TargetKey != "r2:deploy.md" {
+	if err != nil || len(byPath.Targets) == 0 || byPath.Targets[0].Path != r2Deploy {
 		t.Fatalf("root:path recall failed: %+v err=%v", byPath, err)
 	}
 	byRoot, err := idx.Recall(ctx, index.RecallRequest{Query: "deploy", Root: "r1"})
@@ -667,7 +677,7 @@ func TestRecallEnglishCJKShortPathFiltersAndExplain(t *testing.T) {
 		t.Fatalf("role filter failed: %+v err=%v", byRole, err)
 	}
 	byTag, err := idx.Recall(ctx, index.RecallRequest{Query: "咖啡", Tags: []string{"CJK"}})
-	if err != nil || len(byTag.Targets) != 1 || byTag.Targets[0].TargetKey != "r1:coffee.md" {
+	if err != nil || len(byTag.Targets) != 1 || byTag.Targets[0].Path != r1Coffee {
 		t.Fatalf("tag filter failed: %+v err=%v", byTag, err)
 	}
 	sym, err := idx.Recall(ctx, index.RecallRequest{Query: "??? !!!"})
@@ -704,7 +714,7 @@ func TestCatalogBootstrapViewsChangedSinceAndTruncated(t *testing.T) {
 
 	// ChangedSince with empty View implies View="targets" (F11)!
 	implied, err := idx.Catalog(ctx, index.CatalogRequest{ChangedSince: "24h"})
-	if err != nil || implied.View != "targets" || len(implied.Targets) != 1 || implied.Targets[0].TargetKey != "kb:new.md" {
+	if err != nil || implied.View != "targets" || len(implied.Targets) != 1 || implied.Targets[0].Path != newFile {
 		t.Fatalf("changed-since implied targets failed: %+v err=%v", implied, err)
 	}
 	// ChangedSince with non-targets View returns ErrInvalidInput (F11)!
@@ -865,7 +875,7 @@ func TestConcurrentDiscovers(t *testing.T) {
 	if _, err := idxA.Discover(ctx, index.DiscoverOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	hist, err := idxA.History(ctx, "kb:shared.md", "")
+	hist, err := idxA.History(ctx, docPath, "")
 	if err != nil || len(hist.Entries) != 2 {
 		t.Fatalf("expected exactly 2 deduplicated versions (v2, v1), got %d: %+v err=%v", len(hist.Entries), hist.Entries, err)
 	}
@@ -919,7 +929,7 @@ func TestInterleavedIndependentDBWritersNoLostCopies(t *testing.T) {
 		}
 
 		for f := 1; f <= numFiles; f++ {
-			target := fmt.Sprintf("docs:f%02d.md", f)
+			target := filepath.Join(home, "docs", fmt.Sprintf("f%02d.md", f))
 			h, err := scanners[0].History(ctx, target, "")
 			if err != nil {
 				t.Fatalf("round %d history %s: %v", r, target, err)
@@ -983,7 +993,7 @@ func TestSameSizePreservedMtimeEditIndexedAndBackedUp(t *testing.T) {
 	if r, err := idx.Recall(ctx, index.RecallRequest{Query: "bravo_same_size_token"}); err != nil || len(r.Targets) != 1 {
 		t.Fatalf("immediate same-size preserved-mtime edit missed by index: %+v err=%v", r, err)
 	}
-	if h, err := idx.History(ctx, "kb:same.md", ""); err != nil || len(h.Entries) != 2 {
+	if h, err := idx.History(ctx, docPath, ""); err != nil || len(h.Entries) != 2 {
 		t.Fatalf("immediate same-size preserved-mtime edit missed by backup: %+v err=%v", h.Entries, err)
 	}
 
@@ -1002,7 +1012,7 @@ func TestSameSizePreservedMtimeEditIndexedAndBackedUp(t *testing.T) {
 	if r, err := idx.Recall(ctx, index.RecallRequest{Query: "delta_same_size_token"}); err != nil || len(r.Targets) != 1 {
 		t.Fatalf("post-racy same-size preserved-mtime edit missed by index: %+v err=%v", r, err)
 	}
-	h3, err := idx.History(ctx, "kb:same.md", "1")
+	h3, err := idx.History(ctx, docPath, "1")
 	if err != nil || h3.Content != "delta_same_size_token\n" {
 		t.Fatalf("post-racy same-size edit missed by backup: got=%q err=%v", h3.Content, err)
 	}
@@ -1049,7 +1059,7 @@ func TestFailedBackupCaptureRetriedOnNextScan(t *testing.T) {
 	if err != nil || resRetry.Status != "ok" || resRetry.BackupsCaptured != 1 {
 		t.Fatalf("expected backup retry to capture v2, got %+v err=%v", resRetry, err)
 	}
-	cur, err := idx.History(ctx, "kb:retry.md", "1")
+	cur, err := idx.History(ctx, docPath, "1")
 	if err != nil || !strings.Contains(cur.Content, "v2 important edit") {
 		t.Fatalf("newest backup after retry unexpected: %q err=%v", cur.Content, err)
 	}
@@ -1087,24 +1097,26 @@ func TestIncrementalEqualsRebuildStickyCanonicalAndRootRemovalInlinks(t *testing
 		t.Fatal(err)
 	}
 
-	targetByKey := func(h *index.Index, key string) index.Target {
+	targetByPath := func(h *index.Index, p string) index.Target {
 		cat, err := h.Catalog(ctx, index.CatalogRequest{View: "targets", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, tgt := range cat.Targets {
-			if tgt.TargetKey == key {
+			if tgt.Path == p {
 				return tgt
 			}
 		}
-		t.Fatalf("target %q not found", key)
+		t.Fatalf("target %q not found", p)
 		return index.Target{}
 	}
+	specMaster := filepath.Join(home, "a", "spec-master.md")
+	targetDoc := filepath.Join(home, "a", "target-doc.md")
 
-	if got := targetByKey(idx, "a:spec-master.md").CanonicalStatus; got != "canonical" {
+	if got := targetByPath(idx, specMaster).CanonicalStatus; got != "canonical" {
 		t.Fatalf("expected heuristic canonical with sibling present, got %q", got)
 	}
-	if got := targetByKey(idx, "a:target-doc.md").InlinkCount; got != 1 {
+	if got := targetByPath(idx, targetDoc).InlinkCount; got != 1 {
 		t.Fatalf("expected inlink_count=1 from root b, got %d", got)
 	}
 
@@ -1115,7 +1127,7 @@ func TestIncrementalEqualsRebuildStickyCanonicalAndRootRemovalInlinks(t *testing
 	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	incStatus := targetByKey(idx, "a:spec-master.md").CanonicalStatus
+	incStatus := targetByPath(idx, specMaster).CanonicalStatus
 	if incStatus != "active" {
 		t.Fatalf("sticky heuristic canonical: incremental got %q want active", incStatus)
 	}
@@ -1127,17 +1139,17 @@ func TestIncrementalEqualsRebuildStickyCanonicalAndRootRemovalInlinks(t *testing
 	if _, err := idx2.Discover(ctx, index.DiscoverOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := targetByKey(idx2, "a:target-doc.md").InlinkCount; got != 0 {
+	if got := targetByPath(idx2, targetDoc).InlinkCount; got != 0 {
 		t.Fatalf("after root b removal, target-doc.md kept stale inlink_count=%d (want 0)", got)
 	}
 	// Verify incremental still matches --rebuild identically!
 	if _, err := idx2.Discover(ctx, index.DiscoverOptions{Rebuild: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := targetByKey(idx2, "a:spec-master.md").CanonicalStatus; got != incStatus {
+	if got := targetByPath(idx2, specMaster).CanonicalStatus; got != incStatus {
 		t.Fatalf("incremental (%q) != rebuild (%q)", incStatus, got)
 	}
-	if got := targetByKey(idx2, "a:target-doc.md").InlinkCount; got != 0 {
+	if got := targetByPath(idx2, targetDoc).InlinkCount; got != 0 {
 		t.Fatalf("rebuild inlink_count=%d want 0", got)
 	}
 }
@@ -1207,5 +1219,412 @@ func TestNoOpScanZeroBackupWrites(t *testing.T) {
 		if aSnap != bSnap {
 			t.Fatalf("backup entry %q was modified on no-op scan: before=%+v after=%+v", p, bSnap, aSnap)
 		}
+	}
+}
+
+// TestSymlinkedHomeTransientErrorPreservesTargetsAndBackupDir is the regression test for v0.6.2 Bug 1
+// (opus-bon P1-1, gemini P0-1).
+func TestSymlinkedHomeTransientErrorPreservesTargetsAndBackupDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 000")
+	}
+	ctx := context.Background()
+	outer := t.TempDir()
+	realParent := filepath.Join(outer, "real")
+	realHome := filepath.Join(realParent, "korgi")
+	symHome := filepath.Join(outer, "home")
+	writeDoc(t, filepath.Join(realHome, "kb", "a.md"), "# Doc A\nsymlink_probe_alpha\n")
+	writeDoc(t, filepath.Join(realHome, "kb", "scripts", "run.sh"), "#!/bin/sh\necho hi\n")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "sym.db")
+	cfg := config.Default()
+	cfg.Home = symHome
+	cfg.Database = dbPath
+	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	// 1. Gemini P0-1: first discover with non-existent .sidera/backup under symlinked home must succeed!
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+	res, err := idx.Discover(ctx, index.DiscoverOptions{})
+	if err != nil {
+		_ = idx.Close()
+		t.Fatalf("initial Discover: %v", err)
+	}
+	if res.BackupFailures != 0 || res.BackupsCaptured != 2 || res.Status != "ok" {
+		_ = idx.Close()
+		t.Fatalf("symlinked home first backup failed (gemini P0-1): %+v", res)
+	}
+	_ = idx.Close()
+
+	// 2. Opus P1-1: transient FS error (chmod 000 realParent) must NEVER wipe targets or rewrite abs_path!
+	if err := os.Chmod(realParent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(realParent, 0o755) }()
+
+	idxOutage, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open during transient outage failed: %v", err)
+	}
+	rec, err := idxOutage.Recall(ctx, index.RecallRequest{Query: "symlink_probe_alpha"})
+	if err != nil || len(rec.Targets) != 1 {
+		_ = idxOutage.Close()
+		t.Fatalf("targets wiped during transient FS outage: len=%d err=%v", len(rec.Targets), err)
+	}
+	raw, _ := sql.Open("sqlite", dbPath)
+	var gotAbs string
+	_ = raw.QueryRow(`SELECT abs_path FROM knowledge_roots WHERE root_id = 'kb'`).Scan(&gotAbs)
+	_ = raw.Close()
+	wantAbs, _ := filepath.EvalSymlinks(filepath.Join(realHome, "kb"))
+	// Restore permissions before checking wantAbs if needed:
+	_ = os.Chmod(realParent, 0o755)
+	if wantAbs == "" {
+		wantAbs, _ = filepath.EvalSymlinks(filepath.Join(realHome, "kb"))
+	}
+	if gotAbs != wantAbs {
+		_ = idxOutage.Close()
+		t.Fatalf("transient FS outage rewrote abs_path to %q, want %q", gotAbs, wantAbs)
+	}
+	_ = idxOutage.Close()
+
+	// 3. Root-level ReadDir failure (chmod 0111 kb dir): Stat succeeds, ReadDir fails -> must preserve backup_state & targets!
+	kbDir := filepath.Join(realHome, "kb")
+	if err := os.Chmod(kbDir, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(kbDir, 0o755) }()
+
+	idxRD, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open before ReadDir error: %v", err)
+	}
+	defer idxRD.Close()
+	if _, err := idxRD.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatalf("Discover with root ReadDir error failed: %v", err)
+	}
+	raw2, _ := sql.Open("sqlite", dbPath)
+	var tgtCnt, bkpCnt int
+	_ = raw2.QueryRow(`SELECT count(*) FROM knowledge_targets WHERE root_id = 'kb'`).Scan(&tgtCnt)
+	_ = raw2.QueryRow(`SELECT count(*) FROM backup_state WHERE root_id = 'kb'`).Scan(&bkpCnt)
+	_ = raw2.Close()
+	if tgtCnt != 1 || bkpCnt != 1 {
+		t.Fatalf("root ReadDir failure dropped rows: targets=%d (want 1) backup_state=%d (want 1)", tgtCnt, bkpCnt)
+	}
+}
+
+// TestHistoryShowPreviousMatchesRestorePrevious is the regression test for v0.6.2 Bug 2b (opus P1-3).
+func TestHistoryShowPreviousMatchesRestorePrevious(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	docPath := filepath.Join(home, "kb", "doc.md")
+	writeDoc(t, docPath, "v1\n")
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	// Single backup v1 + uncaptured edit v2 on disk: BOTH history --show previous and restore previous must choose v1!
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeDoc(t, docPath, "v2\n")
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(docPath, future, future)
+
+	show1, err := idx.History(ctx, docPath, "previous")
+	if err != nil || show1.Content != "v1\n" {
+		t.Fatalf("single-backup history --show previous got %q err=%v, want v1", show1.Content, err)
+	}
+
+	// Capture v2, then make uncaptured edit v3 on disk: BOTH must pick v2!
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeDoc(t, docPath, "v3\n")
+	show2, err := idx.History(ctx, docPath, "previous")
+	if err != nil {
+		t.Fatalf("history --show previous with uncaptured v3: %v", err)
+	}
+	if _, err := idx.Restore(ctx, docPath, "previous"); err != nil {
+		t.Fatalf("restore previous with uncaptured v3: %v", err)
+	}
+	restored, _ := os.ReadFile(docPath)
+	if show2.Content != string(restored) || string(restored) != "v2\n" {
+		t.Fatalf("history --show previous (%q) != restore previous (%q), want v2", show2.Content, string(restored))
+	}
+
+	// Corrupt v2 copy on disk while live file is v3 -> BOTH history --show previous and restore previous
+	// must skip corrupt v2 with a warning and select intact v1!
+	writeDoc(t, docPath, "v3\n")
+	hist, err := idx.History(ctx, docPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range hist.Entries {
+		b, _ := os.ReadFile(e.Path)
+		if string(b) == "v2\n" {
+			_ = os.WriteFile(e.Path, []byte("torn-v2"), 0o644)
+		}
+	}
+	showCorrupt, err := idx.History(ctx, docPath, "previous")
+	if err != nil || showCorrupt.Content != "v1\n" || len(showCorrupt.Warnings) == 0 {
+		t.Fatalf("history --show previous must skip corrupt copy with warning: got content=%q warns=%v err=%v", showCorrupt.Content, showCorrupt.Warnings, err)
+	}
+	resCorrupt, err := idx.Restore(ctx, docPath, "previous")
+	if err != nil || len(resCorrupt.Warnings) == 0 {
+		t.Fatalf("restore previous must skip corrupt copy with warning: res=%+v err=%v", resCorrupt, err)
+	}
+	if got, _ := os.ReadFile(docPath); string(got) != "v1\n" {
+		t.Fatalf("restore after skipping corrupt v2 got %q want v1", got)
+	}
+}
+
+// TestNewerSchemaRefusedNotDropped is the regression test for v0.6.2 Bug 3b (fable P1-2, opus P2-1).
+func TestNewerSchemaRefusedNotDropped(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	writeDoc(t, filepath.Join(home, "kb", "a.md"), "# A\nkeep me\n")
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = idx.Close()
+
+	raw, err := sql.Open("sqlite", cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 999;`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	if _, err := index.Open(ctx, cfg); err == nil || !strings.Contains(strings.ToLower(err.Error()), "newer") {
+		t.Fatalf("Open must refuse newer schema version, got err=%v", err)
+	}
+	if _, err := index.OpenForRebuild(ctx, cfg); err == nil || !strings.Contains(strings.ToLower(err.Error()), "newer") {
+		t.Fatalf("OpenForRebuild must refuse newer schema version, got err=%v", err)
+	}
+	raw2, _ := sql.Open("sqlite", cfg.Database)
+	var uv, cnt int
+	_ = raw2.QueryRow(`PRAGMA user_version`).Scan(&uv)
+	_ = raw2.QueryRow(`SELECT count(*) FROM knowledge_targets`).Scan(&cnt)
+	_ = raw2.Close()
+	if uv != 999 || cnt != 1 {
+		t.Fatalf("newer DB was mutated/dropped: user_version=%d (want 999) targets=%d (want 1)", uv, cnt)
+	}
+}
+
+// TestQuickCheckSkippedOnOpenButRunsInDoctorAndRebuild is the regression test for v0.6.2 Bug 5.
+func TestQuickCheckSkippedOnOpenButRunsInDoctorAndRebuild(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	writeDoc(t, filepath.Join(home, "kb", "a.md"), "# A\nalpha_qc_probe\n")
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = idx.Close()
+
+	// Checkpoint WAL and corrupt the B-tree page header of knowledge_links (a non-page-1 table)
+	// so PRAGMA quick_check fails while metadata/roots/targets remain readable.
+	raw, err := sql.Open("sqlite", cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = raw.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	var rootPage, pageSize int
+	if err := raw.QueryRow(`SELECT rootpage FROM sqlite_master WHERE name = 'knowledge_links'`).Scan(&rootPage); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+	if rootPage <= 1 {
+		t.Fatalf("expected knowledge_links rootpage > 1, got %d", rootPage)
+	}
+	dbBytes, err := os.ReadFile(cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbBytes[(rootPage-1)*pageSize] = 0xff // invalid B-tree page type
+	if err := os.WriteFile(cfg.Database, dbBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal Open and OpenReadOnly must NOT run PRAGMA quick_check and must succeed!
+	idx2, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("normal Open must skip PRAGMA quick_check, got err=%v", err)
+	}
+	// Doctor MUST run PRAGMA quick_check and report IntegrityOK == false!
+	doc, err := idx2.Doctor(ctx)
+	if err != nil {
+		_ = idx2.Close()
+		t.Fatalf("Doctor failed: %v", err)
+	}
+	if doc.IntegrityOK {
+		_ = idx2.Close()
+		t.Fatalf("Doctor must run PRAGMA quick_check and detect corruption, got IntegrityOK=true")
+	}
+	_ = idx2.Close()
+
+	idxRO, err := index.OpenReadOnly(ctx, cfg)
+	if err != nil {
+		t.Fatalf("OpenReadOnly must skip PRAGMA quick_check, got err=%v", err)
+	}
+	_ = idxRO.Close()
+
+	// OpenForRebuild MUST run PRAGMA quick_check and detect the page corruption (failing in-place drop without unlinking).
+	fiBefore, _ := os.Stat(cfg.Database)
+	if _, err := index.OpenForRebuild(ctx, cfg); err == nil {
+		t.Fatal("OpenForRebuild must run PRAGMA quick_check and detect page corruption")
+	}
+	fiAfter, err := os.Stat(cfg.Database)
+	if err != nil || fsutil.StatIdentity(fiAfter).Inode != fsutil.StatIdentity(fiBefore).Inode {
+		t.Fatalf("OpenForRebuild must never unlink DB on page corruption: err=%v", err)
+	}
+
+	// On a recoverable broken cache (dropped table), OpenForRebuild + Discover(Rebuild: true) rebuilds cleanly and passes quick_check.
+	cfg2 := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idxClean, err := index.Open(ctx, cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idxClean.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = idxClean.Close()
+	rawDrop, _ := sql.Open("sqlite", cfg2.Database)
+	_, _ = rawDrop.Exec(`DROP TABLE targets_fts;`)
+	_ = rawDrop.Close()
+	idxReb, err := index.OpenForRebuild(ctx, cfg2)
+	if err != nil {
+		t.Fatalf("OpenForRebuild on recoverable broken cache failed: %v", err)
+	}
+	defer idxReb.Close()
+	if _, err := idxReb.Discover(ctx, index.DiscoverOptions{Rebuild: true}); err != nil {
+		t.Fatalf("Discover --rebuild failed: %v", err)
+	}
+	docAfter, err := idxReb.Doctor(ctx)
+	if err != nil || !docAfter.IntegrityOK {
+		t.Fatalf("Doctor after rebuild must report IntegrityOK=true, got %+v err=%v", docAfter, err)
+	}
+}
+
+// TestAbsolutePathsOnlyAndTargetResolution verifies Decision-2 / Decision-4:
+// all recall/catalog JSON outputs use absolute paths without target_key/rel_path/root:rel;
+// history/restore accept absolute paths (including through symlinked roots), reject legacy root:rel
+// with an actionable hint, reject out-of-root paths, and refuse restoring over leaf symlinks.
+func TestAbsolutePathsOnlyAndTargetResolution(t *testing.T) {
+	ctx := context.Background()
+	outer := t.TempDir()
+	realHome := filepath.Join(outer, "real-home")
+	symHome := filepath.Join(outer, "sym-home")
+	writeDoc(t, filepath.Join(realHome, "kb", "skills", "s1", "SKILL.md"), "# Skill One\nskill body\n")
+	writeDoc(t, filepath.Join(realHome, "kb", "skills", "s1", "ref.md"), "# Sub Asset\nsubasset_abs_probe\n")
+	writeDoc(t, filepath.Join(realHome, "kb", "docs", "policy-v1.md"), "# Policy v1\nold\n")
+	writeDoc(t, filepath.Join(realHome, "kb", "docs", "policy-v2.md"), "# Policy v2\nnew\n")
+	writeDoc(t, filepath.Join(realHome, "kb", "real.md"), "important real content\n")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := makeTestConfig(t, symHome, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNoLegacyFields := func(label string, v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(b)
+		for _, forbidden := range []string{`"target_key"`, `"rel_path"`, `"kb:`} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("%s JSON leaked forbidden %s:\n%s", label, forbidden, s)
+			}
+		}
+	}
+
+	rec, err := idx.Recall(ctx, index.RecallRequest{Query: "subasset_abs_probe"})
+	if err != nil || len(rec.Targets) != 1 || !filepath.IsAbs(rec.Targets[0].Path) || rec.Targets[0].RootID != "kb" {
+		t.Fatalf("recall unexpected: %+v err=%v", rec, err)
+	}
+	assertNoLegacyFields("recall", rec)
+
+	for _, view := range []string{"l0", "index", "roots", "targets"} {
+		cat, err := idx.Catalog(ctx, index.CatalogRequest{View: view})
+		if err != nil {
+			t.Fatalf("catalog %s: %v", view, err)
+		}
+		assertNoLegacyFields("catalog-"+view, cat)
+	}
+
+	// History accepts both symlinked and resolved absolute paths.
+	symDoc := filepath.Join(symHome, "kb", "docs", "policy-v1.md")
+	realDoc, _ := filepath.EvalSymlinks(filepath.Join(realHome, "kb", "docs", "policy-v1.md"))
+	hSym, err := idx.History(ctx, symDoc, "")
+	if err != nil || len(hSym.Entries) != 1 || hSym.Path != realDoc || hSym.RootID != "kb" {
+		t.Fatalf("history via symlinked path failed: %+v err=%v", hSym, err)
+	}
+	assertNoLegacyFields("history", hSym)
+
+	// Legacy root:rel rejected with clear hint to pass absolute path.
+	if _, err := idx.History(ctx, "kb:docs/policy-v1.md", ""); !errors.Is(err, index.ErrInvalidInput) || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("expected ErrInvalidInput with absolute-path hint for root:rel, got %v", err)
+	}
+	if _, err := idx.Restore(ctx, "kb:docs/policy-v1.md", ""); !errors.Is(err, index.ErrInvalidInput) || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("expected ErrInvalidInput with absolute-path hint for restore root:rel, got %v", err)
+	}
+	// Paths outside every configured root rejected.
+	if _, err := idx.History(ctx, filepath.Join(outer, "outside.md"), ""); !errors.Is(err, index.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for out-of-root path, got %v", err)
+	}
+
+	// Replacing a backed-up file with an in-root symlink: history still works, restore refuses without touching referent!
+	targetFile := filepath.Join(realHome, "kb", "docs", "policy-v1.md")
+	realRef := filepath.Join(realHome, "kb", "real.md")
+	if err := os.Remove(targetFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realRef, targetFile); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := idx.History(ctx, targetFile, ""); err != nil || len(h.Entries) != 1 {
+		t.Fatalf("history on symlink-replaced file should still list backups: %+v err=%v", h, err)
+	}
+	if _, err := idx.Restore(ctx, targetFile, "1"); !errors.Is(err, index.ErrInvalidInput) {
+		t.Fatalf("restore over leaf symlink must refuse with ErrInvalidInput, got %v", err)
+	}
+	if got, _ := os.ReadFile(realRef); string(got) != "important real content\n" {
+		t.Fatalf("restore over leaf symlink overwrote referent: got %q", got)
 	}
 }

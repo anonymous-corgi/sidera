@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -21,19 +22,33 @@ const targetSelectCols = `
 	t.authority_weight, t.verified_at, t.content_hash, t.content_changed_at,
 	t.inlink_count, t.status, t.last_indexed_at, t.updated_at`
 
-func scanTarget(scanner interface{ Scan(dest ...any) error }) (Target, error) {
+func keyToAbsPath(key, ownRootID, ownRootAbs string, rootAbsByID map[string]string) string {
+	if id, rel, ok := strings.Cut(key, ":"); ok && id != "" && rel != "" {
+		if id == ownRootID && ownRootAbs != "" {
+			return filepath.Join(ownRootAbs, filepath.FromSlash(rel))
+		}
+		if abs := rootAbsByID[id]; abs != "" {
+			return filepath.Join(abs, filepath.FromSlash(rel))
+		}
+	}
+	return key
+}
+
+func scanTarget(scanner interface{ Scan(dest ...any) error }, rootAbsByID map[string]string) (Target, error) {
 	var t Target
 	var rootAbs, tagsJSON, aliasesJSON string
 	if err := scanner.Scan(
-		&t.TargetID, &t.TargetKey, &t.RootID, &t.RelPath, &rootAbs,
-		&t.FamilyKey, &t.ParentSkillKey, &t.Role, &t.Scope, &t.Title, &t.Summary,
-		&tagsJSON, &aliasesJSON, &t.KnowledgeKind, &t.Volatility, &t.CanonicalStatus, &t.SupersededBy,
+		&t.TargetID, &t.targetKey, &t.RootID, &t.relPath, &rootAbs,
+		&t.FamilyKey, &t.parentSkillKey, &t.Role, &t.Scope, &t.Title, &t.Summary,
+		&tagsJSON, &aliasesJSON, &t.KnowledgeKind, &t.Volatility, &t.CanonicalStatus, &t.supersededByKey,
 		&t.AuthorityWeight, &t.VerifiedAt, &t.ContentHash, &t.ContentChangedAt,
 		&t.InlinkCount, &t.Status, &t.LastIndexedAt, &t.UpdatedAt,
 	); err != nil {
 		return t, err
 	}
-	t.AbsPath = filepath.Join(rootAbs, t.RelPath)
+	t.Path = filepath.Join(rootAbs, filepath.FromSlash(t.relPath))
+	t.ParentSkillPath = keyToAbsPath(t.parentSkillKey, t.RootID, rootAbs, rootAbsByID)
+	t.SupersededBy = keyToAbsPath(t.supersededByKey, t.RootID, rootAbs, rootAbsByID)
 	t.Tags = unmarshalStringSlice(tagsJSON)
 	t.Aliases = unmarshalStringSlice(aliasesJSON)
 	return t, nil
@@ -120,18 +135,18 @@ func extractFrontmatterDescription(rootAbs, rel string) string {
 		return ""
 	}
 	s := strings.ReplaceAll(string(data), "\r\n", "\n")
-	if !strings.HasPrefix(s, "---\n") {
+	rest, ok := strings.CutPrefix(s, "---\n")
+	if !ok {
 		return ""
 	}
-	rest := strings.TrimPrefix(s, "---\n")
-	i := strings.Index(rest, "\n---")
-	if i < 0 {
+	fmRaw, _, ok := strings.Cut(rest, "\n---")
+	if !ok {
 		return ""
 	}
 	var fm struct {
 		Description string `yaml:"description"`
 	}
-	if yaml.Unmarshal([]byte(rest[:i]), &fm) != nil {
+	if yaml.Unmarshal([]byte(fmRaw), &fm) != nil {
 		return ""
 	}
 	return strings.TrimSpace(fm.Description)
@@ -176,7 +191,7 @@ func (idx *Index) catalogIndex(ctx context.Context, req CatalogRequest, resp Cat
 			when = strings.TrimSpace(summary)
 		}
 		entries = append(entries, IndexEntry{
-			RootID: rid, RelPath: cleanRelPath(rel),
+			Path: filepath.Join(rootAbs, filepath.FromSlash(cleanRelPath(rel))), RootID: rid,
 			Title: strings.TrimSpace(title), WhenToUse: strings.Join(strings.Fields(when), " "),
 		})
 	}
@@ -231,9 +246,11 @@ func (idx *Index) catalogL0(ctx context.Context, req CatalogRequest, resp Catalo
 	return resp, nil
 }
 
-func (idx *Index) listRoots(ctx context.Context) ([]Root, error) {
-	rows, err := idx.ro.QueryContext(ctx, `
-		SELECT r.root_id, r.abs_path, r.default_role, r.exclude_paths_json, r.role_rules_json, r.status, r.created_at, r.updated_at,
+func listRootsQ(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) ([]Root, error) {
+	rows, err := q.QueryContext(ctx, `
+		SELECT r.root_id, r.abs_path, r.config_path, r.config_hash, r.default_role, r.exclude_paths_json, r.role_rules_json, r.status, r.created_at, r.updated_at,
 		       COALESCE(cnt.c, 0)
 		FROM knowledge_roots r
 		LEFT JOIN (SELECT root_id, count(*) AS c FROM knowledge_targets WHERE status = 'active' GROUP BY root_id) cnt
@@ -248,7 +265,7 @@ func (idx *Index) listRoots(ctx context.Context) ([]Root, error) {
 	for rows.Next() {
 		var r Root
 		var exclJSON, rulesJSON string
-		if err := rows.Scan(&r.RootID, &r.AbsPath, &r.DefaultRole, &exclJSON, &rulesJSON, &r.Status, &r.CreatedAt, &r.UpdatedAt, &r.TargetCount); err != nil {
+		if err := rows.Scan(&r.RootID, &r.Path, &r.configPath, &r.configHash, &r.DefaultRole, &exclJSON, &rulesJSON, &r.Status, &r.CreatedAt, &r.UpdatedAt, &r.TargetCount); err != nil {
 			return nil, err
 		}
 		r.Exclude = unmarshalStringSlice(exclJSON)
@@ -256,6 +273,21 @@ func (idx *Index) listRoots(ctx context.Context) ([]Root, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (idx *Index) listRoots(ctx context.Context) ([]Root, error) { return listRootsQ(ctx, idx.ro) }
+
+func (idx *Index) activeRootAbsMap(ctx context.Context) map[string]string {
+	m := make(map[string]string)
+	if idx.ro == nil {
+		return m
+	}
+	if roots, err := idx.listRoots(ctx); err == nil {
+		for _, r := range roots {
+			m[r.RootID] = r.Path
+		}
+	}
+	return m
 }
 
 func (idx *Index) aggregateScopes(ctx context.Context, prefix string) ([]ScopeSummary, error) {
@@ -305,10 +337,11 @@ func (idx *Index) listTargets(ctx context.Context, scopePrefix, changedSinceCuto
 		return nil, 0, err
 	}
 	defer rows.Close()
+	rootAbsByID := idx.activeRootAbsMap(ctx)
 	var out []Target
 	total := 0
 	for rows.Next() {
-		t, err := scanTarget(rows)
+		t, err := scanTarget(rows, rootAbsByID)
 		if err != nil {
 			return nil, 0, err
 		}

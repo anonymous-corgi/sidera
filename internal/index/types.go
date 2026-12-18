@@ -14,7 +14,7 @@ var (
 
 type Root struct {
 	RootID      string                  `json:"root_id"`
-	AbsPath     string                  `json:"abs_path"`
+	Path        string                  `json:"path"`
 	DefaultRole string                  `json:"default_role"`
 	Exclude     []string                `json:"exclude,omitempty"`
 	RoleRules   []config.RoleRuleConfig `json:"role_rules,omitempty"`
@@ -22,6 +22,9 @@ type Root struct {
 	TargetCount int                     `json:"target_count,omitempty"`
 	CreatedAt   string                  `json:"created_at,omitempty"`
 	UpdatedAt   string                  `json:"updated_at,omitempty"`
+
+	configPath string
+	configHash string
 }
 
 type ScoreBreakdown struct {
@@ -46,12 +49,10 @@ type ScoreBreakdown struct {
 
 type Target struct {
 	TargetID         string          `json:"target_id"`
-	TargetKey        string          `json:"target_key"`
+	Path             string          `json:"path"`
 	RootID           string          `json:"root_id"`
-	RelPath          string          `json:"rel_path"`
-	AbsPath          string          `json:"abs_path,omitempty"`
 	FamilyKey        string          `json:"family_key,omitempty"`
-	ParentSkillKey   string          `json:"parent_skill_key,omitempty"`
+	ParentSkillPath  string          `json:"parent_skill_path,omitempty"`
 	Role             string          `json:"role"`
 	Scope            string          `json:"scope"`
 	Title            string          `json:"title"`
@@ -73,6 +74,11 @@ type Target struct {
 	UpdatedAt        string          `json:"updated_at,omitempty"`
 	Score            float64         `json:"score,omitempty"`
 	ScoreBreakdown   *ScoreBreakdown `json:"score_breakdown,omitempty"`
+
+	targetKey       string
+	relPath         string
+	parentSkillKey  string
+	supersededByKey string
 }
 
 type ScopeSummary struct {
@@ -81,8 +87,8 @@ type ScopeSummary struct {
 }
 
 type IndexEntry struct {
+	Path      string `json:"path"`
 	RootID    string `json:"root_id"`
-	RelPath   string `json:"rel_path"`
 	Title     string `json:"title"`
 	WhenToUse string `json:"when_to_use"`
 }
@@ -106,7 +112,7 @@ type DiscoverResult struct {
 }
 
 type RecallRequest struct {
-	Query             string   `json:"query,omitempty" jsonschema:"Search query (English, CJK, mixed, filename, or root:path)"`
+	Query             string   `json:"query,omitempty" jsonschema:"Search query (English, CJK, mixed, filename, or path)"`
 	Root              string   `json:"root,omitempty" jsonschema:"Filter results to a specific root_id"`
 	Scope             string   `json:"scope,omitempty" jsonschema:"Scope exact match or prefix filter"`
 	Role              string   `json:"role,omitempty" jsonschema:"Filter results by role (skill, rule, knowledge, memory, domain, reference, custom)"`
@@ -144,10 +150,12 @@ type CatalogResponse struct {
 }
 
 type HistoryResponse struct {
-	TargetKey string         `json:"target_key"`
-	Entries   []backup.Entry `json:"entries,omitempty"`
-	Showing   *backup.Entry  `json:"showing,omitempty"`
-	Content   string         `json:"content,omitempty"`
+	Path     string         `json:"path"`
+	RootID   string         `json:"root_id"`
+	Entries  []backup.Entry `json:"entries,omitempty"`
+	Showing  *backup.Entry  `json:"showing,omitempty"`
+	Content  string         `json:"content,omitempty"`
+	Warnings []string       `json:"warnings,omitempty"`
 }
 
 type DoctorResult struct {

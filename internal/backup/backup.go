@@ -44,7 +44,8 @@ type Entry struct {
 }
 
 type RestoreResult struct {
-	TargetKey              string   `json:"target_key"`
+	Path                   string   `json:"path"`
+	RootID                 string   `json:"root_id"`
 	RestoredFrom           Entry    `json:"restored_from"`
 	CapturedCurrent        *Entry   `json:"captured_current,omitempty"`
 	CurrentAlreadyBackedUp bool     `json:"current_already_backed_up,omitempty"`
@@ -95,6 +96,8 @@ func (s *Store) targetDir(rootID, relPath string) (string, error) {
 	return fsutil.ConfinedPath(s.Dir, filepath.Join(rootID, filepath.FromSlash(rel)), true)
 }
 
+var sha16Func = sha16Of
+
 func sha16Of(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:8])
@@ -105,7 +108,7 @@ func readCopy(e Entry) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read backup copy %q: %w", e.Filename, err)
 	}
-	if got := sha16Of(data); got != e.SHA16 {
+	if got := sha16Func(data); got != e.SHA16 {
 		return nil, fmt.Errorf("corrupted backup copy %q: sha256 prefix %s does not match filename %s", e.Filename, got, e.SHA16)
 	}
 	return data, nil
@@ -155,13 +158,15 @@ func (s *Store) listDesc(bdir string) ([]Entry, error) {
 	return out, nil
 }
 
-// NewestSHA16 returns the sha16 of the newest backup copy for rootID:relPath, if any.
+// NewestSHA16 returns the sha16 of the newest intact backup copy for rootID:relPath, if any.
 func (s *Store) NewestSHA16(rootID, relPath string) (string, bool) {
 	if s == nil || strings.TrimSpace(s.Dir) == "" || s.Keep <= 0 {
 		return "", false
 	}
 	if entries, err := s.History(rootID, relPath); err == nil && len(entries) > 0 {
-		return entries[0].SHA16, true
+		if _, rerr := readCopy(entries[0]); rerr == nil {
+			return entries[0].SHA16, true
+		}
 	}
 	return "", false
 }
@@ -218,7 +223,7 @@ func (s *Store) captureInternal(rootID, relPath string, data []byte, mode os.Fil
 		return false, Entry{}, "", err
 	}
 	rel := fsutil.CleanRelPathExact(relPath)
-	sha16 := sha16Of(data)
+	sha16 := sha16Func(data)
 	filename := sha16 + filepath.Ext(rel)
 	final := filepath.Join(bdir, filename)
 	perm := mode.Perm()
@@ -244,9 +249,12 @@ func (s *Store) captureInternal(rootID, relPath string, data []byte, mode os.Fil
 
 	if curBytes, curFI, rerr := fsutil.ReadRegularFile(final, 0); rerr == nil {
 		if !bytes.Equal(curBytes, data) {
-			return false, Entry{}, "", fmt.Errorf("backup hash collision for %s:%s (%s): existing content differs; refusing to overwrite", rootID, rel, filename)
-		}
-		if foundIdx == 0 {
+			if sha16Func(curBytes) == sha16 {
+				return false, Entry{}, "", fmt.Errorf("backup hash collision for %s/%s (%s): existing content differs; refusing to overwrite", rootID, rel, filename)
+			}
+			// Existing copy is corrupted or torn (sha prefix != filename):
+			// treat as absent and republish atomically over it.
+		} else if foundIdx == 0 {
 			needWrite, finalMT = false, curFI.ModTime().UTC()
 		} else if (s.Now == nil || s.TouchFunc != nil) && s.touchNow(final) == nil && s.Now == nil {
 			if fi, serr := os.Stat(final); serr == nil && (len(existing) == 0 || fi.ModTime().After(existing[0].modTime)) {
@@ -300,45 +308,87 @@ func (s *Store) History(rootID, relPath string) ([]Entry, error) {
 	return s.listDesc(bdir)
 }
 
-func selectEntry(entries []Entry, selector string) (Entry, []byte, error) {
+func selectVersion(entries []Entry, selector string, hasCur bool, curBytes []byte, label string) (Entry, []byte, []string, error) {
+	if len(entries) == 0 {
+		return Entry{}, nil, nil, fmt.Errorf("%w: no backups for %s", ErrNotFound, label)
+	}
 	sel := strings.TrimSpace(selector)
-	if strings.EqualFold(sel, "previous") {
-		if len(entries) < 2 {
-			return Entry{}, nil, fmt.Errorf("%w: no previous backup version", ErrNotFound)
+	if sel != "" && !strings.EqualFold(sel, "previous") {
+		if idx, err := strconv.Atoi(sel); err == nil && strconv.Itoa(idx) == sel && idx >= 1 && idx <= len(entries) {
+			data, err := readCopy(entries[idx-1])
+			return entries[idx-1], data, nil, err
 		}
-		data, err := readCopy(entries[1])
-		return entries[1], data, err
+		selL := strings.ToLower(sel)
+		var matches []Entry
+		for _, e := range entries {
+			if e.Filename == sel || e.SHA16 == selL || (selL != "" && strings.HasPrefix(e.SHA16, selL)) {
+				matches = append(matches, e)
+			}
+		}
+		if len(matches) == 0 {
+			return Entry{}, nil, nil, fmt.Errorf("%w: no backup matching %q", ErrNotFound, selector)
+		}
+		if len(matches) > 1 {
+			return Entry{}, nil, nil, fmt.Errorf("%w: selector %q is ambiguous (%d versions match)", ErrInvalidInput, selector, len(matches))
+		}
+		data, err := readCopy(matches[0])
+		return matches[0], data, nil, err
 	}
-	if idx, err := strconv.Atoi(sel); err == nil && strconv.Itoa(idx) == sel && idx >= 1 && idx <= len(entries) {
-		data, err := readCopy(entries[idx-1])
-		return entries[idx-1], data, err
-	}
-	selL := strings.ToLower(sel)
-	var matches []Entry
+	var warnings []string
 	for _, e := range entries {
-		if e.Filename == sel || e.SHA16 == selL || (selL != "" && strings.HasPrefix(e.SHA16, selL)) {
-			matches = append(matches, e)
+		eBytes, rerr := readCopy(e)
+		if rerr != nil {
+			warnings = append(warnings, fmt.Sprintf("skipped %v", rerr))
+			continue
+		}
+		if !hasCur || !bytes.Equal(eBytes, curBytes) {
+			return e, eBytes, warnings, nil
 		}
 	}
-	if len(matches) == 0 {
-		return Entry{}, nil, fmt.Errorf("%w: no backup matching %q", ErrNotFound, selector)
+	if len(warnings) > 0 {
+		return Entry{}, nil, warnings, fmt.Errorf("%w: no intact previous backup for %s (%s)", ErrNotFound, label, strings.Join(warnings, "; "))
 	}
-	if len(matches) > 1 {
-		return Entry{}, nil, fmt.Errorf("%w: selector %q is ambiguous (%d versions match)", ErrInvalidInput, selector, len(matches))
-	}
-	data, err := readCopy(matches[0])
-	return matches[0], data, err
+	return Entry{}, nil, nil, fmt.Errorf("%w: no previous distinct backup for %s", ErrNotFound, label)
 }
 
-func (s *Store) Show(rootID, relPath, selector string) ([]byte, Entry, error) {
+// ShowForPath selects and reads a backup copy, resolving "previous" against the live file at dstAbs
+// (matching Restore's selection rules) and skipping corrupted copies with warnings.
+func (s *Store) ShowForPath(rootID, relPath, dstAbs, selector string) ([]byte, Entry, []string, error) {
 	if strings.TrimSpace(selector) == "" {
-		return nil, Entry{}, fmt.Errorf("%w: version selector is required", ErrInvalidInput)
+		return nil, Entry{}, nil, fmt.Errorf("%w: version selector is required", ErrInvalidInput)
 	}
 	entries, err := s.History(rootID, relPath)
 	if err != nil {
-		return nil, Entry{}, err
+		return nil, Entry{}, nil, err
 	}
-	chosen, data, err := selectEntry(entries, selector)
+	var hasCur bool
+	var curBytes []byte
+	if strings.EqualFold(strings.TrimSpace(selector), "previous") && dstAbs != "" {
+		if data, _, rerr := fsutil.ReadRegularFile(dstAbs, 0); rerr == nil {
+			hasCur, curBytes = true, data
+		}
+	}
+	label := dstAbs
+	if label == "" {
+		label = rootID + "/" + fsutil.CleanRelPathExact(relPath)
+	}
+	chosen, data, warnings, err := selectVersion(entries, selector, hasCur, curBytes, label)
+	return data, chosen, warnings, err
+}
+
+func (s *Store) Show(rootID, relPath, selector string) ([]byte, Entry, error) {
+	if strings.EqualFold(strings.TrimSpace(selector), "previous") {
+		entries, err := s.History(rootID, relPath)
+		if err != nil {
+			return nil, Entry{}, err
+		}
+		if len(entries) < 2 {
+			return nil, Entry{}, fmt.Errorf("%w: no previous backup version", ErrNotFound)
+		}
+		chosen, data, _, err := selectVersion(entries[1:], "previous", false, nil, rootID+"/"+fsutil.CleanRelPathExact(relPath))
+		return data, chosen, err
+	}
+	data, chosen, _, err := s.ShowForPath(rootID, relPath, "", selector)
 	return data, chosen, err
 }
 
@@ -370,42 +420,13 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if len(entries) == 0 {
-		return RestoreResult{}, fmt.Errorf("%w: no backups for %s:%s", ErrNotFound, rootID, rel)
-	}
-
-	sel := strings.TrimSpace(selector)
-	var chosen Entry
-	var chosenBytes []byte
-	switch {
-	case sel != "" && !strings.EqualFold(sel, "previous"):
-		if chosen, chosenBytes, err = selectEntry(entries, sel); err != nil {
-			return RestoreResult{}, err
-		}
-	case !hasCur:
-		chosen = entries[0]
-		if chosenBytes, err = readCopy(chosen); err != nil {
-			return RestoreResult{}, err
-		}
-	default:
-		for _, e := range entries {
-			eBytes, rerr := readCopy(e)
-			if rerr != nil {
-				return RestoreResult{}, rerr
-			}
-			if !bytes.Equal(eBytes, curBytes) {
-				chosen, chosenBytes = e, eBytes
-				break
-			}
-		}
-		if chosen.Filename == "" {
-			return RestoreResult{}, fmt.Errorf("%w: no previous distinct backup for %s:%s", ErrNotFound, rootID, rel)
-		}
+	chosen, chosenBytes, warnings, err := selectVersion(entries, selector, hasCur, curBytes, dstAbs)
+	if err != nil {
+		return RestoreResult{}, err
 	}
 
 	var captured *Entry
 	var alreadyBackedUp bool
-	var warnings []string
 	retain := map[string]bool{chosen.Filename: true}
 	if hasCur {
 		ok, ent, cw, cerr := s.captureInternal(rootID, rel, curBytes, curMode, false)
@@ -439,7 +460,7 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 		warnings = append(warnings, cw)
 	}
 	return RestoreResult{
-		TargetKey: rootID + ":" + rel, RestoredFrom: chosen,
+		Path: dstAbs, RootID: rootID, RestoredFrom: chosen,
 		CapturedCurrent: captured, CurrentAlreadyBackedUp: alreadyBackedUp,
 		Bytes: len(chosenBytes), Mode: fmt.Sprintf("%04o", perm), Warnings: warnings,
 	}, nil

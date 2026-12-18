@@ -126,7 +126,7 @@ func TestReaderNotBlockedByLongDiscover(t *testing.T) {
 		close(releaseScan)
 		t.Fatalf("Catalog during discover failed: %+v err=%v", cat, err)
 	}
-	if hist, err := readerIdx.History(ctx, "kb:guide.md", ""); err != nil || len(hist.Entries) != 1 {
+	if hist, err := readerIdx.History(ctx, docPath, ""); err != nil || len(hist.Entries) != 1 {
 		close(releaseScan)
 		t.Fatalf("History during discover failed: %+v err=%v", hist, err)
 	}
@@ -467,5 +467,169 @@ func TestStaleGraphRecomputeDoesNotOverwriteNewerGeneration(t *testing.T) {
 	}
 	if got := readMetaStr(ctx, idx.ro, metaLinksKey); got == "" {
 		t.Fatal("expected links_computed restored on matching generation")
+	}
+}
+
+// TestDiscoverCommitGuardAbortsOnConfigSchemaOrGenerationChange is the regression test for v0.6.2 Bug 3
+// (gemini P1-1, opus P1-5, fable P1-2).
+func TestDiscoverCommitGuardAbortsOnConfigSchemaOrGenerationChange(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Config change (role_rules) during an in-flight Discover: stale Discover must abort commit (no writes, warning),
+	//    and the next Discover with the new config must apply the new role!
+	t.Run("config_hash_changed", func(t *testing.T) {
+		home := t.TempDir()
+		docPath := filepath.Join(home, "kb", "a.md")
+		_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
+		_ = os.WriteFile(docPath, []byte("# Doc A\nhello\n"), 0o644)
+
+		dbPath := filepath.Join(t.TempDir(), "guard-cfg.db")
+		cfgOld := config.Default()
+		cfgOld.Home = home
+		cfgOld.Database = dbPath
+		cfgOld.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "reference"}}
+		cfgOld.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 0, Disabled: true, AutoScan: 0}
+
+		idxOld, err := Open(ctx, cfgOld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idxOld.Close()
+		if _, err := idxOld.Discover(ctx, DiscoverOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Modify doc so old Discover will try to update/stat-refresh it.
+		_ = os.WriteFile(docPath, []byte("# Doc A\nhello updated\n"), 0o644)
+		future := time.Now().Add(2 * time.Second)
+		_ = os.Chtimes(docPath, future, future)
+
+		cfgNew := cfgOld
+		cfgNew.Roots = []config.RootConfig{{
+			ID: "kb", Path: "kb", DefaultRole: "reference",
+			RoleRules: []config.RoleRuleConfig{{Glob: "*.md", Role: "rule"}},
+		}}
+
+		var idxNew *Index
+		idxOld.duringScanHook = func() {
+			var oerr error
+			idxNew, oerr = Open(ctx, cfgNew)
+			if oerr != nil {
+				t.Errorf("open with new config failed: %v", oerr)
+			}
+		}
+		resOld, err := idxOld.Discover(ctx, DiscoverOptions{})
+		idxOld.duringScanHook = nil
+		if idxNew != nil {
+			defer idxNew.Close()
+		}
+		if err != nil {
+			t.Fatalf("aborted Discover should return retryable warning (nil err), got err=%v", err)
+		}
+		if resOld.Status != "aborted" || len(resOld.Warnings) == 0 {
+			t.Fatalf("expected aborted discover with retryable warning, got %+v", resOld)
+		}
+		// New-config Discover must re-extract and apply role="rule"!
+		if _, err := idxNew.Discover(ctx, DiscoverOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		cat, err := idxNew.Catalog(ctx, CatalogRequest{View: "targets", Limit: 10})
+		if err != nil || len(cat.Targets) != 1 || cat.Targets[0].Role != "rule" {
+			t.Fatalf("expected role=rule after new-config discover, got %+v err=%v", cat.Targets, err)
+		}
+	})
+
+	// 2. Another scan_generation committed mid-scan: must abort with zero writes!
+	t.Run("scan_generation_changed", func(t *testing.T) {
+		home := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(home, "kb"), 0o755)
+		_ = os.WriteFile(filepath.Join(home, "kb", "a.md"), []byte("# A\nbody\n"), 0o644)
+
+		cfg := config.Default()
+		cfg.Home = home
+		cfg.Database = filepath.Join(t.TempDir(), "guard-gen.db")
+		cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+		cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 0, Disabled: true, AutoScan: 0}
+
+		idx, err := Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		idx.duringScanHook = func() {
+			tx, err := idx.rw.BeginTx(ctx, nil)
+			if err != nil {
+				t.Errorf("begin tx: %v", err)
+				return
+			}
+			_ = invalidateGraphTx(ctx, tx)
+			_ = tx.Commit()
+		}
+		res, err := idx.Discover(ctx, DiscoverOptions{})
+		idx.duringScanHook = nil
+		if err != nil || res.Status != "aborted" || len(res.Warnings) == 0 {
+			t.Fatalf("expected aborted discover on scan_generation change, got res=%+v err=%v", res, err)
+		}
+		var cnt int
+		_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets`).Scan(&cnt)
+		if cnt != 0 {
+			t.Fatalf("aborted discover wrote %d rows to knowledge_targets (want 0)", cnt)
+		}
+	})
+
+	// 3. Schema version changed mid-scan: must abort with zero writes!
+	t.Run("schema_version_changed", func(t *testing.T) {
+		home := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(home, "kb"), 0o755)
+		_ = os.WriteFile(filepath.Join(home, "kb", "a.md"), []byte("# A\nbody\n"), 0o644)
+
+		cfg := config.Default()
+		cfg.Home = home
+		cfg.Database = filepath.Join(t.TempDir(), "guard-ver.db")
+		cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+		cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 0, Disabled: true, AutoScan: 0}
+
+		idx, err := Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		idx.duringScanHook = func() {
+			_, _ = idx.rw.ExecContext(ctx, `PRAGMA user_version = 999`)
+		}
+		res, err := idx.Discover(ctx, DiscoverOptions{})
+		idx.duringScanHook = nil
+		if err != nil || res.Status != "aborted" || len(res.Warnings) == 0 {
+			t.Fatalf("expected aborted discover on schema version change, got res=%+v err=%v", res, err)
+		}
+		var cnt int
+		_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets`).Scan(&cnt)
+		if cnt != 0 {
+			t.Fatalf("aborted discover wrote %d rows despite schema version change", cnt)
+		}
+	})
+}
+
+func TestResolveTargetPathLongestPrefix(t *testing.T) {
+	base := t.TempDir()
+	parentDir := filepath.Join(base, "docs")
+	nestedDir := filepath.Join(parentDir, "nested")
+	_ = os.MkdirAll(nestedDir, 0o755)
+	idx := &Index{
+		cfg: config.Config{
+			Roots: []config.RootConfig{
+				{ID: "parent", Path: parentDir},
+				{ID: "nested", Path: nestedDir},
+			},
+		},
+	}
+	root, rel, dst, err := idx.ResolveTargetPath(context.Background(), filepath.Join(nestedDir, "a.md"))
+	if err != nil {
+		t.Fatalf("ResolveTargetPath nested: %v", err)
+	}
+	if root.RootID != "nested" || rel != "a.md" || filepath.Base(dst) != "a.md" {
+		t.Fatalf("expected longest-prefix root 'nested', got root=%q rel=%q dst=%q", root.RootID, rel, dst)
 	}
 }

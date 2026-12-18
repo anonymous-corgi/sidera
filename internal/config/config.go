@@ -175,7 +175,7 @@ func Starter(explicitHome string) Config {
 // DefaultDBPathForHome derives a unique local SQLite cache path from the canonical home path.
 func DefaultDBPathForHome(home string) string {
 	canon := filepath.Clean(home)
-	if rp, err := fsutil.ResolveRootPath(home); err == nil && rp != "" {
+	if rp, _ := fsutil.ResolveRootPath(home); rp != "" {
 		canon = rp
 	}
 	base := strings.ToLower(filepath.Base(canon))
@@ -427,7 +427,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%w: root %q has empty path", ErrInvalidConfig, r.ID)
 		}
 		resolved := r.Path
-		if rp, err := fsutil.ResolveRootPath(r.Path); err == nil {
+		if rp, _ := fsutil.ResolveRootPath(r.Path); rp != "" {
 			resolved = rp
 		}
 		for _, prev := range resolvedRoots {

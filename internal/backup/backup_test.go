@@ -166,7 +166,7 @@ func TestReSeenContentBumpsMtimeAndCollisionRefused(t *testing.T) {
 		t.Fatalf("after A->B->A expected [A, B], got %+v", hist2)
 	}
 
-	// Real collision at <sha16><ext> with differing bytes MUST error and NEVER overwrite!
+	// Corrupted/mismatched copy at <sha16><ext> (bytes do not hash to filename) is treated as absent and repaired atomically!
 	newData := []byte("brand-new-payload")
 	sum := sha256.Sum256(newData)
 	sha16 := hex.EncodeToString(sum[:8])
@@ -175,16 +175,16 @@ func TestReSeenContentBumpsMtimeAndCollisionRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	colPath := filepath.Join(colDir, sha16+".md")
-	origPayload := []byte("existing-different-payload")
+	origPayload := []byte("existing-corrupt-payload")
 	if err := os.WriteFile(colPath, origPayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, cerr := store.CaptureBytes("kb", "collide.md", newData, 0o644); cerr == nil {
-		t.Fatal("expected hash collision error")
+	if ok, _, _, cerr := store.CaptureBytes("kb", "collide.md", newData, 0o644); cerr != nil || !ok {
+		t.Fatalf("expected corrupt copy to be repaired atomically, got ok=%v err=%v", ok, cerr)
 	}
-	stillThere, _ := os.ReadFile(colPath)
-	if !bytes.Equal(stillThere, origPayload) {
-		t.Fatalf("collision overwrote existing copy: got %q", stillThere)
+	repairedBytes, _ := os.ReadFile(colPath)
+	if !bytes.Equal(repairedBytes, newData) {
+		t.Fatalf("corrupt copy not repaired: got %q want %q", repairedBytes, newData)
 	}
 
 	// Ambiguous sha prefix rejected.
@@ -588,5 +588,76 @@ func TestPruneSkipsWhitespaceAndPruneError(t *testing.T) {
 		if _, _, _, perr := pStore.CaptureBytes("kb", "pruneerr.md", []byte("two"), 0o644); perr == nil {
 			t.Fatal("expected EACCES error to surface")
 		}
+	}
+}
+
+// TestCorruptBackupCopyRepairedAndSkippedWithWarning is the regression test for v0.6.2 Bug 2
+// (fable P1-1, opus P1-2): a torn or corrupted backup copy must not block capture or restore.
+func TestCorruptBackupCopyRepairedAndSkippedWithWarning(t *testing.T) {
+	bdir := t.TempDir()
+	rootDir := t.TempDir()
+	store := &backup.Store{Dir: bdir, Keep: 10, MaxFileBytes: 1024}
+
+	dst := filepath.Join(rootDir, "doc.md")
+	v1 := []byte("version one intact\n")
+	v2 := []byte("version two will be torn\n")
+	v3 := []byte("version three also torn\n")
+
+	_, e1, _, err := store.CaptureBytes("kb", "doc.md", v1, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, e2, _, err := store.CaptureBytes("kb", "doc.md", v2, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, e3, _, err := store.CaptureBytes("kb", "doc.md", v3, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate torn writes (short/truncated bytes whose sha16 != filename) on BOTH v2 and v3.
+	if err := os.WriteFile(e2.Path, []byte("torn"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e3.Path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, v3, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Re-capturing v3 must treat the torn copy as absent and republish it atomically.
+	ok, _, _, err := store.CaptureBytes("kb", "doc.md", v3, 0o644)
+	if err != nil || !ok {
+		t.Fatalf("CaptureBytes must repair torn copy, got ok=%v err=%v", ok, err)
+	}
+	repaired, err := os.ReadFile(e3.Path)
+	if err != nil || !bytes.Equal(repaired, v3) {
+		t.Fatalf("repaired copy mismatch: got %q err=%v", repaired, err)
+	}
+
+	// Corrupt v3 again, keep v2 corrupt, and restore default ("previous"):
+	// Restore must skip corrupt v3 & v2 with warnings, repair v3 on live capture, and restore intact v1!
+	if err := os.WriteFile(e3.Path, []byte("corrupt-v3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Restore("kb", "doc.md", dst, "")
+	if err != nil {
+		t.Fatalf("Restore must skip corrupt copies and repair current capture, got err=%v", err)
+	}
+	if res.RestoredFrom.SHA16 != e1.SHA16 {
+		t.Fatalf("expected restore from intact v1 (%s), got %s", e1.SHA16, res.RestoredFrom.SHA16)
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatalf("expected warning about skipped corrupted copy, got none: %+v", res)
+	}
+	gotDst, _ := os.ReadFile(dst)
+	if !bytes.Equal(gotDst, v1) {
+		t.Fatalf("destination bytes=%q want %q", gotDst, v1)
+	}
+	repairedAfterRestore, _ := os.ReadFile(e3.Path)
+	if !bytes.Equal(repairedAfterRestore, v3) {
+		t.Fatalf("live v3 copy was not repaired during restore capture: got %q", repairedAfterRestore)
 	}
 }

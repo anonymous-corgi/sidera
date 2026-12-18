@@ -1,7 +1,9 @@
 package backup
 
 import (
+	"bytes"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,5 +52,29 @@ func TestPruneDirProtectsCurrentContentEvenWithStaleMtime(t *testing.T) {
 	}
 	if entries[0].Filename != eC.Filename || entries[1].Filename != eA.Filename {
 		t.Fatalf("expected [C, stale-A] to survive (B pruned), got %+v", entries)
+	}
+}
+
+// TestTrueHashCollisionStillRefused verifies that when two distinct intact payloads produce
+// the same sha16 prefix, CaptureBytes refuses to overwrite (distinct from corrupt/torn repair).
+func TestTrueHashCollisionStillRefused(t *testing.T) {
+	orig := sha16Func
+	sha16Func = func([]byte) string { return "0123456789abcdef" }
+	t.Cleanup(func() { sha16Func = orig })
+
+	bdir := t.TempDir()
+	s := &Store{Dir: bdir, Keep: 10, MaxFileBytes: 1024}
+	payloadA := []byte("payload-alpha\n")
+	payloadB := []byte("payload-bravo\n")
+	_, eA, _, err := s.CaptureBytes("kb", "col.md", payloadA, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.CaptureBytes("kb", "col.md", payloadB, 0o644); err == nil || !strings.Contains(err.Error(), "hash collision") {
+		t.Fatalf("expected true hash collision refusal, got err=%v", err)
+	}
+	got, _ := os.ReadFile(eA.Path)
+	if !bytes.Equal(got, payloadA) {
+		t.Fatalf("true collision overwrote copy: got %q", got)
 	}
 }

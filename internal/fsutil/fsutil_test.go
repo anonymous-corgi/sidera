@@ -129,6 +129,47 @@ func TestConfinedPath(t *testing.T) {
 	if _, err := fsutil.ConfinedPath(root, "docs/missing.md", true); err != nil {
 		t.Fatalf("allowMissing inside root should succeed: %v", err)
 	}
+
+	// Missing rootAbs under a symlinked ancestor (gemini P0-1): must resolve both rootAbs and target consistently.
+	realBase := filepath.Join(outer, "real-base")
+	if err := os.MkdirAll(realBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symBase := filepath.Join(outer, "sym-base")
+	if err := os.Symlink(realBase, symBase); err != nil {
+		t.Fatal(err)
+	}
+	missingBackupRoot := filepath.Join(symBase, ".sidera", "backup")
+	got, err := fsutil.ConfinedPath(missingBackupRoot, "kb/doc.md", true)
+	if err != nil {
+		t.Fatalf("ConfinedPath with missing root under symlinked ancestor failed: %v", err)
+	}
+	realBaseResolved, _ := filepath.EvalSymlinks(realBase)
+	want := filepath.Join(realBaseResolved, ".sidera", "backup", "kb", "doc.md")
+	if got != want {
+		t.Fatalf("ConfinedPath got %q want %q", got, want)
+	}
+
+	// Transient FS error (chmod 000 ancestor) returns non-nil error from ResolveRootPath instead of silent fallback.
+	if os.Geteuid() != 0 {
+		lockedParent := filepath.Join(outer, "locked-parent")
+		realTarget := filepath.Join(lockedParent, "korgi")
+		if err := os.MkdirAll(filepath.Join(realTarget, "kb"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symHome := filepath.Join(outer, "sym-korgi")
+		if err := os.Symlink(realTarget, symHome); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedParent, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(lockedParent, 0o755) }()
+		best, rerr := fsutil.ResolveRootPath(filepath.Join(symHome, "kb"))
+		if rerr == nil {
+			t.Fatalf("expected non-nil error from ResolveRootPath under chmod 000 ancestor, got best=%q err=nil", best)
+		}
+	}
 }
 
 func TestAcquireFileLockExclusion(t *testing.T) {

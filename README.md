@@ -1,16 +1,16 @@
 # Sidera
 
-**Sidera** (`v0.6.1`) is a fast, local SQLite FTS5 file index with content-addressed plain-copy safety backups for AI agent workspaces.
+**Sidera** (`v0.6.2`) is a fast, local SQLite FTS5 file index with content-addressed plain-copy safety backups for AI agent workspaces.
 
 Files under your configured roots are the source of truth. Agents edit files directly; Sidera keeps a rebuildable local search index (English + CJK trigram + link graph + version families + per-root `role_rules` + deterministic ranking) and snapshots changed files into plain copies for one-command undo/restore.
 
 ## Features
 
-- **Zero-regression search & ranking**: Dual SQLite FTS5 (`unicode61` + `trigram`), CJK particle subrun segmentation, short-term `LIKE` fallback, exact filename / `root:path` matching, IDF-weighted query coverage, per-root `role_rules`, role priors, scope boosts, authority weights, inlink boosts, stateful freshness decay, skill sub-asset grouping, version family heuristics, and `--explain` score breakdowns.
-- **Catalog views**: `l0` (token-budgeted atlas showing roots, scopes, and targets), `index` (compact one-line-per-doc map with `--max-tokens`), `roots`, and `targets` (with `--changed-since 24h` / `7d`, which automatically implies `--view targets`).
-- **Race-free content-addressed safety backups**: Every `discover` (and background `mcp` auto-scan) snapshots regular non-binary files under each root (not bounded by the index depth limit of 5), skipping configured `exclude` globs, dot directories (e.g. `.git`), common VCS/build/vendor directories (`node_modules`, `vendor`, `dist`, `build`, `target`, `__pycache__`), and files over `max_file_bytes` (default 1 MiB) — see [Backup Design](docs/design.md#plain-copy-backup-design). Copies live at `<home>/.sidera/backup/<root_id>/<rel_path>/<sha16><ext>` (ordered by mtime, published atomically via temp + `fsync` + `rename`, zero writes on unchanged files, pruned deterministically to `keep`). Inspect with `history`, undo with `restore` (prefer sha prefixes over numeric indexes when auto-scan is active).
-- **Safe rebuildable local cache**: SQLite WAL database defaults to `~/.local/share/sidera/<home-slug>-<sha8>.db` on local disk (`statfs` refuses NFS/FUSE). Readers (`recall`, `catalog`, `history`, `doctor`) never block on a running `discover` scan. Sidera never unlinks a database file; it verifies `PRAGMA application_id`, readable `user_version`, and `sidera_meta['home']` before any transactional in-place rebuild, refusing foreign files, legacy v0.5 DBs, other homes, and unreadable caches with an actionable error.
-- **Minimal MCP server**: 5 stdio tools (`sidera_discover`, `sidera_recall`, `sidera_catalog`, `sidera_history`, `sidera_restore`), no auth/actor ceremony, optional background `auto_scan` (`0` disables; minimum `10s`).
+- **Zero-regression search & ranking**: Dual SQLite FTS5 (`unicode61` + `trigram`), CJK particle subrun segmentation, short-term `LIKE` fallback, exact filename / path matching, IDF-weighted query coverage, per-root `role_rules`, role priors, scope boosts, authority weights, inlink boosts, stateful freshness decay, skill sub-asset grouping, version family heuristics, and `--explain` score breakdowns. Every `recall` and `catalog` result identifies files by absolute filesystem `path` (with `root_id` as an attribute).
+- **Catalog views**: `l0` (token-budgeted atlas showing roots with absolute paths, scopes, and targets), `index` (compact one-line-per-doc map with `--max-tokens`), `roots`, and `targets` (with `--changed-since 24h` / `7d`, which automatically implies `--view targets`).
+- **Race-free content-addressed safety backups**: Every `discover` (and background `mcp` auto-scan, including an immediate non-blocking scan at `sidera mcp` startup) snapshots regular non-binary files under each root (not bounded by the index depth limit of 5), skipping configured `exclude` globs, dot directories (e.g. `.git`), common VCS/build/vendor directories (`node_modules`, `vendor`, `dist`, `build`, `target`, `__pycache__`), and files over `max_file_bytes` (default 1 MiB) — see [Backup Design](docs/design.md#plain-copy-backup-design). Copies live at `<home>/.sidera/backup/<root_id>/<rel_path>/<sha16><ext>` (ordered by mtime, published atomically via temp + `fsync` + `rename`, zero writes on unchanged files, pruned deterministically to `keep`). Torn or corrupted existing copies (whose SHA-256 prefix does not match their filename) are repaired atomically on capture and skipped with a warning during `previous` selection. Inspect with `history <abs-path>` and undo with `restore <abs-path>` (`history --show previous` and `restore previous` select the same version; prefer sha prefixes over numeric indexes when auto-scan is active).
+- **Safe rebuildable local cache**: SQLite WAL database defaults to `~/.local/share/sidera/<home-slug>-<sha8>.db` on local disk (`statfs` refuses NFS/FUSE). Read-only commands (`recall`, `catalog`, `history`, `doctor`) never acquire `<db>.scan.lock` and never mutate `knowledge_roots` records. Normal opens skip `PRAGMA quick_check` for fast startup (`doctor` and `discover --rebuild` run `PRAGMA quick_check`). Sidera never unlinks a database file; it verifies `PRAGMA application_id`, readable `user_version` (refusing newer schemas rather than dropping them), and `sidera_meta['home']` before any transactional in-place rebuild, refusing foreign files, legacy v0.5 DBs, other homes, and unreadable caches with an actionable error.
+- **Minimal MCP server**: 5 stdio tools (`sidera_discover`, `sidera_recall`, `sidera_catalog`, `sidera_history`, `sidera_restore`), no auth/actor ceremony, optional background `auto_scan` (`0` disables; minimum `10s`) with one immediate non-blocking scan at startup.
 
 ## Install
 
@@ -72,9 +72,9 @@ sidera recall "deploy runbook" [--root ID] [--scope SCOPE] [--role ROLE] [--tag 
 # Browse catalog views (--changed-since implies --view targets)
 sidera catalog [--view l0|index|roots|targets] [--scope PREFIX] [--max-tokens N] [--changed-since 24h] [--json]
 
-# Inspect and restore content-addressed plain-copy backups
-sidera history llm-context:skills/my_skill/SKILL.md [--show <index|sha-prefix|previous>]
-sidera restore llm-context:skills/my_skill/SKILL.md [<index|sha-prefix|previous>]
+# Inspect and restore content-addressed plain-copy backups (absolute file path required)
+sidera history /path/to/home/llm-context/skills/my_skill/SKILL.md [--show <index|sha-prefix|previous>]
+sidera restore /path/to/home/llm-context/skills/my_skill/SKILL.md [<index|sha-prefix|previous>]
 
 # Health check (including backup write check), MCP stdio server, and version
 sidera doctor
@@ -104,10 +104,10 @@ Configure your MCP client to launch:
 
 Exposed tools (5):
 1. `sidera_discover` — scan roots, update index, capture backups
-2. `sidera_recall` — ranked full-text & path search
-3. `sidera_catalog` — `l0`, `index`, `roots`, `targets` views
-4. `sidera_history` — list or show backup copies (`<index|sha-prefix|previous>`)
-5. `sidera_restore` — capture current file and restore a previous backup
+2. `sidera_recall` — ranked full-text & path search (returns absolute `path` + `root_id`)
+3. `sidera_catalog` — `l0`, `index`, `roots`, `targets` views (returns absolute `path` + `root_id`)
+4. `sidera_history` — list or show backup copies for an absolute `path` (`<index|sha-prefix|previous>`)
+5. `sidera_restore` — capture current file and restore a previous backup for an absolute `path`
 
 ## Go Library
 

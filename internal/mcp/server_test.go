@@ -65,7 +65,7 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() {
 		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
-			Version:  "0.6.1",
+			Version:  "0.6.2",
 			AutoScan: time.Second,
 		})
 	}()
@@ -102,12 +102,27 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 		t.Fatalf("sidera_discover: %v", err)
 	}
 	recRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_recall", Arguments: map[string]any{"query": "alpha"}})
-	if err != nil || recRes.IsError {
+	if err != nil || recRes.IsError || len(recRes.Content) == 0 {
 		t.Fatalf("sidera_recall failed: %+v err=%v", recRes, err)
 	}
+	if tc, ok := recRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, docPath) || strings.Contains(tc.Text, `"target_key"`) || strings.Contains(tc.Text, `"rel_path"`) || strings.Contains(tc.Text, "kb:guide.md") {
+		t.Fatalf("sidera_recall MCP output should use abs path without legacy keys: %+v", recRes.Content)
+	}
 	catRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_catalog", Arguments: map[string]any{"view": "index"}})
-	if err != nil || catRes.IsError {
+	if err != nil || catRes.IsError || len(catRes.Content) == 0 {
 		t.Fatalf("sidera_catalog failed: %+v err=%v", catRes, err)
+	}
+	if tc, ok := catRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, docPath) || strings.Contains(tc.Text, `"rel_path"`) || strings.Contains(tc.Text, "kb:guide.md") {
+		t.Fatalf("sidera_catalog MCP output should use abs path without legacy keys: %+v", catRes.Content)
+	}
+
+	// Legacy root:rel must be rejected by MCP sidera_history with an absolute-path hint.
+	legRes, legErr := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "sidera_history",
+		Arguments: map[string]any{"path": "kb:guide.md"},
+	})
+	if legErr == nil && (legRes == nil || !legRes.IsError) {
+		t.Fatalf("expected MCP sidera_history to reject legacy root:rel, got %+v", legRes)
 	}
 
 	// 3. Edit file WITHOUT calling discover; verify 1s auto-scan captures the edit!
@@ -122,12 +137,12 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 	for time.Now().Before(deadline) {
 		hRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "sidera_history",
-			Arguments: map[string]any{"target": "kb:guide.md"},
+			Arguments: map[string]any{"path": docPath},
 		})
 		if err == nil && !hRes.IsError && len(hRes.Content) > 0 {
 			if tc, ok := hRes.Content[0].(*mcp.TextContent); ok {
 				var parsed index.HistoryResponse
-				if json.Unmarshal([]byte(tc.Text), &parsed) == nil && len(parsed.Entries) >= 2 {
+				if json.Unmarshal([]byte(tc.Text), &parsed) == nil && len(parsed.Entries) >= 2 && parsed.Path == docPath {
 					captured = true
 					break
 				}
@@ -140,11 +155,11 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 	}
 
 	// 4. Call sidera_restore to revert to version one.
-	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+	if rRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "sidera_restore",
-		Arguments: map[string]any{"target": "kb:guide.md"},
-	}); err != nil {
-		t.Fatalf("sidera_restore: %v", err)
+		Arguments: map[string]any{"path": docPath},
+	}); err != nil || rRes.IsError {
+		t.Fatalf("sidera_restore: res=%+v err=%v", rRes, err)
 	}
 	got, _ := os.ReadFile(docPath)
 	if string(got) != "# Guide\nversion one alpha\n" {
@@ -191,7 +206,7 @@ func TestMCPAutoScanLogsRateLimitedBackupWarnings(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() {
 		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
-			Version:      "0.6.1",
+			Version:      "0.6.2",
 			AutoScan:     120 * time.Millisecond,
 			WarnInterval: 5 * time.Second,
 			LogWriter:    &logBuf,
@@ -257,7 +272,7 @@ func TestMCPStdioSubprocess(t *testing.T) {
 	if err != nil || recRes.IsError || len(recRes.Content) == 0 {
 		t.Fatalf("stdio sidera_recall failed: %+v err=%v", recRes, err)
 	}
-	if tc, ok := recRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, "kb:hello.md") {
+	if tc, ok := recRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, docPath) || strings.Contains(tc.Text, "kb:hello.md") {
 		t.Fatalf("stdio recall content unexpected: %+v", recRes.Content)
 	}
 	if err := session.Close(); err != nil {
@@ -295,7 +310,7 @@ func TestMCPAutoScanCadenceCapturesWithinOneInterval(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() {
 		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
-			Version:  "0.6.1",
+			Version:  "0.6.2",
 			AutoScan: interval,
 		})
 	}()
@@ -312,7 +327,7 @@ func TestMCPAutoScanCadenceCapturesWithinOneInterval(t *testing.T) {
 		start := time.Now()
 		deadline := start.Add(limit)
 		for time.Now().Before(deadline) {
-			if hist, err := idx.History(ctx, "kb:note.md", ""); err == nil && len(hist.Entries) >= want {
+			if hist, err := idx.History(ctx, docPath, ""); err == nil && len(hist.Entries) >= want {
 				return time.Since(start)
 			}
 			time.Sleep(15 * time.Millisecond)
@@ -338,6 +353,80 @@ func TestMCPAutoScanCadenceCapturesWithinOneInterval(t *testing.T) {
 	}
 	if d := waitCopies(3, maxCaptureWait); d > maxCaptureWait {
 		t.Fatalf("v3 capture took %v > %v", d, maxCaptureWait)
+	}
+
+	cancel()
+	_ = session.Close()
+	<-srvDone
+}
+
+// TestMCPStartupScanRunsImmediatelyAndNonBlocking is the regression test for v0.6.2 Bug 4 (fable P1-3).
+func TestMCPStartupScanRunsImmediatelyAndNonBlocking(t *testing.T) {
+	home := t.TempDir()
+	docPath := filepath.Join(home, "kb", "startup.md")
+	_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
+	_ = os.WriteFile(docPath, []byte("# Startup\nstartup_scan_probe_token\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Home = home
+	cfg.Database = filepath.Join(t.TempDir(), "startup.db")
+	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	srvTransport, cliTransport := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		// Use a long 5m auto_scan cadence; startup discover must STILL run immediately!
+		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
+			Version:  "0.6.2",
+			AutoScan: 5 * time.Minute,
+		})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "startup-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cliTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// Tool listing must not be blocked by startup scan.
+	t0 := time.Now()
+	if _, err := session.ListTools(ctx, &mcp.ListToolsParams{}); err != nil {
+		t.Fatalf("ListTools blocked/failed: %v", err)
+	}
+	if time.Since(t0) > 500*time.Millisecond {
+		t.Fatalf("ListTools took %v during startup scan", time.Since(t0))
+	}
+
+	// Within 2s (without calling sidera_discover), the startup scan must have captured a backup AND indexed startup.md!
+	deadline := time.Now().Add(2 * time.Second)
+	captured := false
+	for time.Now().Before(deadline) {
+		if entries, err := idx.Backup().History("kb", "startup.md"); err == nil && len(entries) == 1 {
+			captured = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !captured {
+		t.Fatal("sidera mcp did not run immediate startup discover within 2s (auto_scan=5m)")
+	}
+	recRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_recall", Arguments: map[string]any{"query": "startup_scan_probe_token"}})
+	if err != nil || recRes.IsError || len(recRes.Content) == 0 {
+		t.Fatalf("sidera_recall after startup scan failed: %+v err=%v", recRes, err)
+	}
+	if tc, ok := recRes.Content[0].(*mcp.TextContent); !ok || !strings.Contains(tc.Text, docPath) {
+		t.Fatalf("sidera_recall after startup scan unexpected: %+v", recRes.Content)
 	}
 
 	cancel()

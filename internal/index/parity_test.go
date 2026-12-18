@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/anonymous-corgi/sidera/internal/config"
+	"github.com/anonymous-corgi/sidera/internal/fsutil"
 	"github.com/anonymous-corgi/sidera/internal/index"
 )
 
@@ -64,6 +66,18 @@ func runParitySuite(t *testing.T, dir string, roots []config.RootConfig) {
 	}
 	t.Logf("discover: indexed=%d links=%d skipped=%d warnings=%v", res.IndexedCount, res.LinksIndexed, res.SkippedFiles, res.Warnings)
 
+	rootAbsByID := make(map[string]string, len(roots))
+	for _, r := range roots {
+		p := r.Path
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(corpusDir, p)
+		}
+		if rp, rerr := fsutil.ResolveRootPath(p); rerr == nil && rp != "" {
+			p = rp
+		}
+		rootAbsByID[r.ID] = filepath.Clean(p)
+	}
+
 	seenIDs := make(map[string]bool, len(queries))
 	mismatches := 0
 	for _, q := range queries {
@@ -75,12 +89,21 @@ func runParitySuite(t *testing.T, dir string, roots []config.RootConfig) {
 		}
 		seenIDs[q.ID] = true
 
-		want, ok := golden[q.ID]
+		wantRaw, ok := golden[q.ID]
 		if !ok {
 			t.Fatalf("missing golden entry for query %q (%q)", q.ID, q.Query)
 		}
-		if want == nil {
-			want = []string{}
+		want := make([]string, 0, len(wantRaw))
+		for _, entry := range wantRaw {
+			rid, rel, ok := strings.Cut(entry, ":")
+			if !ok {
+				t.Fatalf("golden entry %q for %s missing root_id:rel_path", entry, q.ID)
+			}
+			rAbs, found := rootAbsByID[rid]
+			if !found {
+				t.Fatalf("golden entry %q for %s references unknown root %q", entry, q.ID, rid)
+			}
+			want = append(want, filepath.Join(rAbs, filepath.FromSlash(rel)))
 		}
 		resp, err := idx.Recall(ctx, index.RecallRequest{
 			Query: q.Query,
@@ -95,7 +118,7 @@ func runParitySuite(t *testing.T, dir string, roots []config.RootConfig) {
 		}
 		got := make([]string, 0, len(resp.Targets))
 		for _, tgt := range resp.Targets {
-			got = append(got, tgt.RootID+":"+tgt.RelPath)
+			got = append(got, tgt.Path)
 		}
 		if !reflect.DeepEqual(got, want) {
 			mismatches++

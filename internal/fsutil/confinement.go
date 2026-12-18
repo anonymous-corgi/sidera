@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // CleanRelPath normalizes a slash-separated relative path (trimming whitespace and leading "./").
@@ -41,7 +42,10 @@ func ExpandPath(raw string) (string, error) {
 	return filepath.Clean(s), nil
 }
 
-// ResolveRootPath expands and symlink-resolves a path (even dangling symlinks or missing leaf).
+// ResolveRootPath expands and symlink-resolves a path component-by-component.
+// Missing trailing components (ENOENT) and dangling symlinks resolve cleanly with err == nil.
+// On non-ENOENT FS errors (e.g. EACCES, EIO, ENOTCONN, ELOOP), it returns the best-effort
+// resolved path along with the non-nil error so callers know resolution is incomplete.
 func ResolveRootPath(raw string) (string, error) {
 	exp, err := ExpandPath(raw)
 	if err != nil {
@@ -51,14 +55,62 @@ func ResolveRootPath(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	abs = ResolveSymlinksEvenDangling(abs)
+	return ResolvePathExact(abs)
+}
+
+// ResolvePathExact resolves symlinks on an absolute path without trimming whitespace.
+// Returns (resolved, nil) when all existing components resolve (including missing tails
+// under ENOENT), or (bestEffort, err) when a non-ENOENT FS error or symlink loop occurs.
+func ResolvePathExact(abs string) (string, error) {
+	if !filepath.IsAbs(abs) {
+		var err error
+		if abs, err = filepath.Abs(abs); err != nil {
+			return "", err
+		}
+	}
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(real), nil
 	}
-	if realParent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		return filepath.Clean(filepath.Join(realParent, filepath.Base(abs))), nil
+	sep := string(os.PathSeparator)
+	splitSegs := func(p string) []string { return strings.Split(strings.TrimPrefix(p, sep), sep) }
+	cur, rem := sep, splitSegs(abs)
+	for hops := 0; len(rem) > 0; {
+		seg := rem[0]
+		rem = rem[1:]
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		fi, lerr := os.Lstat(next)
+		if lerr != nil {
+			best := filepath.Clean(filepath.Join(append([]string{next}, rem...)...))
+			if errors.Is(lerr, os.ErrNotExist) {
+				return best, nil
+			}
+			return best, lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > 40 {
+				return "", syscall.ELOOP
+			}
+			link, rerr := os.Readlink(next)
+			if rerr != nil {
+				return filepath.Clean(filepath.Join(append([]string{next}, rem...)...)), rerr
+			}
+			if filepath.IsAbs(link) {
+				cur = sep
+			}
+			rem = append(splitSegs(link), rem...)
+			continue
+		}
+		cur = next
 	}
-	return filepath.Clean(abs), nil
+	return filepath.Clean(cur), nil
 }
 
 // IsUnderDir reports whether target equals parent or lies beneath parent.
@@ -72,22 +124,10 @@ func IsUnderDir(parent, target string) bool {
 
 // ResolveSymlinksEvenDangling follows symlink hops even if the leaf does not exist.
 func ResolveSymlinksEvenDangling(p string) string {
-	cur := filepath.Clean(p)
-	for hop := 0; hop < 16; hop++ {
-		fi, err := os.Lstat(cur)
-		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-			break
-		}
-		link, err := os.Readlink(cur)
-		if err != nil {
-			break
-		}
-		if !filepath.IsAbs(link) {
-			link = filepath.Join(filepath.Dir(cur), link)
-		}
-		cur = filepath.Clean(link)
+	if rp, _ := ResolvePathExact(p); rp != "" {
+		return rp
 	}
-	return cur
+	return filepath.Clean(p)
 }
 
 // ConfinedPath ensures relPath stays inside rootAbs after resolving symlinks.
@@ -103,7 +143,10 @@ func ConfinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
 	rootReal, err := filepath.EvalSymlinks(rootAbs)
 	if err != nil {
 		if allowMissing && errors.Is(err, os.ErrNotExist) {
-			rootReal = filepath.Clean(rootAbs)
+			rootReal, err = ResolvePathExact(rootAbs)
+			if err != nil {
+				return "", fmt.Errorf("resolve root %q: %w", rootAbs, err)
+			}
 		} else {
 			return "", fmt.Errorf("resolve root %q: %w", rootAbs, err)
 		}
@@ -116,37 +159,13 @@ func ConfinedPath(rootAbs, relPath string, allowMissing bool) (string, error) {
 		if !allowMissing || !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		cand := joined
-		if fi, lerr := os.Lstat(joined); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			cand = ResolveSymlinksEvenDangling(joined)
-		}
-		if resolved, rerr := resolveDeepestExisting(cand); rerr == nil {
-			targetReal = resolved
-		} else {
-			targetReal = cand
+		targetReal, err = ResolvePathExact(joined)
+		if err != nil {
+			return "", err
 		}
 	}
 	if !IsUnderDir(rootReal, targetReal) {
 		return "", fmt.Errorf("path %q escapes root %q", relPath, rootAbs)
 	}
 	return targetReal, nil
-}
-
-func resolveDeepestExisting(joined string) (string, error) {
-	cur := filepath.Dir(joined)
-	tail := []string{filepath.Base(joined)}
-	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
-				tail[i], tail[j] = tail[j], tail[i]
-			}
-			return filepath.Clean(filepath.Join(append([]string{resolved}, tail...)...)), nil
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("cannot resolve ancestor")
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
 }

@@ -17,7 +17,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "0.6.1"
+const Version = "0.6.2"
 
 var Commit = ""
 
@@ -39,14 +39,23 @@ func NewRootCmd() *cobra.Command {
 	var cfgPath, homeDir string
 	var asJSON bool
 
-	withIndex := func(ctx context.Context, allowRebuild bool, fn func(*index.Index, config.Config) error) error {
+	withIndex := func(ctx context.Context, mode string, fn func(*index.Index, config.Config) error) error {
 		cfg, err := config.Load(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
 		if err != nil {
 			return err
 		}
+		if mode == "ro-or-bootstrap" {
+			if _, serr := os.Stat(cfg.Database); os.IsNotExist(serr) {
+				mode = "rw"
+			} else {
+				mode = "ro"
+			}
+		}
 		openFn := index.Open
-		if allowRebuild {
+		if mode == "rebuild" {
 			openFn = index.OpenForRebuild
+		} else if mode == "ro" {
+			openFn = index.OpenReadOnly
 		}
 		idx, err := openFn(ctx, cfg)
 		if err != nil {
@@ -99,7 +108,7 @@ func NewRootCmd() *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "Wrote config: %s\n", targetCfg)
 			}
 			cfgPath = targetCfg
-			return withIndex(cmd.Context(), false, func(_ *index.Index, cfg config.Config) error {
+			return withIndex(cmd.Context(), "rw", func(_ *index.Index, cfg config.Config) error {
 				fmt.Fprintf(cmd.OutOrStdout(), "Initialized index database: %s\n", cfg.Database)
 				return nil
 			})
@@ -111,7 +120,11 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd := &cobra.Command{
 		Use: "discover", Short: "Scan roots, update index, and capture changed backups",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), discRebuild, func(idx *index.Index, _ config.Config) error {
+			mode := "rw"
+			if discRebuild {
+				mode = "rebuild"
+			}
+			return withIndex(cmd.Context(), mode, func(idx *index.Index, _ config.Config) error {
 				res, err := idx.Discover(cmd.Context(), index.DiscoverOptions{Rebuild: discRebuild})
 				if err != nil {
 					return err
@@ -134,7 +147,7 @@ func NewRootCmd() *cobra.Command {
 	recallCmd := &cobra.Command{
 		Use: "recall [query]", Short: "Search indexed files with dual FTS5, CJK trigram, path lookup, and ranking",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), "ro-or-bootstrap", func(idx *index.Index, _ config.Config) error {
 				req := recReq
 				req.Query = strings.Join(args, " ")
 				resp, err := idx.Recall(cmd.Context(), req)
@@ -157,7 +170,7 @@ func NewRootCmd() *cobra.Command {
 	catCmd := &cobra.Command{
 		Use: "catalog", Short: "Inspect read-only catalog views: l0, index, roots, targets",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), "ro-or-bootstrap", func(idx *index.Index, _ config.Config) error {
 				resp, err := idx.Catalog(cmd.Context(), catReq)
 				if err != nil {
 					return err
@@ -175,20 +188,20 @@ func NewRootCmd() *cobra.Command {
 
 	var histShow string
 	historyCmd := &cobra.Command{
-		Use: "history <root>:<path>", Short: "List backup copies for a file, or output one copy with --show", Args: cobra.ExactArgs(1),
+		Use: "history <path>", Short: "List backup copies for an absolute file path, or output one copy with --show", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), "ro", func(idx *index.Index, _ config.Config) error {
 				resp, err := idx.History(cmd.Context(), args[0], histShow)
 				if err != nil {
 					return err
 				}
-				return emit(cmd, resp, nil, func(w io.Writer) {
+				return emit(cmd, resp, resp.Warnings, func(w io.Writer) {
 					if histShow != "" {
 						fmt.Fprint(w, resp.Content)
 						return
 					}
 					if len(resp.Entries) == 0 {
-						fmt.Fprintf(w, "no backups for %s\n", resp.TargetKey)
+						fmt.Fprintf(w, "no backups for %s\n", resp.Path)
 						return
 					}
 					for _, e := range resp.Entries {
@@ -201,9 +214,9 @@ func NewRootCmd() *cobra.Command {
 	historyCmd.Flags().StringVar(&histShow, "show", "", "Output raw contents of <index|sha-prefix|previous>")
 
 	restoreCmd := &cobra.Command{
-		Use: "restore <root>:<path> [<index|sha-prefix|previous>]", Short: "Restore a previous (or selected) backup copy for a file", Args: cobra.RangeArgs(1, 2),
+		Use: "restore <path> [<index|sha-prefix|previous>]", Short: "Restore a previous (or selected) backup copy for an absolute file path", Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), "ro", func(idx *index.Index, _ config.Config) error {
 				sel := ""
 				if len(args) == 2 {
 					sel = args[1]
@@ -220,7 +233,7 @@ func NewRootCmd() *cobra.Command {
 						extra = " (current already backed up)"
 					}
 					fmt.Fprintf(w, "restored %s from %s (%s, %d bytes, mode %s)%s\n",
-						res.TargetKey, res.RestoredFrom.SHA16, res.RestoredFrom.ModTime, res.Bytes, res.Mode, extra)
+						res.Path, res.RestoredFrom.SHA16, res.RestoredFrom.ModTime, res.Bytes, res.Mode, extra)
 				})
 			})
 		},
@@ -229,7 +242,7 @@ func NewRootCmd() *cobra.Command {
 	doctorCmd := &cobra.Command{
 		Use: "doctor", Short: "Check config, roots, backup store, and SQLite FTS5 health",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), "ro", func(idx *index.Index, _ config.Config) error {
 				res, err := idx.Doctor(cmd.Context())
 				if err != nil {
 					return err
@@ -248,7 +261,7 @@ func NewRootCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return withIndex(ctx, false, func(idx *index.Index, cfg config.Config) error {
+			return withIndex(ctx, "rw", func(idx *index.Index, cfg config.Config) error {
 				return mcpadapter.RunStdio(ctx, idx, mcpadapter.Options{
 					Version: Version, Commit: BuildCommit(),
 					AutoScan: cfg.Backup.AutoScan.Duration(), LogWriter: cmd.ErrOrStderr(),
@@ -274,7 +287,7 @@ func printRecallText(w io.Writer, resp index.RecallResponse, explain bool) {
 		return
 	}
 	for i, t := range resp.Targets {
-		fmt.Fprintf(w, "%d. %s [%s] (score=%.3f) — %s\n", i+1, t.TargetKey, t.Role, t.Score, t.Title)
+		fmt.Fprintf(w, "%d. %s [%s] (score=%.3f) — %s\n", i+1, t.Path, t.Role, t.Score, t.Title)
 		if t.Summary != "" {
 			fmt.Fprintf(w, "   %s\n", t.Summary)
 		}
@@ -290,20 +303,20 @@ func printCatalogText(w io.Writer, resp index.CatalogResponse) {
 	switch resp.View {
 	case "roots":
 		for _, r := range resp.Roots {
-			fmt.Fprintf(w, "%s\t%s\trole=%s\ttargets=%d\n", r.RootID, r.AbsPath, r.DefaultRole, r.TargetCount)
+			fmt.Fprintf(w, "%s\t%s\trole=%s\ttargets=%d\n", r.RootID, r.Path, r.DefaultRole, r.TargetCount)
 		}
 	case "index":
 		for _, e := range resp.IndexEntries {
-			fmt.Fprintf(w, "%s:%s\t%s — %s\n", e.RootID, e.RelPath, e.Title, e.WhenToUse)
+			fmt.Fprintf(w, "%s\t%s — %s\n", e.Path, e.Title, e.WhenToUse)
 		}
 	case "targets":
 		for _, t := range resp.Targets {
-			fmt.Fprintf(w, "%s\t[%s]\tchanged=%s\t%s\n", t.TargetKey, t.Role, t.ContentChangedAt, t.Title)
+			fmt.Fprintf(w, "%s\t[%s]\tchanged=%s\t%s\n", t.Path, t.Role, t.ContentChangedAt, t.Title)
 		}
 	default:
 		fmt.Fprintf(w, "roots (%d):\n", len(resp.Roots))
 		for _, r := range resp.Roots {
-			fmt.Fprintf(w, "  %s (%s, %d targets)\n", r.RootID, r.DefaultRole, r.TargetCount)
+			fmt.Fprintf(w, "  %s\t%s (%s, %d targets)\n", r.RootID, r.Path, r.DefaultRole, r.TargetCount)
 		}
 		fmt.Fprintf(w, "scopes (%d):\n", len(resp.Scopes))
 		for _, s := range resp.Scopes {
@@ -312,7 +325,7 @@ func printCatalogText(w io.Writer, resp index.CatalogResponse) {
 		if len(resp.Targets) > 0 {
 			fmt.Fprintf(w, "targets (%d/%d):\n", len(resp.Targets), resp.TargetsTotal)
 			for _, t := range resp.Targets {
-				fmt.Fprintf(w, "  %s [%s] — %s\n", t.TargetKey, t.Role, t.Title)
+				fmt.Fprintf(w, "  %s [%s] — %s\n", t.Path, t.Role, t.Title)
 			}
 		}
 	}

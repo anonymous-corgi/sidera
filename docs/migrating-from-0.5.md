@@ -74,14 +74,14 @@ Key differences:
 | `sidera discover --presaturate` | `sidera discover` |
 | `sidera recall --include targets "q"` | `sidera recall "q"` (add `--json` for JSON) |
 | `sidera catalog --view index` | `sidera catalog --view index` (`--changed-since` implies `--view targets`) |
-| `sidera write` / `sidera revert` | Edit files directly; use `sidera history` / `sidera restore [<index\|sha-prefix\|previous>]` |
+| `sidera write` / `sidera revert` | Edit files directly; use `sidera history <abs-path>` / `sidera restore <abs-path> [<index\|sha-prefix\|previous>]` |
 | MCP: 7–9 tools with `--enable-resolve` | MCP: 5 tools (`sidera_discover`, `sidera_recall`, `sidera_catalog`, `sidera_history`, `sidera_restore`) |
 
 ## Database Upgrade
 
 **Move your v0.5 SQLite database aside — v0.5 data is NOT migrated.**
 
-v0.6 stamps its cache with `PRAGMA application_id = 0x53445241` (`"SDRA"`), `PRAGMA user_version = 603`, and `sidera_meta['home']`, and **never unlinks or overwrites** any legacy v0.5 database (`user_version < 600` without the v0.6 application ID), foreign file, or unrelated SQLite file.
+v0.6.2 stamps its cache with `PRAGMA application_id = 0x53445241` (`"SDRA"`), `PRAGMA user_version = 604`, and `sidera_meta['home']`, and **never unlinks or overwrites** any legacy v0.5 database (`user_version < 600` without the v0.6 application ID), newer-schema database (`user_version > 604`), foreign file, or unrelated SQLite file. Also note that as of v0.6.2, all `recall`/`catalog` outputs use absolute `path` (dropping `target_key`/`rel_path`), and `history`/`restore` require absolute file paths (rejecting legacy `root:rel` syntax with a hint).
 
 To upgrade cleanly:
 1. Archive or move your old v0.5 `.db` file aside (if you ever need old v0.5 memories or curation logs, inspect that backup with the v0.5 binary or `sqlite3`).

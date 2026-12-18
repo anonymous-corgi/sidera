@@ -27,12 +27,12 @@ type Options struct {
 }
 
 type HistoryRequest struct {
-	Target string `json:"target" jsonschema:"Target key in <root>:<path> format"`
-	Show   string `json:"show,omitempty" jsonschema:"Optional 1-based index, sha prefix, or 'previous' selector to return raw file contents"`
+	Path string `json:"path" jsonschema:"Absolute filesystem path to the file under a configured root"`
+	Show string `json:"show,omitempty" jsonschema:"Optional 1-based index, sha prefix, or 'previous' selector to return raw file contents"`
 }
 
 type RestoreRequest struct {
-	Target  string `json:"target" jsonschema:"Target key in <root>:<path> format"`
+	Path    string `json:"path" jsonschema:"Absolute filesystem path to the file under a configured root"`
 	Version string `json:"version,omitempty" jsonschema:"Optional 1-based index, sha prefix, or 'previous' (default = newest copy differing from current file)"`
 }
 
@@ -47,25 +47,26 @@ func addTool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Cont
 func NewServer(idx *index.Index, opts Options) *mcp.Server {
 	ver := opts.Version
 	if ver == "" {
-		ver = "0.6.1"
+		ver = "0.6.2"
 	}
 	if c := strings.TrimSpace(opts.Commit); c != "" && c != "unknown" {
 		ver = fmt.Sprintf("%s (%s)", ver, c)
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "sidera", Version: ver}, &mcp.ServerOptions{Instructions: serverInstructions})
 	addTool(s, "sidera_discover", "Scan all configured roots, update the local SQLite FTS5 index, and capture plain-copy backups of changed files.", idx.Discover)
-	addTool(s, "sidera_recall", "Search indexed files across roots with dual FTS5 (unicode61 + CJK trigram), short-term LIKE, filename/root:path matching, and ranking.", idx.Recall)
+	addTool(s, "sidera_recall", "Search indexed files across roots with dual FTS5 (unicode61 + CJK trigram), short-term LIKE, filename/path matching, and ranking.", idx.Recall)
 	addTool(s, "sidera_catalog", "Inspect read-only catalog views: l0 (default atlas), index (compact doc map), roots, or targets (with optional changed_since).", idx.Catalog)
-	addTool(s, "sidera_history", "List content-addressed backup versions for <root>:<path>, or pass show=<index|sha-prefix|previous> to read raw bytes.", func(ctx context.Context, in HistoryRequest) (index.HistoryResponse, error) {
-		return idx.History(ctx, in.Target, in.Show)
+	addTool(s, "sidera_history", "List content-addressed backup versions for an absolute file path, or pass show=<index|sha-prefix|previous> to read raw bytes.", func(ctx context.Context, in HistoryRequest) (index.HistoryResponse, error) {
+		return idx.History(ctx, in.Path, in.Show)
 	})
-	addTool(s, "sidera_restore", "Capture the current file bytes and restore a previous (or selected) backup copy for <root>:<path> via temp+rename.", func(ctx context.Context, in RestoreRequest) (backup.RestoreResult, error) {
-		return idx.Restore(ctx, in.Target, in.Version)
+	addTool(s, "sidera_restore", "Capture the current file bytes and restore a previous (or selected) backup copy for an absolute file path via temp+rename.", func(ctx context.Context, in RestoreRequest) (backup.RestoreResult, error) {
+		return idx.Restore(ctx, in.Path, in.Version)
 	})
 	return s
 }
 
-// Run serves Sidera over transport and runs background discover every opts.AutoScan when > 0.
+// Run serves Sidera over transport, running one non-blocking discover immediately at startup
+// and then on the opts.AutoScan cadence when > 0.
 func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Options) error {
 	s := NewServer(idx, opts)
 	scanCtx, cancelScan := context.WithCancel(ctx)
@@ -95,9 +96,28 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 			lastLogged[key] = now
 			fmt.Fprintln(logOut, msg)
 		}
+		runTick := func() {
+			res, ran, err := idx.AutoScanTick(scanCtx, opts.AutoScan)
+			if err != nil {
+				if scanCtx.Err() == nil {
+					logRateLimited("err:"+err.Error(), fmt.Sprintf("sidera auto-scan error: %v", err))
+				}
+				return
+			}
+			if !ran {
+				return
+			}
+			if res.BackupFailures > 0 {
+				logRateLimited("backup_failures", fmt.Sprintf("sidera auto-scan warning: %d backup failure(s) (status=%s)", res.BackupFailures, res.Status))
+			}
+			for _, w := range res.Warnings {
+				logRateLimited("warn:"+w, fmt.Sprintf("sidera auto-scan warning: %s", w))
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			runTick()
 			ticker := time.NewTicker(opts.AutoScan)
 			defer ticker.Stop()
 			for {
@@ -105,22 +125,7 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 				case <-scanCtx.Done():
 					return
 				case <-ticker.C:
-					res, ran, err := idx.AutoScanTick(scanCtx, opts.AutoScan)
-					if err != nil {
-						if scanCtx.Err() == nil {
-							logRateLimited("err:"+err.Error(), fmt.Sprintf("sidera auto-scan error: %v", err))
-						}
-						continue
-					}
-					if !ran {
-						continue
-					}
-					if res.BackupFailures > 0 {
-						logRateLimited("backup_failures", fmt.Sprintf("sidera auto-scan warning: %d backup failure(s) (status=%s)", res.BackupFailures, res.Status))
-					}
-					for _, w := range res.Warnings {
-						logRateLimited("warn:"+w, fmt.Sprintf("sidera auto-scan warning: %s", w))
-					}
+					runTick()
 				}
 			}
 		}()

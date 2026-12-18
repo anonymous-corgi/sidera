@@ -59,3 +59,8 @@ func Open(ctx context.Context, cfg Config) (*Index, error) {
 func OpenForRebuild(ctx context.Context, cfg Config) (*Index, error) {
 	return index.OpenForRebuild(ctx, cfg)
 }
+
+// OpenReadOnly opens an existing Sidera cache strictly read-only without mutating root records.
+func OpenReadOnly(ctx context.Context, cfg Config) (*Index, error) {
+	return index.OpenReadOnly(ctx, cfg)
+}
