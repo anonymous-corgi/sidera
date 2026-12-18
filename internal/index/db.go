@@ -28,6 +28,7 @@ const (
 	defaultL0MaxTokens = 500
 	metaHomeKey        = "home"
 	metaLinksKey       = "links_computed"
+	metaScanGenKey     = "scan_generation"
 	metaLastScanKey    = "last_scan_at"
 	metaLastVerifyKey  = "last_full_verify_at"
 	fullVerifyInterval = 24 * time.Hour
@@ -106,26 +107,25 @@ DROP TABLE IF EXISTS targets_fts; DROP TABLE IF EXISTS targets_fts_trigram;
 DROP TABLE IF EXISTS knowledge_links; DROP TABLE IF EXISTS backup_state;
 DROP TABLE IF EXISTS knowledge_targets; DROP TABLE IF EXISTS knowledge_roots; DROP TABLE IF EXISTS sidera_meta;`
 
-// Index is Sidera v0.6.0's local SQLite file index and backup facade.
+// Index is Sidera v0.6's local SQLite file index and backup facade.
 type Index struct {
-	cfg             config.Config
-	canonHome       string
-	dbPath          string
-	rw, ro          *sql.DB
-	backups         *backup.Store
-	clockMu         sync.RWMutex
-	clockFn         func() time.Time
-	lstatFn         func(string) (os.FileInfo, error)
-	duringScanHook  func()
-	beforeGraphHook func()
+	cfg                   config.Config
+	canonHome             string
+	dbPath                string
+	rw, ro                *sql.DB
+	backups               *backup.Store
+	clockMu               sync.RWMutex
+	clockFn               func() time.Time
+	lstatFn               func(string) (os.FileInfo, error)
+	duringScanHook        func()
+	beforeGraphHook       func()
+	beforeGraphCommitHook func()
 }
 
 // Open opens or safely upgrades an owned Sidera v0.6+ cache database.
 // Foreign files, unrelated SQLite DBs, home mismatches, and corrupt/transient errors
 // are refused without deleting any file.
-func Open(ctx context.Context, cfg config.Config) (*Index, error) {
-	return openIndex(ctx, cfg, false)
-}
+func Open(ctx context.Context, cfg config.Config) (*Index, error) { return openIndex(ctx, cfg, false) }
 
 // OpenForRebuild opens the database allowing explicit drop-and-recreate of a
 // corrupted Sidera cache (still refusing foreign files or another home's cache).
@@ -333,17 +333,21 @@ func openAndEnsureSchema(ctx context.Context, dbPath, canonHome string, allowReb
 		return nil, fmt.Errorf("stat db %q: %w", dbPath, statErr)
 	}
 
-	// Non-existent or 0-byte file: initialize fresh cache in place.
-	if errors.Is(statErr, os.ErrNotExist) || fi.Size() == 0 {
-		return createFreshDB(ctx, rwDSN, canonHome)
-	}
-
-	// Existing non-empty file: never unlink. Require ALL THREE ownership proofs
-	// (application_id == SDRA, readable user_version, readable meta home == canonHome).
+	isFresh := errors.Is(statErr, os.ErrNotExist) || fi.Size() == 0
 	rw, err := openPool(ctx, rwDSN, 1, 1)
 	if err != nil {
 		return nil, fmt.Errorf("cannot open database %q (%v); move it aside or set database: to a new path", dbPath, err)
 	}
+	if isFresh {
+		if err := applySchemaTx(ctx, rw, canonHome, false); err != nil {
+			_ = rw.Close()
+			return nil, err
+		}
+		return rw, nil
+	}
+
+	// Existing non-empty file: never unlink. Require ALL THREE ownership proofs
+	// (application_id == SDRA, readable user_version, readable meta home == canonHome).
 
 	var appID, uv int
 	if err := rw.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&appID); err != nil {
@@ -401,18 +405,6 @@ func openAndEnsureSchema(ctx context.Context, dbPath, canonHome string, allowReb
 			_ = rw.Close()
 			return nil, err
 		}
-	}
-	return rw, nil
-}
-
-func createFreshDB(ctx context.Context, rwDSN, canonHome string) (*sql.DB, error) {
-	rw, err := openPool(ctx, rwDSN, 1, 1)
-	if err != nil {
-		return nil, fmt.Errorf("open fresh sqlite: %w", err)
-	}
-	if err := applySchemaTx(ctx, rw, canonHome, false); err != nil {
-		_ = rw.Close()
-		return nil, err
 	}
 	return rw, nil
 }
@@ -523,17 +515,14 @@ func (idx *Index) syncConfigRoots(ctx context.Context) error {
 	invalidateGraph := len(toDelete) > 0
 	for _, rid := range toDelete {
 		likePfx := escapeSQLLike(rid) + ":%"
-		for _, q := range []struct {
-			sql  string
-			args []any
-		}{
-			{`DELETE FROM knowledge_links WHERE src_key LIKE ? ESCAPE '\' OR dst_key LIKE ? ESCAPE '\'`, []any{likePfx, likePfx}},
-			{`DELETE FROM knowledge_roots WHERE root_id = ?`, []any{rid}},
-			{`DELETE FROM sidera_meta WHERE key = ?`, []any{rootFullScannedMetaPrefix + rid}},
-		} {
-			if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
-				return err
-			}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links WHERE src_key LIKE ? ESCAPE '\' OR dst_key LIKE ? ESCAPE '\'`, likePfx, likePfx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_roots WHERE root_id = ?`, rid); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rid); err != nil {
+			return err
 		}
 	}
 
@@ -561,11 +550,27 @@ func (idx *Index) syncConfigRoots(ctx context.Context) error {
 		}
 	}
 	if invalidateGraph {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, metaLinksKey); err != nil {
+		if err := invalidateGraphTx(ctx, tx); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func readMetaStr(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, key string) string {
+	var v string
+	_ = q.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, key).Scan(&v)
+	return v
+}
+
+func invalidateGraphTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, metaLinksKey); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO sidera_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`, metaScanGenKey)
+	return err
 }
 
 func (idx *Index) Doctor(ctx context.Context) (DoctorResult, error) {

@@ -1,6 +1,6 @@
 # Sidera
 
-**Sidera** (`v0.6.0`) is a fast, local SQLite FTS5 file index with content-addressed plain-copy safety backups for AI agent workspaces.
+**Sidera** (`v0.6.1`) is a fast, local SQLite FTS5 file index with content-addressed plain-copy safety backups for AI agent workspaces.
 
 Files under your configured roots are the source of truth. Agents edit files directly; Sidera keeps a rebuildable local search index (English + CJK trigram + link graph + version families + per-root `role_rules` + deterministic ranking) and snapshots changed files into plain copies for one-command undo/restore.
 

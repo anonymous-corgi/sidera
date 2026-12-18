@@ -65,7 +65,7 @@ func TestMCPToolsListAndAutoScan(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() {
 		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
-			Version:  "0.6.0",
+			Version:  "0.6.1",
 			AutoScan: time.Second,
 		})
 	}()
@@ -191,7 +191,7 @@ func TestMCPAutoScanLogsRateLimitedBackupWarnings(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() {
 		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
-			Version:      "0.6.0",
+			Version:      "0.6.1",
 			AutoScan:     120 * time.Millisecond,
 			WarnInterval: 5 * time.Second,
 			LogWriter:    &logBuf,
@@ -263,4 +263,84 @@ func TestMCPStdioSubprocess(t *testing.T) {
 	if err := session.Close(); err != nil {
 		t.Fatalf("stdio session close: %v", err)
 	}
+}
+
+// TestMCPAutoScanCadenceCapturesWithinOneInterval verifies A1: a single MCP process
+// captures consecutive edits at ~1x auto_scan cadence rather than skipping every second tick.
+func TestMCPAutoScanCadenceCapturesWithinOneInterval(t *testing.T) {
+	home := t.TempDir()
+	docPath := filepath.Join(home, "kb", "note.md")
+	_ = os.MkdirAll(filepath.Dir(docPath), 0o755)
+	_ = os.WriteFile(docPath, []byte("# Note\nv1\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.Home = home
+	cfg.Database = filepath.Join(t.TempDir(), "cadence.db")
+	cfg.Roots = []config.RootConfig{{ID: "kb", Path: "kb", DefaultRole: "knowledge"}}
+	cfg.Backup = config.BackupConfig{Dir: ".sidera/backup", Keep: 10, MaxFileBytes: 1048576, AutoScan: 0}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	const interval = 300 * time.Millisecond
+	const maxCaptureWait = 480 * time.Millisecond // < 2*interval (600ms), allows generous race slack
+
+	srvTransport, cliTransport := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{
+			Version:  "0.6.1",
+			AutoScan: interval,
+		})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "cadence-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cliTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	waitCopies := func(want int, limit time.Duration) time.Duration {
+		t.Helper()
+		start := time.Now()
+		deadline := start.Add(limit)
+		for time.Now().Before(deadline) {
+			if hist, err := idx.History(ctx, "kb:note.md", ""); err == nil && len(hist.Entries) >= want {
+				return time.Since(start)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("expected >= %d backup copies within %v (auto_scan=%v)", want, limit, interval)
+		return 0
+	}
+
+	// Tick 1 captures v1.
+	waitCopies(1, 2*interval)
+
+	// Edit immediately after tick 1 -> tick 2 (1 interval later) must capture v2, NOT skip to tick 3.
+	if err := os.WriteFile(docPath, []byte("# Note\nv2 longer content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if d := waitCopies(2, maxCaptureWait); d > maxCaptureWait {
+		t.Fatalf("v2 capture took %v > %v", d, maxCaptureWait)
+	}
+
+	// Edit immediately after tick 2 -> tick 3 (1 interval later) must capture v3 as well.
+	if err := os.WriteFile(docPath, []byte("# Note\nv3 even longer content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if d := waitCopies(3, maxCaptureWait); d > maxCaptureWait {
+		t.Fatalf("v3 capture took %v > %v", d, maxCaptureWait)
+	}
+
+	cancel()
+	_ = session.Close()
+	<-srvDone
 }

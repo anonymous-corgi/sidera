@@ -39,7 +39,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 
 	// 1. version
 	out, _, err := runCLI(t, "version")
-	if err != nil || !strings.Contains(out, "0.6.0") {
+	if err != nil || !strings.Contains(out, "0.6.1") {
 		t.Fatalf("version: out=%q err=%v", out, err)
 	}
 

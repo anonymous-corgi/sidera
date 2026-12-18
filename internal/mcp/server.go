@@ -47,7 +47,7 @@ func addTool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Cont
 func NewServer(idx *index.Index, opts Options) *mcp.Server {
 	ver := opts.Version
 	if ver == "" {
-		ver = "0.6.0"
+		ver = "0.6.1"
 	}
 	if c := strings.TrimSpace(opts.Commit); c != "" && c != "unknown" {
 		ver = fmt.Sprintf("%s (%s)", ver, c)

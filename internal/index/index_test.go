@@ -1121,9 +1121,12 @@ func TestIncrementalEqualsRebuildStickyCanonicalAndRootRemovalInlinks(t *testing
 	}
 	_ = idx.Close()
 
-	// Remove root b and reopen -> target-doc.md inlink_count must drop to 0 without needing --rebuild (N7).
+	// Remove root b, reopen, and run incremental Discover -> target-doc.md inlink_count must drop to 0 without --rebuild (N7, A2).
 	idx2 := openCfg(rootA)
 	defer idx2.Close()
+	if _, err := idx2.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if got := targetByKey(idx2, "a:target-doc.md").InlinkCount; got != 0 {
 		t.Fatalf("after root b removal, target-doc.md kept stale inlink_count=%d (want 0)", got)
 	}

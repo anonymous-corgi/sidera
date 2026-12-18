@@ -40,7 +40,7 @@ var (
 	ErrInvalidConfig = config.ErrInvalidConfig
 )
 
-// DefaultConfig returns a v0.6.0 configuration with standard defaults.
+// DefaultConfig returns a v0.6 configuration with standard defaults.
 func DefaultConfig() Config {
 	return config.Default()
 }

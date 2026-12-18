@@ -752,11 +752,7 @@ func (idx *Index) scanWorkers() int {
 }
 
 func (idx *Index) readMetaTime(ctx context.Context, key string) (time.Time, bool) {
-	var raw string
-	if idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, key).Scan(&raw) != nil || raw == "" {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339Nano, raw)
+	t, err := time.Parse(time.RFC3339Nano, readMetaStr(ctx, idx.ro, key))
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -764,26 +760,25 @@ func (idx *Index) readMetaTime(ctx context.Context, key string) (time.Time, bool
 }
 
 // AutoScanTick runs a coordinated background scan: skips quietly if another process on
-// the same DB is scanning (try-lock fails) or if last_scan_at is younger than interval.
+// the same DB is scanning (try-lock fails) or if the last scan started < interval/2 ago.
 func (idx *Index) AutoScanTick(ctx context.Context, interval time.Duration) (DiscoverResult, bool, error) {
-	if interval > 0 {
-		if last, ok := idx.readMetaTime(ctx, metaLastScanKey); ok && idx.now().Sub(last) < interval {
-			return DiscoverResult{Status: "skipped"}, false, nil
+	tooRecent := func() bool {
+		if interval <= 0 {
+			return false
 		}
+		last, ok := idx.readMetaTime(ctx, metaLastScanKey)
+		return ok && idx.now().Sub(last) < interval/2
 	}
-	unlock, acquired, err := idx.tryAcquireScanLock()
-	if err != nil {
-		return DiscoverResult{}, false, err
-	}
-	if !acquired {
+	if tooRecent() {
 		return DiscoverResult{Status: "skipped"}, false, nil
 	}
+	unlock, acquired, err := idx.tryAcquireScanLock()
+	if err != nil || !acquired {
+		return DiscoverResult{Status: "skipped"}, false, err
+	}
 	defer func() { _ = unlock() }()
-
-	if interval > 0 {
-		if last, ok := idx.readMetaTime(ctx, metaLastScanKey); ok && idx.now().Sub(last) < interval {
-			return DiscoverResult{Status: "skipped"}, false, nil
-		}
+	if tooRecent() {
+		return DiscoverResult{Status: "skipped"}, false, nil
 	}
 	res, err := idx.discoverLocked(ctx, DiscoverOptions{})
 	return res, true, err
@@ -944,6 +939,7 @@ func walkRootParallel(ctx context.Context, rootAbs string, maxDepth int, backupE
 
 func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (DiscoverResult, error) {
 	res := DiscoverResult{Status: "ok"}
+	scanStart := idx.now()
 	if opts.Rebuild {
 		dbUnlock, err := idx.acquireDBLock(ctx)
 		if err != nil {
@@ -1364,16 +1360,15 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 			}
 		}
 		if anyGraphMutation {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, metaLinksKey); err != nil {
+			if err := invalidateGraphTx(ctx, tx); err != nil {
 				return err
 			}
 		}
-		nowNano := idx.now().Format(time.RFC3339Nano)
-		if err := upsertMeta(metaLastScanKey, nowNano); err != nil {
+		if err := upsertMeta(metaLastScanKey, scanStart.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
 		if fullVerifyDue && backupEnabled && res.BackupFailures == 0 && len(res.SkippedRoots) == 0 && totalWalkErrors == 0 {
-			if err := upsertMeta(metaLastVerifyKey, nowNano); err != nil {
+			if err := upsertMeta(metaLastVerifyKey, idx.now().Format(time.RFC3339Nano)); err != nil {
 				return err
 			}
 		}
@@ -1388,9 +1383,7 @@ func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (Dis
 		idx.beforeGraphHook()
 	}
 
-	var linksMarker string
-	linksComputed := idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaLinksKey).Scan(&linksMarker) == nil && linksMarker != ""
-	if !linksComputed {
+	if readMetaStr(ctx, idx.ro, metaLinksKey) == "" {
 		linksCount, err := idx.recomputeLinksAndFamilies(ctx, scannedBytes)
 		if err != nil {
 			return res, fmt.Errorf("recompute links and families: %w", err)
@@ -1420,30 +1413,36 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		BodyExcerpt        string
 	}
 
-	rows, err := idx.ro.QueryContext(ctx, `
+	// Read scan_generation and active targets from one consistent WAL snapshot.
+	rtx, err := idx.ro.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, err
+	}
+	snapGen := readMetaStr(ctx, rtx, metaScanGenKey)
+	rows, err := rtx.QueryContext(ctx, `
 		SELECT t.target_id, t.target_key, t.root_id, r.abs_path, t.rel_path,
 		       t.family_key, t.raw_canonical_status, t.raw_superseded_by, t.body_excerpt
-		FROM knowledge_targets t
-		JOIN knowledge_roots r ON r.root_id = t.root_id
+		FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id = t.root_id
 		WHERE t.status = 'active' AND r.status = 'active'`)
 	if err != nil {
+		_ = rtx.Rollback()
 		return 0, err
 	}
 	var all []targetRec
 	for rows.Next() {
 		var r targetRec
-		if err := rows.Scan(
-			&r.TargetID, &r.TargetKey, &r.RootID, &r.RootAbs, &r.RelPath,
-			&r.FamilyKey, &r.RawCanonicalStatus, &r.RawSupersededBy, &r.BodyExcerpt,
-		); err != nil {
+		if err := rows.Scan(&r.TargetID, &r.TargetKey, &r.RootID, &r.RootAbs, &r.RelPath, &r.FamilyKey, &r.RawCanonicalStatus, &r.RawSupersededBy, &r.BodyExcerpt); err != nil {
 			rows.Close()
+			_ = rtx.Rollback()
 			return 0, err
 		}
 		all = append(all, r)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
+	rerr := rows.Err()
+	_ = rtx.Rollback()
+	if rerr != nil {
+		return 0, rerr
 	}
 
 	byKey := make(map[string]bool, len(all))
@@ -1585,6 +1584,9 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		}
 	}
 
+	if idx.beforeGraphCommitHook != nil {
+		idx.beforeGraphCommitHook()
+	}
 	dbUnlock, err := idx.acquireDBLock(ctx)
 	if err != nil {
 		return 0, err
@@ -1596,6 +1598,10 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Guard against stale overwrites: only publish if no newer scan/root change committed.
+	if readMetaStr(ctx, tx, metaScanGenKey) != snapGen {
+		return 0, nil
+	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links`); err != nil {
 		return 0, err
@@ -1643,21 +1649,11 @@ func (idx *Index) ensureRootsIndexed(ctx context.Context) error {
 		return err
 	}
 	for _, r := range roots {
-		var val string
-		if idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+r.RootID).Scan(&val) == nil && val != "" {
+		if readMetaStr(ctx, idx.ro, rootFullScannedMetaPrefix+r.RootID) != "" {
 			continue
 		}
 		if fi, serr := os.Stat(r.AbsPath); serr == nil && fi.IsDir() {
 			_, err := idx.Discover(ctx, DiscoverOptions{})
-			return err
-		}
-	}
-	// If graph was invalidated (e.g. root removal or interrupted scan), recompute before read.
-	var linksMarker string
-	if idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaLinksKey).Scan(&linksMarker) != nil || linksMarker == "" {
-		var cnt int
-		if idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE status='active'`).Scan(&cnt) == nil && cnt > 0 {
-			_, err := idx.recomputeLinksAndFamilies(ctx, nil)
 			return err
 		}
 	}
