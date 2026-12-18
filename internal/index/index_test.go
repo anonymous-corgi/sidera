@@ -157,7 +157,7 @@ func TestDBOwnershipSafetyMismatchAndRebuild(t *testing.T) {
 		t.Fatal("version-mismatch rebuild unlinked DB instead of transactional in-place rebuild")
 	}
 	doc, err := idxRebuilt.Doctor(ctx)
-	if err != nil || doc.SchemaVersion != 602 || !doc.FTS5Ready || !doc.TrigramReady || !doc.IntegrityOK || !doc.BackupWritable {
+	if err != nil || doc.SchemaVersion != 603 || !doc.FTS5Ready || !doc.TrigramReady || !doc.IntegrityOK || !doc.BackupWritable {
 		t.Fatalf("unexpected doctor after version rebuild: %+v err=%v", doc, err)
 	}
 	_ = idxRebuilt.Close()

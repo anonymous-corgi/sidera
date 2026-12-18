@@ -39,34 +39,33 @@ func NewRootCmd() *cobra.Command {
 	var cfgPath, homeDir string
 	var asJSON bool
 
-	withIndexMode := func(ctx context.Context, allowRebuild bool, fn func(*index.Index, config.Config) error) error {
+	withIndex := func(ctx context.Context, allowRebuild bool, fn func(*index.Index, config.Config) error) error {
 		cfg, err := config.Load(config.LoadOptions{ConfigPath: cfgPath, HomeDir: homeDir})
 		if err != nil {
 			return err
 		}
-		var idx *index.Index
+		openFn := index.Open
 		if allowRebuild {
-			idx, err = index.OpenForRebuild(ctx, cfg)
-		} else {
-			idx, err = index.Open(ctx, cfg)
+			openFn = index.OpenForRebuild
 		}
+		idx, err := openFn(ctx, cfg)
 		if err != nil {
 			return err
 		}
 		defer idx.Close()
 		return fn(idx, cfg)
 	}
-	withIndex := func(ctx context.Context, fn func(*index.Index, config.Config) error) error {
-		return withIndexMode(ctx, false, fn)
-	}
-	emit := func(w io.Writer, v any, textFn func(io.Writer)) error {
-		if !asJSON {
-			textFn(w)
-			return nil
+	emit := func(cmd *cobra.Command, v any, warns []string, textFn func(io.Writer)) error {
+		if asJSON {
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(v)
 		}
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		return enc.Encode(v)
+		textFn(cmd.OutOrStdout())
+		for _, warn := range warns {
+			fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
+		}
+		return nil
 	}
 
 	rootCmd := &cobra.Command{
@@ -100,7 +99,7 @@ func NewRootCmd() *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "Wrote config: %s\n", targetCfg)
 			}
 			cfgPath = targetCfg
-			return withIndex(cmd.Context(), func(_ *index.Index, cfg config.Config) error {
+			return withIndex(cmd.Context(), false, func(_ *index.Index, cfg config.Config) error {
 				fmt.Fprintf(cmd.OutOrStdout(), "Initialized index database: %s\n", cfg.Database)
 				return nil
 			})
@@ -112,21 +111,18 @@ func NewRootCmd() *cobra.Command {
 	discoverCmd := &cobra.Command{
 		Use: "discover", Short: "Scan roots, update index, and capture changed backups",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndexMode(cmd.Context(), discRebuild, func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), discRebuild, func(idx *index.Index, _ config.Config) error {
 				res, err := idx.Discover(cmd.Context(), index.DiscoverOptions{Rebuild: discRebuild})
 				if err != nil {
 					return err
 				}
-				return emit(cmd.OutOrStdout(), res, func(w io.Writer) {
+				return emit(cmd, res, res.Warnings, func(w io.Writer) {
 					if res.BackupFailures > 0 || res.Status != "ok" {
 						fmt.Fprintf(w, "indexed=%d removed=%d links=%d backups=%d backup_failures=%d skipped=%d status=%s\n",
 							res.IndexedCount, res.RemovedCount, res.LinksIndexed, res.BackupsCaptured, res.BackupFailures, res.SkippedFiles, res.Status)
 					} else {
 						fmt.Fprintf(w, "indexed=%d removed=%d links=%d backups=%d skipped=%d\n",
 							res.IndexedCount, res.RemovedCount, res.LinksIndexed, res.BackupsCaptured, res.SkippedFiles)
-					}
-					for _, warn := range res.Warnings {
-						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
 					}
 				})
 			})
@@ -138,14 +134,14 @@ func NewRootCmd() *cobra.Command {
 	recallCmd := &cobra.Command{
 		Use: "recall [query]", Short: "Search indexed files with dual FTS5, CJK trigram, path lookup, and ranking",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
 				req := recReq
 				req.Query = strings.Join(args, " ")
 				resp, err := idx.Recall(cmd.Context(), req)
 				if err != nil {
 					return err
 				}
-				return emit(cmd.OutOrStdout(), resp, func(w io.Writer) { printRecallText(w, resp, req.Explain) })
+				return emit(cmd, resp, nil, func(w io.Writer) { printRecallText(w, resp, req.Explain) })
 			})
 		},
 	}
@@ -161,12 +157,12 @@ func NewRootCmd() *cobra.Command {
 	catCmd := &cobra.Command{
 		Use: "catalog", Short: "Inspect read-only catalog views: l0, index, roots, targets",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
 				resp, err := idx.Catalog(cmd.Context(), catReq)
 				if err != nil {
 					return err
 				}
-				return emit(cmd.OutOrStdout(), resp, func(w io.Writer) { printCatalogText(w, resp) })
+				return emit(cmd, resp, nil, func(w io.Writer) { printCatalogText(w, resp) })
 			})
 		},
 	}
@@ -181,12 +177,12 @@ func NewRootCmd() *cobra.Command {
 	historyCmd := &cobra.Command{
 		Use: "history <root>:<path>", Short: "List backup copies for a file, or output one copy with --show", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
 				resp, err := idx.History(cmd.Context(), args[0], histShow)
 				if err != nil {
 					return err
 				}
-				return emit(cmd.OutOrStdout(), resp, func(w io.Writer) {
+				return emit(cmd, resp, nil, func(w io.Writer) {
 					if histShow != "" {
 						fmt.Fprint(w, resp.Content)
 						return
@@ -207,7 +203,7 @@ func NewRootCmd() *cobra.Command {
 	restoreCmd := &cobra.Command{
 		Use: "restore <root>:<path> [<index|sha-prefix|previous>]", Short: "Restore a previous (or selected) backup copy for a file", Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withIndex(cmd.Context(), func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
 				sel := ""
 				if len(args) == 2 {
 					sel = args[1]
@@ -216,7 +212,7 @@ func NewRootCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return emit(cmd.OutOrStdout(), res, func(w io.Writer) {
+				return emit(cmd, res, res.Warnings, func(w io.Writer) {
 					extra := ""
 					if res.CapturedCurrent != nil {
 						extra = fmt.Sprintf(" (captured current as %s)", res.CapturedCurrent.SHA16)
@@ -225,9 +221,6 @@ func NewRootCmd() *cobra.Command {
 					}
 					fmt.Fprintf(w, "restored %s from %s (%s, %d bytes, mode %s)%s\n",
 						res.TargetKey, res.RestoredFrom.SHA16, res.RestoredFrom.ModTime, res.Bytes, res.Mode, extra)
-					for _, warn := range res.Warnings {
-						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
-					}
 				})
 			})
 		},
@@ -236,18 +229,15 @@ func NewRootCmd() *cobra.Command {
 	doctorCmd := &cobra.Command{
 		Use: "doctor", Short: "Check config, roots, backup store, and SQLite FTS5 health",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withIndex(cmd.Context(), func(idx *index.Index, _ config.Config) error {
+			return withIndex(cmd.Context(), false, func(idx *index.Index, _ config.Config) error {
 				res, err := idx.Doctor(cmd.Context())
 				if err != nil {
 					return err
 				}
-				return emit(cmd.OutOrStdout(), res, func(w io.Writer) {
+				return emit(cmd, res, res.Warnings, func(w io.Writer) {
 					fmt.Fprintf(w, "home=%s\ndb=%s (local=%v, wal=%s, schema=%d, integrity=%v)\nfts5=%v trigram=%v roots=%d targets=%d\nbackup=%s (writable=%v)\n",
 						res.Home, res.DatabasePath, res.LocalDiskOK, res.JournalMode, res.SchemaVersion, res.IntegrityOK,
 						res.FTS5Ready, res.TrigramReady, res.RootCount, res.TargetCount, res.BackupDir, res.BackupWritable)
-					for _, warn := range res.Warnings {
-						fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
-					}
 				})
 			})
 		},
@@ -258,7 +248,7 @@ func NewRootCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return withIndex(ctx, func(idx *index.Index, cfg config.Config) error {
+			return withIndex(ctx, false, func(idx *index.Index, cfg config.Config) error {
 				return mcpadapter.RunStdio(ctx, idx, mcpadapter.Options{
 					Version: Version, Commit: BuildCommit(),
 					AutoScan: cfg.Backup.AutoScan.Duration(), LogWriter: cmd.ErrOrStderr(),

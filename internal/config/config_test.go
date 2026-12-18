@@ -71,6 +71,9 @@ func TestAutoScanMinimumZeroAndPerFieldBackupDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load default: %v", err)
 	}
+	if cfg.ScanWorkers != config.DefaultScanWorkers {
+		t.Fatalf("default scan_workers=%d want %d", cfg.ScanWorkers, config.DefaultScanWorkers)
+	}
 	if cfg.Backup.Keep != 10 || cfg.Backup.AutoScan.Duration() != 5*time.Minute || cfg.Backup.MaxFileBytes != config.DefaultMaxFileBytes {
 		t.Fatalf("unexpected defaults: %+v", cfg.Backup)
 	}
@@ -325,6 +328,8 @@ func TestValidateErrorsRootIDOverlapAndRoleRules(t *testing.T) {
 		{"role_rule_bad_vol", "roots:\n  - {id: a, path: a, role_rules: [{glob: 'x/**', role: rule, volatility: ephemeral}]}\n"},
 		{"role_rule_bad_kind", "roots:\n  - {id: a, path: a, role_rules: [{glob: 'x/**', role: knowledge, knowledge_kind: memo}]}\n"},
 		{"memory_db_rejected", "database: ':memory:'\n"},
+		{"scan_workers_zero", "scan_workers: 0\n"},
+		{"scan_workers_neg", "scan_workers: -4\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

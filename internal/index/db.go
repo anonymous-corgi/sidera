@@ -23,12 +23,18 @@ import (
 
 const (
 	sideraAppID        = 0x53445241 // "SDRA"
-	schemaVersion      = 602
+	schemaVersion      = 603
 	defaultRecallLimit = 8
 	defaultL0MaxTokens = 500
 	metaHomeKey        = "home"
 	metaLinksKey       = "links_computed"
+	metaLastScanKey    = "last_scan_at"
+	metaLastVerifyKey  = "last_full_verify_at"
+	fullVerifyInterval = 24 * time.Hour
+	requiredTableCount = 7
 )
+
+const requiredTablesSQL = `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sidera_meta','knowledge_roots','knowledge_targets','knowledge_links','backup_state','targets_fts','targets_fts_trigram')`
 
 const ftsCols = `title, aliases_json, tags_json, headings_text, enriched_summary, summary, body_excerpt, rel_path, role`
 
@@ -69,13 +75,21 @@ CREATE TABLE IF NOT EXISTS knowledge_targets (
     content_hash TEXT NOT NULL, content_changed_at TEXT NOT NULL DEFAULT '',
     file_mtime_ns INTEGER NOT NULL DEFAULT 0, file_ctime_ns INTEGER NOT NULL DEFAULT 0,
     file_inode INTEGER NOT NULL DEFAULT 0, file_size INTEGER NOT NULL DEFAULT 0,
-    stat_checked_ns INTEGER NOT NULL DEFAULT 0,
+    stat_checked_ns INTEGER NOT NULL DEFAULT 0, backup_sha16 TEXT NOT NULL DEFAULT '',
     inlink_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active',
     last_indexed_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (root_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS idx_targets_scope_role ON knowledge_targets (scope, role, status);
 CREATE INDEX IF NOT EXISTS idx_targets_family ON knowledge_targets (root_id, family_key, status);
 CREATE INDEX IF NOT EXISTS idx_targets_parent_skill ON knowledge_targets (parent_skill_key, status);
+CREATE TABLE IF NOT EXISTS backup_state (
+    root_id TEXT NOT NULL REFERENCES knowledge_roots(root_id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    file_mtime_ns INTEGER NOT NULL DEFAULT 0, file_ctime_ns INTEGER NOT NULL DEFAULT 0,
+    file_inode INTEGER NOT NULL DEFAULT 0, file_size INTEGER NOT NULL DEFAULT 0,
+    stat_checked_ns INTEGER NOT NULL DEFAULT 0, backup_sha16 TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (root_id, rel_path)
+);
 CREATE TABLE IF NOT EXISTS knowledge_links (
     src_type TEXT NOT NULL, src_key TEXT NOT NULL, dst_key TEXT NOT NULL, link_kind TEXT NOT NULL,
     PRIMARY KEY (src_type, src_key, dst_key, link_kind)
@@ -89,8 +103,8 @@ const dropAllSQL = `
 DROP TRIGGER IF EXISTS targets_ai; DROP TRIGGER IF EXISTS targets_ad; DROP TRIGGER IF EXISTS targets_au;
 DROP TRIGGER IF EXISTS targets_trigram_ai; DROP TRIGGER IF EXISTS targets_trigram_ad; DROP TRIGGER IF EXISTS targets_trigram_au;
 DROP TABLE IF EXISTS targets_fts; DROP TABLE IF EXISTS targets_fts_trigram;
-DROP TABLE IF EXISTS knowledge_links; DROP TABLE IF EXISTS knowledge_targets;
-DROP TABLE IF EXISTS knowledge_roots; DROP TABLE IF EXISTS sidera_meta;`
+DROP TABLE IF EXISTS knowledge_links; DROP TABLE IF EXISTS backup_state;
+DROP TABLE IF EXISTS knowledge_targets; DROP TABLE IF EXISTS knowledge_roots; DROP TABLE IF EXISTS sidera_meta;`
 
 // Index is Sidera v0.6.0's local SQLite file index and backup facade.
 type Index struct {
@@ -101,6 +115,8 @@ type Index struct {
 	backups         *backup.Store
 	clockMu         sync.RWMutex
 	clockFn         func() time.Time
+	lstatFn         func(string) (os.FileInfo, error)
+	duringScanHook  func()
 	beforeGraphHook func()
 }
 
@@ -142,6 +158,17 @@ func openIndex(ctx context.Context, cfg config.Config, allowCorruptRebuild bool)
 	if err := fsutil.EnsureDir(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
+
+	// Non-blocking fast path for steady-state readers (recall, catalog, history, doctor, restore):
+	// verify ownership, schema, WAL, integrity, and root config on the RO pool with zero flock.
+	if !allowCorruptRebuild {
+		if fi, serr := os.Stat(dbPath); serr == nil && fi.Size() > 0 {
+			if idx, ok := tryFastOpenRO(ctx, cfg, canonHome, dbPath); ok {
+				return idx, nil
+			}
+		}
+	}
+
 	unlock, err := fsutil.AcquireFileLock(ctx, dbPath+".lock")
 	if err != nil {
 		return nil, err
@@ -166,6 +193,60 @@ func openIndex(ctx context.Context, cfg config.Config, allowCorruptRebuild bool)
 		return nil, err
 	}
 	return idx, nil
+}
+
+func tryFastOpenRO(ctx context.Context, cfg config.Config, canonHome, dbPath string) (*Index, bool) {
+	ro, err := openPool(ctx, buildDSN(dbPath, true), 4, 2)
+	if err != nil {
+		return nil, false
+	}
+	var appID, uv, tblCnt int
+	var recordedHome, jm, qc string
+	ready := ro.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&appID) == nil && appID == sideraAppID &&
+		ro.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&uv) == nil && uv == schemaVersion &&
+		ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaHomeKey).Scan(&recordedHome) == nil && recordedHome == canonHome &&
+		ro.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&jm) == nil && strings.EqualFold(strings.TrimSpace(jm), "wal") &&
+		ro.QueryRowContext(ctx, requiredTablesSQL).Scan(&tblCnt) == nil && tblCnt == requiredTableCount &&
+		ro.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc) == nil && qc == "ok" &&
+		rootsMatchConfig(ctx, ro, cfg.Roots)
+	if !ready {
+		_ = ro.Close()
+		return nil, false
+	}
+	rw, err := openPool(ctx, buildDSN(dbPath, false), 1, 1)
+	if err != nil {
+		_ = ro.Close()
+		return nil, false
+	}
+	return &Index{
+		cfg: cfg, canonHome: canonHome, dbPath: dbPath, rw: rw, ro: ro,
+		backups: &backup.Store{Dir: cfg.Backup.Dir, Keep: cfg.Backup.Keep, MaxFileBytes: cfg.Backup.MaxFileBytes},
+	}, true
+}
+
+func rootsMatchConfig(ctx context.Context, db *sql.DB, cfgRoots []config.RootConfig) bool {
+	rows, err := db.QueryContext(ctx, `SELECT root_id, abs_path, config_hash FROM knowledge_roots WHERE status = 'active'`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	have := make(map[string][2]string, len(cfgRoots))
+	for rows.Next() {
+		var id, absP, h string
+		if rows.Scan(&id, &absP, &h) != nil {
+			return false
+		}
+		have[id] = [2]string{absP, h}
+	}
+	if rows.Err() != nil || len(have) != len(cfgRoots) {
+		return false
+	}
+	for _, r := range cfgRoots {
+		if got, ok := have[r.ID]; !ok || got[0] != resolveRootAbs(r.Path) || got[1] != rootConfigHash(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func buildDSN(dbPath string, readOnly bool) string {
@@ -308,8 +389,8 @@ func openAndEnsureSchema(ctx context.Context, dbPath, canonHome string, allowReb
 	var qc string
 	var tblCnt int
 	qcErr := rw.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc)
-	tblErr := rw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sidera_meta','knowledge_roots','knowledge_targets','knowledge_links','targets_fts','targets_fts_trigram')`).Scan(&tblCnt)
-	if qcErr != nil || qc != "ok" || tblErr != nil || tblCnt != 6 {
+	tblErr := rw.QueryRowContext(ctx, requiredTablesSQL).Scan(&tblCnt)
+	if qcErr != nil || qc != "ok" || tblErr != nil || tblCnt != requiredTableCount {
 		_ = rw.Close()
 		return nil, fmt.Errorf("sidera cache %q failed integrity check (quick_check=%q, tables=%d); run 'sidera discover --rebuild', move it aside, or set database: to a new path", dbPath, qc, tblCnt)
 	}
@@ -372,13 +453,28 @@ func (idx *Index) now() time.Time {
 func (idx *Index) acquireDBLock(ctx context.Context) (func() error, error) {
 	return fsutil.AcquireFileLock(ctx, idx.dbPath+".lock")
 }
+func (idx *Index) acquireScanLock(ctx context.Context) (func() error, error) {
+	return fsutil.AcquireFileLock(ctx, idx.dbPath+".scan.lock")
+}
+func (idx *Index) tryAcquireScanLock() (func() error, bool, error) {
+	return fsutil.TryAcquireFileLock(idx.dbPath + ".scan.lock")
+}
+func (idx *Index) lstat(path string) (os.FileInfo, error) {
+	if idx.lstatFn != nil {
+		return idx.lstatFn(path)
+	}
+	return os.Lstat(path)
+}
+
+func resolveRootAbs(p string) string {
+	if rp, err := fsutil.ResolveRootPath(p); err == nil {
+		return rp
+	}
+	return filepath.Clean(p)
+}
 
 func rootConfigHash(r config.RootConfig) string {
-	b, _ := json.Marshal(struct {
-		Role    string                  `json:"role"`
-		Exclude []string                `json:"exclude"`
-		Rules   []config.RoleRuleConfig `json:"rules"`
-	}{r.DefaultRole, cleanExcludeList(r.Exclude), r.RoleRules})
+	b, _ := json.Marshal([]any{r.DefaultRole, cleanExcludeList(r.Exclude), r.RoleRules})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:8])
 }
@@ -391,34 +487,32 @@ func (idx *Index) syncConfigRoots(ctx context.Context) error {
 	defer func() { _ = tx.Rollback() }()
 
 	type desiredRoot struct {
-		cfg     config.RootConfig
-		absPath string
-		cfgHash string
+		cfg              config.RootConfig
+		absPath, cfgHash string
 	}
 	desired := make(map[string]desiredRoot, len(idx.cfg.Roots))
 	desiredList := make([]desiredRoot, 0, len(idx.cfg.Roots))
 	for _, r := range idx.cfg.Roots {
-		absPath, rerr := fsutil.ResolveRootPath(r.Path)
-		if rerr != nil {
-			absPath = filepath.Clean(r.Path)
-		}
-		dr := desiredRoot{cfg: r, absPath: absPath, cfgHash: rootConfigHash(r)}
+		dr := desiredRoot{r, resolveRootAbs(r.Path), rootConfigHash(r)}
 		desired[r.ID] = dr
 		desiredList = append(desiredList, dr)
 	}
 
-	// Read existing roots; delete stale OR path-changed roots FIRST so renames and
-	// path swaps never hit UNIQUE(abs_path).
+	// Delete stale or path-changed roots FIRST so renames and swaps never hit UNIQUE(abs_path).
 	rows, err := tx.QueryContext(ctx, `SELECT root_id, abs_path, config_hash FROM knowledge_roots`)
 	if err != nil {
 		return err
 	}
-	type existingRoot struct{ id, absPath, cfgHash string }
-	var existing []existingRoot
+	existingHash := make(map[string]string)
+	var toDelete []string
 	for rows.Next() {
-		var er existingRoot
-		if rows.Scan(&er.id, &er.absPath, &er.cfgHash) == nil {
-			existing = append(existing, er)
+		var id, absP, h string
+		if rows.Scan(&id, &absP, &h) == nil {
+			if dr, ok := desired[id]; !ok || absP != dr.absPath {
+				toDelete = append(toDelete, id)
+			} else {
+				existingHash[id] = h
+			}
 		}
 	}
 	rows.Close()
@@ -426,27 +520,20 @@ func (idx *Index) syncConfigRoots(ctx context.Context) error {
 		return err
 	}
 
-	existingHash := make(map[string]string, len(existing))
-	var toDelete []string
-	for _, er := range existing {
-		dr, ok := desired[er.id]
-		if !ok || er.absPath != dr.absPath {
-			toDelete = append(toDelete, er.id)
-		} else {
-			existingHash[er.id] = er.cfgHash
-		}
-	}
 	invalidateGraph := len(toDelete) > 0
 	for _, rid := range toDelete {
 		likePfx := escapeSQLLike(rid) + ":%"
-		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_links WHERE src_key LIKE ? ESCAPE '\' OR dst_key LIKE ? ESCAPE '\'`, likePfx, likePfx); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_roots WHERE root_id = ?`, rid); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+rid); err != nil {
-			return err
+		for _, q := range []struct {
+			sql  string
+			args []any
+		}{
+			{`DELETE FROM knowledge_links WHERE src_key LIKE ? ESCAPE '\' OR dst_key LIKE ? ESCAPE '\'`, []any{likePfx, likePfx}},
+			{`DELETE FROM knowledge_roots WHERE root_id = ?`, []any{rid}},
+			{`DELETE FROM sidera_meta WHERE key = ?`, []any{rootFullScannedMetaPrefix + rid}},
+		} {
+			if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -466,7 +553,6 @@ func (idx *Index) syncConfigRoots(ctx context.Context) error {
 		); err != nil {
 			return fmt.Errorf("upsert root %q: %w", dr.cfg.ID, err)
 		}
-		// Invalidate stat fast-path and graph marker if root role/exclude/role_rules changed.
 		if prevH, existed := existingHash[dr.cfg.ID]; existed && prevH != dr.cfgHash {
 			invalidateGraph = true
 			if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET file_mtime_ns = 0, file_ctime_ns = 0, file_inode = 0, stat_checked_ns = 0 WHERE root_id = ?`, dr.cfg.ID); err != nil {
@@ -498,10 +584,8 @@ func (idx *Index) Doctor(ctx context.Context) (DoctorResult, error) {
 	res.LocalDiskOK = !isNet
 	_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_roots WHERE status='active'`).Scan(&res.RootCount)
 	_ = idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets t JOIN knowledge_roots r ON r.root_id=t.root_id WHERE t.status='active' AND r.status='active'`).Scan(&res.TargetCount)
-
 	if idx.cfg.Backup.Keep > 0 && idx.backups != nil {
 		if err := idx.backups.CheckWritable(); err != nil {
-			res.BackupWritable = false
 			res.Warnings = append(res.Warnings, fmt.Sprintf("backup dir (%s) not writable: %v", idx.cfg.Backup.Dir, err))
 		} else {
 			res.BackupWritable = true
@@ -520,22 +604,18 @@ func (idx *Index) Doctor(ctx context.Context) (DoctorResult, error) {
 }
 
 func marshalJSONString(v any, fallback string) string {
-	b, err := json.Marshal(v)
-	if err != nil || string(b) == "null" {
-		return fallback
+	if b, err := json.Marshal(v); err == nil && string(b) != "null" {
+		return string(b)
 	}
-	return string(b)
+	return fallback
 }
 
 func unmarshalJSONSlice[T any](raw string) []T {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
 	var out []T
-	if json.Unmarshal([]byte(raw), &out) != nil {
-		return nil
+	if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &out) == nil {
+		return out
 	}
-	return out
+	return nil
 }
 
 func unmarshalStringSlice(raw string) []string { return unmarshalJSONSlice[string](raw) }

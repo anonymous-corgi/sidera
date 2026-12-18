@@ -26,6 +26,7 @@ const (
 	DefaultMaxFileBytes  = int64(1048576) // 1 MiB
 	DefaultAutoScan      = 5 * time.Minute
 	MinAutoScan          = 10 * time.Second
+	DefaultScanWorkers   = 16
 	MigrationDocHintPath = "docs/migrating-from-0.5.md"
 )
 
@@ -82,11 +83,13 @@ type RoleRuleConfig struct {
 }
 
 type Config struct {
-	Home       string       `yaml:"home,omitempty"`
-	Database   string       `yaml:"database,omitempty"`
-	Roots      []RootConfig `yaml:"roots"`
-	Backup     BackupConfig `yaml:"backup"`
-	LoadedFrom string       `yaml:"-"`
+	Home           string       `yaml:"home,omitempty"`
+	Database       string       `yaml:"database,omitempty"`
+	ScanWorkers    int          `yaml:"scan_workers,omitempty"`
+	Roots          []RootConfig `yaml:"roots"`
+	Backup         BackupConfig `yaml:"backup"`
+	LoadedFrom     string       `yaml:"-"`
+	scanWorkersSet bool
 }
 
 type RootConfig struct {
@@ -149,8 +152,9 @@ type LoadOptions struct {
 
 func Default() Config {
 	return Config{
-		Home:  DefaultHome,
-		Roots: []RootConfig{},
+		Home:        DefaultHome,
+		ScanWorkers: DefaultScanWorkers,
+		Roots:       []RootConfig{},
 		Backup: BackupConfig{
 			Dir: DefaultBackupDir, Keep: DefaultBackupKeep,
 			MaxFileBytes: DefaultMaxFileBytes, AutoScan: Duration(DefaultAutoScan),
@@ -164,6 +168,7 @@ func Default() Config {
 func Starter(explicitHome string) Config {
 	cfg := Default()
 	cfg.Home = strings.TrimSpace(explicitHome)
+	cfg.ScanWorkers = 0
 	return cfg
 }
 
@@ -303,6 +308,9 @@ func decodeStrictV2(data []byte, cfgPath string, cfg *Config) error {
 		m := doc.Content[0]
 		for i := 0; i+1 < len(m.Content); i += 2 {
 			k, v := strings.TrimSpace(m.Content[i].Value), m.Content[i+1]
+			if k == "scan_workers" {
+				cfg.scanWorkersSet = true
+			}
 			if legacyV05Keys[k] {
 				legacy = append(legacy, k)
 			} else if k == "database" && v.Kind == yaml.MappingNode {
@@ -342,6 +350,9 @@ func (c *Config) Normalize() error {
 		return fmt.Errorf("%w: resolve database: %v", ErrInvalidConfig, err)
 	}
 
+	if c.ScanWorkers == 0 && !c.scanWorkersSet {
+		c.ScanWorkers = DefaultScanWorkers
+	}
 	if strings.TrimSpace(c.Backup.Dir) == "" {
 		c.Backup.Dir = DefaultBackupDir
 	}
@@ -387,6 +398,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Home) == "" || strings.TrimSpace(c.Database) == "" {
 		return fmt.Errorf("%w: home and database must not be empty", ErrInvalidConfig)
 	}
+	if c.ScanWorkers < 1 {
+		return fmt.Errorf("%w: scan_workers must be >= 1 (got %d)", ErrInvalidConfig, c.ScanWorkers)
+	}
 	if c.Backup.Keep < 0 || c.Backup.Keep == 1 {
 		return fmt.Errorf("%w: backup.keep must be 0 (disabled) or >= 2 (got %d)", ErrInvalidConfig, c.Backup.Keep)
 	}
@@ -398,10 +412,7 @@ func (c Config) Validate() error {
 	}
 
 	seenIDs := make(map[string]bool, len(c.Roots))
-	type resolvedRoot struct {
-		id   string
-		path string
-	}
+	type resolvedRoot struct{ id, path string }
 	resolvedRoots := make([]resolvedRoot, 0, len(c.Roots))
 
 	for i, r := range c.Roots {
@@ -412,7 +423,6 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%w: duplicate root id %q", ErrInvalidConfig, r.ID)
 		}
 		seenIDs[strings.ToLower(r.ID)] = true
-
 		if strings.TrimSpace(r.Path) == "" {
 			return fmt.Errorf("%w: root %q has empty path", ErrInvalidConfig, r.ID)
 		}
@@ -425,23 +435,13 @@ func (c Config) Validate() error {
 				return fmt.Errorf("%w: overlapping root paths %q (%q) and %q (%q)", ErrInvalidConfig, prev.id, prev.path, r.ID, resolved)
 			}
 		}
-		resolvedRoots = append(resolvedRoots, resolvedRoot{id: r.ID, path: resolved})
-
+		resolvedRoots = append(resolvedRoots, resolvedRoot{r.ID, resolved})
 		if r.DefaultRole != "" && !validRoles[r.DefaultRole] {
 			return fmt.Errorf("%w: root %q has invalid default_role %q", ErrInvalidConfig, r.ID, r.DefaultRole)
 		}
 		for j, rr := range r.RoleRules {
-			if rr.Glob == "" {
-				return fmt.Errorf("%w: root %q role_rules[%d] has empty glob", ErrInvalidConfig, r.ID, j)
-			}
-			if rr.Role != "" && !validRoles[rr.Role] {
-				return fmt.Errorf("%w: root %q role_rules[%d] has invalid role %q", ErrInvalidConfig, r.ID, j, rr.Role)
-			}
-			if rr.Volatility != "" && !validVolatilities[rr.Volatility] {
-				return fmt.Errorf("%w: root %q role_rules[%d] has invalid volatility %q", ErrInvalidConfig, r.ID, j, rr.Volatility)
-			}
-			if !validKinds[rr.KnowledgeKind] {
-				return fmt.Errorf("%w: root %q role_rules[%d] has invalid knowledge_kind %q", ErrInvalidConfig, r.ID, j, rr.KnowledgeKind)
+			if rr.Glob == "" || (rr.Role != "" && !validRoles[rr.Role]) || (rr.Volatility != "" && !validVolatilities[rr.Volatility]) || !validKinds[rr.KnowledgeKind] {
+				return fmt.Errorf("%w: root %q role_rules[%d] invalid (glob=%q role=%q volatility=%q knowledge_kind=%q)", ErrInvalidConfig, r.ID, j, rr.Glob, rr.Role, rr.Volatility, rr.KnowledgeKind)
 			}
 		}
 	}

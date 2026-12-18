@@ -36,6 +36,13 @@ type RestoreRequest struct {
 	Version string `json:"version,omitempty" jsonschema:"Optional 1-based index, sha prefix, or 'previous' (default = newest copy differing from current file)"`
 }
 
+func addTool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Context, In) (Out, error)) {
+	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+		out, err := fn(ctx, in)
+		return nil, out, err
+	})
+}
+
 // NewServer builds an MCP server exposing Sidera's 5 index and backup tools.
 func NewServer(idx *index.Index, opts Options) *mcp.Server {
 	ver := opts.Version
@@ -45,44 +52,15 @@ func NewServer(idx *index.Index, opts Options) *mcp.Server {
 	if c := strings.TrimSpace(opts.Commit); c != "" && c != "unknown" {
 		ver = fmt.Sprintf("%s (%s)", ver, c)
 	}
-	s := mcp.NewServer(
-		&mcp.Implementation{Name: "sidera", Version: ver},
-		&mcp.ServerOptions{Instructions: serverInstructions},
-	)
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "sidera_discover",
-		Description: "Scan all configured roots, update the local SQLite FTS5 index, and capture plain-copy backups of changed files.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in index.DiscoverOptions) (*mcp.CallToolResult, index.DiscoverResult, error) {
-		out, err := idx.Discover(ctx, in)
-		return nil, out, err
+	s := mcp.NewServer(&mcp.Implementation{Name: "sidera", Version: ver}, &mcp.ServerOptions{Instructions: serverInstructions})
+	addTool(s, "sidera_discover", "Scan all configured roots, update the local SQLite FTS5 index, and capture plain-copy backups of changed files.", idx.Discover)
+	addTool(s, "sidera_recall", "Search indexed files across roots with dual FTS5 (unicode61 + CJK trigram), short-term LIKE, filename/root:path matching, and ranking.", idx.Recall)
+	addTool(s, "sidera_catalog", "Inspect read-only catalog views: l0 (default atlas), index (compact doc map), roots, or targets (with optional changed_since).", idx.Catalog)
+	addTool(s, "sidera_history", "List content-addressed backup versions for <root>:<path>, or pass show=<index|sha-prefix|previous> to read raw bytes.", func(ctx context.Context, in HistoryRequest) (index.HistoryResponse, error) {
+		return idx.History(ctx, in.Target, in.Show)
 	})
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "sidera_recall",
-		Description: "Search indexed files across roots with dual FTS5 (unicode61 + CJK trigram), short-term LIKE, filename/root:path matching, and ranking.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in index.RecallRequest) (*mcp.CallToolResult, index.RecallResponse, error) {
-		out, err := idx.Recall(ctx, in)
-		return nil, out, err
-	})
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "sidera_catalog",
-		Description: "Inspect read-only catalog views: l0 (default atlas), index (compact doc map), roots, or targets (with optional changed_since).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in index.CatalogRequest) (*mcp.CallToolResult, index.CatalogResponse, error) {
-		out, err := idx.Catalog(ctx, in)
-		return nil, out, err
-	})
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "sidera_history",
-		Description: "List plain-copy backup versions for <root>:<path>, or pass show=<ts|sha8> to read a version's contents.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in HistoryRequest) (*mcp.CallToolResult, index.HistoryResponse, error) {
-		out, err := idx.History(ctx, in.Target, in.Show)
-		return nil, out, err
-	})
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "sidera_restore",
-		Description: "Capture the current file bytes and restore a previous (or selected) backup copy for <root>:<path> via temp+rename.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in RestoreRequest) (*mcp.CallToolResult, backup.RestoreResult, error) {
-		out, err := idx.Restore(ctx, in.Target, in.Version)
-		return nil, out, err
+	addTool(s, "sidera_restore", "Capture the current file bytes and restore a previous (or selected) backup copy for <root>:<path> via temp+rename.", func(ctx context.Context, in RestoreRequest) (backup.RestoreResult, error) {
+		return idx.Restore(ctx, in.Target, in.Version)
 	})
 	return s
 }
@@ -127,11 +105,14 @@ func Run(ctx context.Context, idx *index.Index, transport mcp.Transport, opts Op
 				case <-scanCtx.Done():
 					return
 				case <-ticker.C:
-					res, err := idx.Discover(scanCtx, index.DiscoverOptions{})
+					res, ran, err := idx.AutoScanTick(scanCtx, opts.AutoScan)
 					if err != nil {
 						if scanCtx.Err() == nil {
 							logRateLimited("err:"+err.Error(), fmt.Sprintf("sidera auto-scan error: %v", err))
 						}
+						continue
+					}
+					if !ran {
 						continue
 					}
 					if res.BackupFailures > 0 {

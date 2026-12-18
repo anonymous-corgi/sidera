@@ -29,6 +29,7 @@ type Store struct {
 	MaxFileBytes int64
 	Now          func() time.Time
 	TouchFunc    func(path string) error // defaults to unix.UtimesNano(path, nil); injectable for tests
+	ListHook     func(dir string)        // optional test hook called before os.ReadDir in listDesc
 }
 
 type Entry struct {
@@ -112,6 +113,9 @@ func readCopy(e Entry) ([]byte, error) {
 
 // listDesc returns content-addressed copies in bdir sorted newest-first by (mtime desc, name asc).
 func (s *Store) listDesc(bdir string) ([]Entry, error) {
+	if s != nil && s.ListHook != nil {
+		s.ListHook(bdir)
+	}
 	des, err := os.ReadDir(bdir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -156,15 +160,10 @@ func (s *Store) NewestSHA16(rootID, relPath string) (string, bool) {
 	if s == nil || strings.TrimSpace(s.Dir) == "" || s.Keep <= 0 {
 		return "", false
 	}
-	bdir, err := s.targetDir(rootID, relPath)
-	if err != nil {
-		return "", false
+	if entries, err := s.History(rootID, relPath); err == nil && len(entries) > 0 {
+		return entries[0].SHA16, true
 	}
-	entries, err := s.listDesc(bdir)
-	if err != nil || len(entries) == 0 {
-		return "", false
-	}
-	return entries[0].SHA16, true
+	return "", false
 }
 
 // CheckWritable verifies that s.Dir can be created and written to (used by doctor).
@@ -179,9 +178,8 @@ func (s *Store) CheckWritable() error {
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
 	_ = tmp.Close()
-	return os.Remove(name)
+	return os.Remove(tmp.Name())
 }
 
 func (s *Store) pruneDir(bdir string, keep int, retain map[string]bool) error {
@@ -239,32 +237,21 @@ func (s *Store) captureInternal(rootID, relPath string, data []byte, mode os.Fil
 			break
 		}
 	}
-
 	var captured bool
 	var chmodWarn string
 	var finalMT time.Time
 	needWrite := true
 
-	// Check existing copy BEFORE creating any temp file (N8 zero-write fast-path + collision guard).
 	if curBytes, curFI, rerr := fsutil.ReadRegularFile(final, 0); rerr == nil {
 		if !bytes.Equal(curBytes, data) {
 			return false, Entry{}, "", fmt.Errorf("backup hash collision for %s:%s (%s): existing content differs; refusing to overwrite", rootID, rel, filename)
 		}
 		if foundIdx == 0 {
-			// Newest copy already matches data: zero temp writes, zero utimes!
-			needWrite = false
-			finalMT = curFI.ModTime().UTC()
-		} else {
-			// Matching copy exists but is not newest (A -> B -> A): bump without needing file ownership.
-			if (s.Now == nil || s.TouchFunc != nil) && s.touchNow(final) == nil && s.Now == nil {
-				if fi, serr := os.Stat(final); serr == nil && (len(existing) == 0 || fi.ModTime().After(existing[0].modTime)) {
-					needWrite = false
-					captured = true
-					finalMT = fi.ModTime().UTC()
-				}
+			needWrite, finalMT = false, curFI.ModTime().UTC()
+		} else if (s.Now == nil || s.TouchFunc != nil) && s.touchNow(final) == nil && s.Now == nil {
+			if fi, serr := os.Stat(final); serr == nil && (len(existing) == 0 || fi.ModTime().After(existing[0].modTime)) {
+				needWrite, captured, finalMT = false, true, fi.ModTime().UTC()
 			}
-			// If touch failed (e.g. different owner / read-only file) or mtime didn't advance,
-			// fall through to temp+fsync+rename (needs only dir write permission).
 		}
 	} else if !errors.Is(rerr, os.ErrNotExist) {
 		return false, Entry{}, "", fmt.Errorf("verify existing backup %q: %w", filename, rerr)
@@ -279,18 +266,17 @@ func (s *Store) captureInternal(rootID, relPath string, data []byte, mode os.Fil
 			}
 			modTime = now
 		}
-		cw, werr := fsutil.AtomicWriteFileExactModeTime(final, data, perm, modTime)
-		chmodWarn = cw
-		if werr != nil {
+		var werr error
+		if chmodWarn, werr = fsutil.AtomicWriteFileExactModeTime(final, data, perm, modTime); werr != nil {
 			return false, Entry{}, chmodWarn, fmt.Errorf("write backup copy: %w", werr)
 		}
-		captured = true
-		if !modTime.IsZero() {
-			finalMT = modTime
-		} else if fi, serr := os.Stat(final); serr == nil {
-			finalMT = fi.ModTime().UTC()
-		} else {
-			finalMT = now
+		captured, finalMT = true, modTime
+		if finalMT.IsZero() {
+			if fi, serr := os.Stat(final); serr == nil {
+				finalMT = fi.ModTime().UTC()
+			} else {
+				finalMT = now
+			}
 		}
 	}
 
@@ -324,8 +310,8 @@ func selectEntry(entries []Entry, selector string) (Entry, []byte, error) {
 		return entries[1], data, err
 	}
 	if idx, err := strconv.Atoi(sel); err == nil && strconv.Itoa(idx) == sel && idx >= 1 && idx <= len(entries) {
-		data, rerr := readCopy(entries[idx-1])
-		return entries[idx-1], data, rerr
+		data, err := readCopy(entries[idx-1])
+		return entries[idx-1], data, err
 	}
 	selL := strings.ToLower(sel)
 	var matches []Entry
@@ -364,7 +350,6 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 	if err != nil {
 		return RestoreResult{}, err
 	}
-
 	var hasCur bool
 	var curBytes []byte
 	var curMode os.FileMode
@@ -392,16 +377,17 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 	sel := strings.TrimSpace(selector)
 	var chosen Entry
 	var chosenBytes []byte
-	if sel != "" && !strings.EqualFold(sel, "previous") {
+	switch {
+	case sel != "" && !strings.EqualFold(sel, "previous"):
 		if chosen, chosenBytes, err = selectEntry(entries, sel); err != nil {
 			return RestoreResult{}, err
 		}
-	} else if !hasCur {
+	case !hasCur:
 		chosen = entries[0]
 		if chosenBytes, err = readCopy(chosen); err != nil {
 			return RestoreResult{}, err
 		}
-	} else {
+	default:
 		for _, e := range entries {
 			eBytes, rerr := readCopy(e)
 			if rerr != nil {
@@ -422,9 +408,9 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 	var warnings []string
 	retain := map[string]bool{chosen.Filename: true}
 	if hasCur {
-		ok, ent, chmodWarn, cerr := s.captureInternal(rootID, rel, curBytes, curMode, false)
-		if chmodWarn != "" {
-			warnings = append(warnings, chmodWarn)
+		ok, ent, cw, cerr := s.captureInternal(rootID, rel, curBytes, curMode, false)
+		if cw != "" {
+			warnings = append(warnings, cw)
 		}
 		if cerr != nil {
 			return RestoreResult{}, fmt.Errorf("capture current file before restore (destination unchanged): %w", cerr)
@@ -441,17 +427,16 @@ func (s *Store) Restore(rootID, relPath, dstAbs, selector string) (RestoreResult
 			return RestoreResult{}, fmt.Errorf("prune backups before restore (destination unchanged): %w", perr)
 		}
 	}
-
 	perm := chosen.Mode.Perm()
 	if perm == 0 {
 		perm = 0o644
 	}
-	chmodWarn, err := fsutil.AtomicWriteFileExactMode(dstAbs, chosenBytes, perm)
+	cw, err := fsutil.AtomicWriteFileExactMode(dstAbs, chosenBytes, perm)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("restore %q: %w", dstAbs, err)
 	}
-	if chmodWarn != "" {
-		warnings = append(warnings, chmodWarn)
+	if cw != "" {
+		warnings = append(warnings, cw)
 	}
 	return RestoreResult{
 		TargetKey: rootID + ":" + rel, RestoredFrom: chosen,

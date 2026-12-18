@@ -169,6 +169,16 @@ func TestAcquireFileLockExclusion(t *testing.T) {
 	if _, err := fsutil.AcquireFileLock(ctx, lockPath); err == nil {
 		t.Fatal("expected timeout error while lock held")
 	}
+	// Verify non-blocking TryAcquireFileLock returns false immediately while held, true after release.
+	if _, ok, err := fsutil.TryAcquireFileLock(lockPath); err != nil || ok {
+		t.Fatalf("expected TryAcquireFileLock false while held, got ok=%v err=%v", ok, err)
+	}
+	_ = unlock()
+	u2, ok, err := fsutil.TryAcquireFileLock(lockPath)
+	if err != nil || !ok {
+		t.Fatalf("expected TryAcquireFileLock true after release, got ok=%v err=%v", ok, err)
+	}
+	_ = u2()
 }
 
 func TestCheckLocalDisk(t *testing.T) {

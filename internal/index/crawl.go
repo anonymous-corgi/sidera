@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anonymous-corgi/sidera/internal/backup"
@@ -29,6 +31,7 @@ const (
 	maxBodyExcerptRunes       = 16384
 	defaultMaxDepth           = 5
 	rootFullScannedMetaPrefix = "full_scanned:"
+	backupSkipBinary          = "SKIP:binary"
 )
 
 var (
@@ -691,7 +694,7 @@ func (idx *Index) internalSkipAbs() []string {
 		}
 	}
 	if idx.dbPath != "" {
-		for _, suf := range []string{"", "-wal", "-shm", ".lock"} {
+		for _, suf := range []string{"", "-wal", "-shm", ".lock", ".scan.lock"} {
 			add(idx.dbPath + suf)
 		}
 	}
@@ -708,9 +711,9 @@ INSERT INTO knowledge_targets (
 	tags_json, aliases_json, knowledge_kind, volatility, canonical_status, superseded_by,
 	raw_canonical_status, raw_superseded_by,
 	authority_weight, verified_at, content_hash, content_changed_at,
-	file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns,
+	file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16,
 	inlink_count, status, last_indexed_at, updated_at
-) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)
+) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)
 ON CONFLICT(root_id, rel_path) DO UPDATE SET
 	target_id=excluded.target_id, target_key=excluded.target_key, family_key=excluded.family_key,
 	role=excluded.role, scope=excluded.scope, title=excluded.title, summary=excluded.summary,
@@ -723,7 +726,16 @@ ON CONFLICT(root_id, rel_path) DO UPDATE SET
 	content_hash=excluded.content_hash, content_changed_at=excluded.content_changed_at,
 	file_mtime_ns=excluded.file_mtime_ns, file_ctime_ns=excluded.file_ctime_ns,
 	file_inode=excluded.file_inode, file_size=excluded.file_size, stat_checked_ns=excluded.stat_checked_ns,
+	backup_sha16=excluded.backup_sha16,
 	status='active', last_indexed_at=excluded.last_indexed_at, updated_at=excluded.updated_at`
+
+const upsertBackupStateSQL = `
+INSERT INTO backup_state (root_id, rel_path, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(root_id, rel_path) DO UPDATE SET
+	file_mtime_ns=excluded.file_mtime_ns, file_ctime_ns=excluded.file_ctime_ns,
+	file_inode=excluded.file_inode, file_size=excluded.file_size,
+	stat_checked_ns=excluded.stat_checked_ns, backup_sha16=excluded.backup_sha16`
 
 func (idx *Index) rebuildSchemaTx(ctx context.Context) error {
 	if err := applySchemaTx(ctx, idx.rw, idx.canonHome, true); err != nil {
@@ -732,19 +744,214 @@ func (idx *Index) rebuildSchemaTx(ctx context.Context) error {
 	return idx.syncConfigRoots(ctx)
 }
 
-// Discover crawls all configured roots, captures changed file backups (unbounded by
-// index depth), skips unchanged files on rescan (size+mtime+ctime+inode + newest backup sha16),
-// updates SQLite targets + FTS5 indexes, and recomputes links/families whenever invalidated.
+func (idx *Index) scanWorkers() int {
+	if idx.cfg.ScanWorkers > 0 {
+		return idx.cfg.ScanWorkers
+	}
+	return config.DefaultScanWorkers
+}
+
+func (idx *Index) readMetaTime(ctx context.Context, key string) (time.Time, bool) {
+	var raw string
+	if idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, key).Scan(&raw) != nil || raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+// AutoScanTick runs a coordinated background scan: skips quietly if another process on
+// the same DB is scanning (try-lock fails) or if last_scan_at is younger than interval.
+func (idx *Index) AutoScanTick(ctx context.Context, interval time.Duration) (DiscoverResult, bool, error) {
+	if interval > 0 {
+		if last, ok := idx.readMetaTime(ctx, metaLastScanKey); ok && idx.now().Sub(last) < interval {
+			return DiscoverResult{Status: "skipped"}, false, nil
+		}
+	}
+	unlock, acquired, err := idx.tryAcquireScanLock()
+	if err != nil {
+		return DiscoverResult{}, false, err
+	}
+	if !acquired {
+		return DiscoverResult{Status: "skipped"}, false, nil
+	}
+	defer func() { _ = unlock() }()
+
+	if interval > 0 {
+		if last, ok := idx.readMetaTime(ctx, metaLastScanKey); ok && idx.now().Sub(last) < interval {
+			return DiscoverResult{Status: "skipped"}, false, nil
+		}
+	}
+	res, err := idx.discoverLocked(ctx, DiscoverOptions{})
+	return res, true, err
+}
+
+// Discover crawls all configured roots in parallel outside any DB write lock/transaction,
+// applies all changes in one short transaction, and recomputes links/families when needed.
 func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverResult, error) {
-	unlock, err := idx.acquireDBLock(ctx)
+	unlock, err := idx.acquireScanLock(ctx)
 	if err != nil {
 		return DiscoverResult{}, err
 	}
 	defer func() { _ = unlock() }()
+	return idx.discoverLocked(ctx, opts)
+}
 
+type walkCandidate struct {
+	path, relSlash, relExact, cleanRel string
+	wantIndex                          bool
+}
+
+func parallelFor(ctx context.Context, n, workers int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	nw := min(workers, n)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < nw; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func isIndexableFile(name string, depth, maxDepth int) bool {
+	return depth <= maxDepth && !strings.HasPrefix(name, ".") && !skipFileNames[name] &&
+		indexableExts[strings.ToLower(filepath.Ext(name))]
+}
+
+func statUnchanged(c fsutil.FileStat, checkedNs int64, st fsutil.FileStat) bool {
+	return c.MtimeNs != 0 && c == st && checkedNs != 0 && (checkedNs-st.CtimeNs) >= int64(50*time.Millisecond)
+}
+
+func walkRootParallel(ctx context.Context, rootAbs string, maxDepth int, backupEnabled bool, exclPatterns, skipAbs []string, workers int) (cands []walkCandidate, nonRegSeen, errPrefixes, warnings []string, walkSkipped int, err error) {
+	type dirJob struct {
+		absDir, relDir string
+		depth          int
+	}
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	queue, active := []dirJob{{absDir: rootAbs}}, 1
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				for len(queue) == 0 && active > 0 && ctx.Err() == nil {
+					cond.Wait()
+				}
+				if ctx.Err() != nil || len(queue) == 0 {
+					mu.Unlock()
+					return
+				}
+				job := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				mu.Unlock()
+
+				des, rerr := os.ReadDir(job.absDir)
+				var subDirs []dirJob
+				var lc []walkCandidate
+				var lnr, le, lw []string
+				ls := 0
+				if rerr != nil {
+					ls++
+					lw = append(lw, fmt.Sprintf("scan error under %s: %v", job.absDir, rerr))
+					if cRel := cleanRelPath(job.relDir); job.relDir != "" && cRel != "" && cRel != "." {
+						le = append(le, cRel)
+					}
+				} else {
+					for _, de := range des {
+						name := de.Name()
+						fullPath := filepath.Join(job.absDir, name)
+						relSlash := name
+						if job.relDir != "" {
+							relSlash = job.relDir + "/" + name
+						}
+						cleanRel, depth, typ := cleanRelPath(relSlash), job.depth+1, de.Type()
+						if typ&fs.ModeSymlink != 0 {
+							if isIndexableFile(name, depth, maxDepth) && !isPathExcluded(fullPath, relSlash, false, exclPatterns, skipAbs) {
+								lnr = append(lnr, cleanRel)
+								ls++
+							}
+							continue
+						}
+						if de.IsDir() {
+							if skipDirNames[name] || strings.HasPrefix(name, ".") ||
+								isPathExcluded(fullPath, relSlash, true, exclPatterns, skipAbs) ||
+								(!backupEnabled && depth > maxDepth) {
+								continue
+							}
+							subDirs = append(subDirs, dirJob{absDir: fullPath, relDir: relSlash, depth: depth})
+							continue
+						}
+						if isPathExcluded(fullPath, relSlash, false, exclPatterns, skipAbs) {
+							continue
+						}
+						wantIdx := isIndexableFile(name, depth, maxDepth)
+						if !typ.IsRegular() {
+							if wantIdx {
+								lnr = append(lnr, cleanRel)
+								ls++
+							}
+							continue
+						}
+						if wantIdx || backupEnabled {
+							lc = append(lc, walkCandidate{fullPath, relSlash, fsutil.CleanRelPathExact(relSlash), cleanRel, wantIdx})
+						}
+					}
+				}
+
+				mu.Lock()
+				queue = append(queue, subDirs...)
+				active += len(subDirs) - 1
+				cands = append(cands, lc...)
+				nonRegSeen = append(nonRegSeen, lnr...)
+				errPrefixes = append(errPrefixes, le...)
+				warnings = append(warnings, lw...)
+				walkSkipped += ls
+				if active == 0 || ctx.Err() != nil || len(subDirs) > 0 {
+					cond.Broadcast()
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, nil, nil, nil, 0, ctx.Err()
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].relSlash < cands[j].relSlash })
+	sort.Strings(errPrefixes)
+	sort.Strings(warnings)
+	return cands, nonRegSeen, errPrefixes, warnings, walkSkipped, nil
+}
+
+func (idx *Index) discoverLocked(ctx context.Context, opts DiscoverOptions) (DiscoverResult, error) {
 	res := DiscoverResult{Status: "ok"}
 	if opts.Rebuild {
-		if err := idx.rebuildSchemaTx(ctx); err != nil {
+		dbUnlock, err := idx.acquireDBLock(ctx)
+		if err != nil {
+			return res, err
+		}
+		err = idx.rebuildSchemaTx(ctx)
+		_ = dbUnlock()
+		if err != nil {
 			return res, err
 		}
 		res.Rebuilt = true
@@ -760,33 +967,52 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 	}
 
 	scanNow, skipAbs := idx.nowRFC3339(), idx.internalSkipAbs()
+	workers := idx.scanWorkers()
 	backupEnabled := idx.backups != nil && strings.TrimSpace(idx.backups.Dir) != "" && idx.backups.Keep > 0
 	maxReadBytes := int64(maxIndexedFileBytes)
 	if backupEnabled && idx.backups.MaxFileBytes > maxReadBytes {
 		maxReadBytes = idx.backups.MaxFileBytes
 	}
 
-	type existingRec struct {
-		hash, changedAt string
-		mtimeNs         int64
-		ctimeNs         int64
-		inode           uint64
-		size            int64
-		statCheckedNs   int64
+	fullVerifyDue := opts.Rebuild
+	if !fullVerifyDue && backupEnabled {
+		if lastVer, ok := idx.readMetaTime(ctx, metaLastVerifyKey); !ok || idx.now().Sub(lastVer) >= fullVerifyInterval {
+			fullVerifyDue = true
+		}
+	}
+
+	type cachedFile struct {
+		fsutil.FileStat
+		hash, changedAt, backupSHA16 string
+		statCheckedNs                int64
 	}
 	type crawledFile struct {
-		relSlash, hashHex, famKey string
-		stat                      fsutil.FileStat
-		statCheckedNs             int64
-		meta                      parsedFileMeta
+		relSlash, hashHex, famKey, backupSHA16 string
+		stat                                   fsutil.FileStat
+		statCheckedNs                          int64
+		meta                                   parsedFileMeta
 	}
 	type statRefresh struct {
-		relSlash      string
-		stat          fsutil.FileStat
-		statCheckedNs int64
+		rel, backupSHA16 string
+		stat             fsutil.FileStat
+		statCheckedNs    int64
+	}
+	type rootPlan struct {
+		root                         Root
+		existingMeta                 map[string]cachedFile
+		batch                        []crawledFile
+		statUpdates, backupUpserts   []statRefresh
+		deleteRels, deleteBackupRels []string
+	}
+
+	// Phase 1+2: Load RO state and execute ALL filesystem work outside DB write lock/tx.
+	if idx.duringScanHook != nil {
+		idx.duringScanHook()
 	}
 
 	scannedBytes := make(map[string][]byte)
+	var plans []rootPlan
+	totalWalkErrors := 0
 
 	for _, root := range roots {
 		if info, serr := os.Stat(root.AbsPath); serr != nil || !info.IsDir() {
@@ -795,130 +1021,119 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 			continue
 		}
 
-		// Load existing targets for stat+backup fast-path before walking.
-		existingMeta := make(map[string]existingRec)
-		exRows, err := idx.ro.QueryContext(ctx, `SELECT rel_path, content_hash, content_changed_at, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns FROM knowledge_targets WHERE root_id = ?`, root.RootID)
+		loadCache := func(q string, cleanKey bool) (map[string]cachedFile, error) {
+			rows, err := idx.ro.QueryContext(ctx, q, root.RootID)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			m := make(map[string]cachedFile)
+			for rows.Next() {
+				var rp string
+				var rec cachedFile
+				var ino int64
+				if cleanKey {
+					err = rows.Scan(&rp, &rec.hash, &rec.changedAt, &rec.MtimeNs, &rec.CtimeNs, &ino, &rec.Size, &rec.statCheckedNs, &rec.backupSHA16)
+				} else {
+					err = rows.Scan(&rp, &rec.MtimeNs, &rec.CtimeNs, &ino, &rec.Size, &rec.statCheckedNs, &rec.backupSHA16)
+				}
+				if err == nil {
+					rec.Inode = uint64(ino)
+					if cleanKey {
+						rp = cleanRelPath(rp)
+					}
+					m[rp] = rec
+				}
+			}
+			return m, rows.Err()
+		}
+		existingMeta, err := loadCache(`SELECT rel_path, content_hash, content_changed_at, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16 FROM knowledge_targets WHERE root_id = ?`, true)
 		if err != nil {
 			return res, err
 		}
-		for exRows.Next() {
-			var rp string
-			var er existingRec
-			var ino int64
-			if exRows.Scan(&rp, &er.hash, &er.changedAt, &er.mtimeNs, &er.ctimeNs, &ino, &er.size, &er.statCheckedNs) == nil {
-				er.inode = uint64(ino)
-				existingMeta[cleanRelPath(rp)] = er
+		var existingBackup map[string]cachedFile
+		if backupEnabled {
+			if existingBackup, err = loadCache(`SELECT rel_path, file_mtime_ns, file_ctime_ns, file_inode, file_size, stat_checked_ns, backup_sha16 FROM backup_state WHERE root_id = ?`, false); err != nil {
+				return res, err
 			}
 		}
-		exRows.Close()
-		if err := exRows.Err(); err != nil {
-			return res, err
-		}
-
-		var scannedMarker string
-		wasFullScanned := idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, rootFullScannedMetaPrefix+root.RootID).Scan(&scannedMarker) == nil && scannedMarker != ""
 
 		exclPatterns := cleanExcludeList(root.Exclude)
-		seenRelPaths := make(map[string]bool)
-		var errPrefixes []string
-		var batch []crawledFile
-		var statUpdates []statRefresh
+		cands, nonRegSeen, errPrefixes, walkWarns, walkSkipped, werr := walkRootParallel(ctx, root.AbsPath, maxDepth, backupEnabled, exclPatterns, skipAbs, workers)
+		if werr != nil {
+			return res, fmt.Errorf("walk root %q: %w", root.RootID, werr)
+		}
+		res.SkippedFiles += walkSkipped
+		res.Warnings = append(res.Warnings, walkWarns...)
+		totalWalkErrors += len(errPrefixes)
 
-		walkErr := filepath.WalkDir(root.AbsPath, func(path string, d fs.DirEntry, werr error) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if werr != nil {
-				if rel, rerr := filepath.Rel(root.AbsPath, path); rerr == nil {
-					if cRel := cleanRelPath(rel); cRel != "" && cRel != "." {
-						errPrefixes = append(errPrefixes, cRel)
-						seenRelPaths[cRel] = true
-					}
+		type candOutcome struct {
+			seen, indexed, backupSeen                bool
+			skipped, backupsCaptured, backupFailures int
+			warnings                                 []string
+			crawled                                  *crawledFile
+			scannedData                              []byte
+			statUp, backupUp                         *statRefresh
+		}
+		outcomes := make([]candOutcome, len(cands))
+		parallelFor(ctx, len(cands), workers, func(i int) {
+			c := cands[i]
+			var out candOutcome
+			fi, lerr := idx.lstat(c.path)
+			if lerr != nil || !fi.Mode().IsRegular() {
+				if c.wantIndex {
+					out.seen, out.skipped = true, 1
 				}
-				res.SkippedFiles++
-				res.Warnings = append(res.Warnings, fmt.Sprintf("scan error under %s: %v", path, werr))
-				if d != nil && d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
+				outcomes[i] = out
+				return
 			}
-			if path == root.AbsPath {
-				return nil
-			}
-			rel, rerr := filepath.Rel(root.AbsPath, path)
-			if rerr != nil {
-				return nil
-			}
-			relSlash := filepath.ToSlash(rel)
-			relExact := fsutil.CleanRelPathExact(relSlash)
-			cleanRel := cleanRelPath(relSlash)
-			depth := strings.Count(cleanRel, "/") + 1
-
-			if d.IsDir() {
-				if skipDirNames[d.Name()] || strings.HasPrefix(d.Name(), ".") ||
-					isPathExcluded(path, relSlash, true, exclPatterns, skipAbs) {
-					return filepath.SkipDir
-				}
-				if !backupEnabled && depth > maxDepth {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if isPathExcluded(path, relSlash, false, exclPatterns, skipAbs) {
-				return nil
-			}
-
-			wantIndex := depth <= maxDepth && !strings.HasPrefix(d.Name(), ".") && !skipFileNames[d.Name()] &&
-				indexableExts[strings.ToLower(filepath.Ext(d.Name()))]
-
-			fi, ierr := d.Info()
-			if ierr != nil || !fi.Mode().IsRegular() {
-				if wantIndex {
-					seenRelPaths[cleanRel] = true
-					res.SkippedFiles++
-				}
-				return nil
-			}
-
-			wantBackup := backupEnabled && (idx.backups.MaxFileBytes == 0 || fi.Size() <= idx.backups.MaxFileBytes)
-			if wantIndex && fi.Size() > maxIndexedFileBytes {
-				seenRelPaths[cleanRel] = true
-				res.SkippedFiles++
-				res.Warnings = append(res.Warnings, fmt.Sprintf("skipped oversized file %s:%s (%d bytes > %d limit)", root.RootID, cleanRel, fi.Size(), maxIndexedFileBytes))
+			st, wantIndex := fsutil.StatIdentity(fi), c.wantIndex
+			wantBackup := backupEnabled && (idx.backups.MaxFileBytes == 0 || st.Size <= idx.backups.MaxFileBytes)
+			if wantIndex && st.Size > maxIndexedFileBytes {
+				out.seen, out.skipped = true, 1
+				out.warnings = append(out.warnings, fmt.Sprintf("skipped oversized file %s:%s (%d bytes > %d limit)", root.RootID, c.cleanRel, st.Size, maxIndexedFileBytes))
 				wantIndex = false
 			}
 			if !wantIndex && !wantBackup {
-				return nil
+				outcomes[i] = out
+				return
 			}
 
-			confined, cerr := fsutil.ConfinedPath(root.AbsPath, rel, false)
-			if cerr != nil {
-				if wantIndex {
-					seenRelPaths[cleanRel] = true
-					res.SkippedFiles++
-				}
-				return nil
-			}
-
-			st := fsutil.StatIdentity(fi)
-			prev, hasPrev := existingMeta[cleanRel]
-			// Fast-path: skip reading only when size, mtime_ns, ctime_ns, and inode all match
-			// (outside the coarse-ctime racy window) AND (backups disabled OR newest copy's
-			// sha16 matches the cached content_hash prefix).
-			if wantIndex && hasPrev && prev.mtimeNs != 0 &&
-				prev.mtimeNs == st.MtimeNs && prev.ctimeNs == st.CtimeNs &&
-				prev.inode == st.Inode && prev.size == st.Size &&
-				prev.statCheckedNs != 0 && (prev.statCheckedNs-st.CtimeNs) >= int64(50*time.Millisecond) {
-				backupOK := !wantBackup
-				if wantBackup {
-					if newestSHA, ok := idx.backups.NewestSHA16(root.RootID, relExact); ok && len(prev.hash) >= 16 && newestSHA == prev.hash[:16] {
-						backupOK = true
+			if wantIndex {
+				if prev, ok := existingMeta[c.cleanRel]; ok && statUnchanged(prev.FileStat, prev.statCheckedNs, st) {
+					wantSHA := ""
+					if len(prev.hash) >= 16 {
+						wantSHA = prev.hash[:16]
+					}
+					backupOK, verifiedSHA := !wantBackup, prev.backupSHA16
+					if wantBackup {
+						if prev.backupSHA16 == backupSkipBinary || (!fullVerifyDue && prev.backupSHA16 != "" && prev.backupSHA16 == wantSHA) {
+							backupOK = true
+						} else if newestSHA, nok := idx.backups.NewestSHA16(root.RootID, c.relExact); nok && wantSHA != "" && newestSHA == wantSHA {
+							backupOK, verifiedSHA = true, newestSHA
+						}
+					}
+					if backupOK {
+						out.seen, out.indexed = true, true
+						if verifiedSHA != prev.backupSHA16 {
+							out.statUp = &statRefresh{c.cleanRel, verifiedSHA, st, prev.statCheckedNs}
+						}
+						outcomes[i] = out
+						return
 					}
 				}
-				if backupOK {
-					seenRelPaths[cleanRel] = true
-					res.IndexedCount++
-					return nil
+			} else if wantBackup {
+				if bprev, ok := existingBackup[c.relExact]; ok && bprev.backupSHA16 != "" && statUnchanged(bprev.FileStat, bprev.statCheckedNs, st) {
+					if !fullVerifyDue || bprev.backupSHA16 == backupSkipBinary {
+						out.backupSeen = true
+						outcomes[i] = out
+						return
+					}
+					if newestSHA, nok := idx.backups.NewestSHA16(root.RootID, c.relExact); nok && newestSHA == bprev.backupSHA16 {
+						out.backupSeen = true
+						outcomes[i] = out
+						return
+					}
 				}
 			}
 
@@ -926,57 +1141,98 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 			if !wantBackup {
 				readLimit = maxIndexedFileBytes
 			}
-			data, rfi, rerr := fsutil.ReadRegularFile(confined, readLimit)
+			data, rfi, rerr := fsutil.ReadRegularFile(c.path, readLimit)
 			if rerr != nil {
 				if wantIndex {
-					seenRelPaths[cleanRel] = true
-					res.SkippedFiles++
-					res.Warnings = append(res.Warnings, fmt.Sprintf("skipped unreadable file %s:%s: %v", root.RootID, cleanRel, rerr))
+					out.seen, out.skipped = true, 1
+					out.warnings = append(out.warnings, fmt.Sprintf("skipped unreadable file %s:%s: %v", root.RootID, c.cleanRel, rerr))
 				}
 				if wantBackup {
-					res.BackupFailures++
-					res.Warnings = append(res.Warnings, fmt.Sprintf("backup failed reading %s:%s: %v", root.RootID, relExact, rerr))
+					out.backupFailures = 1
+					out.warnings = append(out.warnings, fmt.Sprintf("backup failed reading %s:%s: %v", root.RootID, c.relExact, rerr))
 				}
-				return nil
+				outcomes[i] = out
+				return
 			}
 
+			rstat, checkedNs, backupSHA := fsutil.StatIdentity(rfi), time.Now().UnixNano(), ""
 			if wantBackup {
-				captured, _, chmodWarn, berr := idx.backups.CaptureBytes(root.RootID, relExact, data, rfi.Mode().Perm())
-				if chmodWarn != "" {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("backup chmod warning for %s:%s: %s", root.RootID, relExact, chmodWarn))
-				}
-				if berr != nil {
-					res.BackupFailures++
-					res.Warnings = append(res.Warnings, fmt.Sprintf("backup failed for %s:%s: %v", root.RootID, relExact, berr))
-				} else if captured {
-					res.BackupsCaptured++
+				if backup.IsBinary(data) {
+					backupSHA = backupSkipBinary
+				} else {
+					captured, ent, chmodWarn, berr := idx.backups.CaptureBytes(root.RootID, c.relExact, data, rfi.Mode().Perm())
+					if chmodWarn != "" {
+						out.warnings = append(out.warnings, fmt.Sprintf("backup chmod warning for %s:%s: %s", root.RootID, c.relExact, chmodWarn))
+					}
+					if berr != nil {
+						out.backupFailures = 1
+						out.warnings = append(out.warnings, fmt.Sprintf("backup failed for %s:%s: %v", root.RootID, c.relExact, berr))
+					} else {
+						backupSHA = ent.SHA16
+						if captured {
+							out.backupsCaptured = 1
+						}
+					}
 				}
 			}
 
 			if wantIndex {
-				seenRelPaths[cleanRel] = true
-				rstat := fsutil.StatIdentity(rfi)
-				checkedNs := time.Now().UnixNano()
+				out.seen = true
 				hashHex := sha256Hex(data)
-				if hasPrev && prev.mtimeNs != 0 && prev.hash == hashHex {
-					// Content unchanged (e.g. racy window, touch, or backup retry): refresh stat cache only.
-					statUpdates = append(statUpdates, statRefresh{relSlash: cleanRel, stat: rstat, statCheckedNs: checkedNs})
-					res.IndexedCount++
-					return nil
+				if prev, ok := existingMeta[c.cleanRel]; ok && prev.MtimeNs != 0 && prev.hash == hashHex {
+					out.indexed = true
+					out.statUp = &statRefresh{c.cleanRel, backupSHA, rstat, checkedNs}
+				} else {
+					meta, _ := extractFileMetadataFromBytes(data, rfi.ModTime().UTC().Format(time.RFC3339), c.relSlash, root)
+					out.scannedData = data
+					out.crawled = &crawledFile{c.cleanRel, hashHex, computeVersionFamily(c.relSlash).FamilyKey, backupSHA, rstat, checkedNs, meta}
 				}
-				meta, _ := extractFileMetadataFromBytes(data, rfi.ModTime().UTC().Format(time.RFC3339), relSlash, root)
-				tkey := makeTargetKey(root.RootID, cleanRel)
-				scannedBytes[tkey] = data
-				batch = append(batch, crawledFile{
-					relSlash: cleanRel, meta: meta, hashHex: hashHex,
-					famKey: computeVersionFamily(relSlash).FamilyKey,
-					stat:   rstat, statCheckedNs: checkedNs,
-				})
+			} else if wantBackup {
+				out.backupSeen = true
+				if backupSHA != "" {
+					out.backupUp = &statRefresh{c.relExact, backupSHA, rstat, checkedNs}
+				}
 			}
-			return nil
+			outcomes[i] = out
 		})
-		if walkErr != nil {
-			return res, fmt.Errorf("walk root %q: %w", root.RootID, walkErr)
+		if ctx.Err() != nil {
+			return res, fmt.Errorf("walk root %q: %w", root.RootID, ctx.Err())
+		}
+
+		// Deterministic merge of parallel worker outcomes.
+		seenRelPaths := make(map[string]bool, len(cands))
+		seenBackupPaths := make(map[string]bool)
+		for _, nr := range nonRegSeen {
+			seenRelPaths[nr] = true
+		}
+		for _, ep := range errPrefixes {
+			seenRelPaths[ep] = true
+		}
+		plan := rootPlan{root: root, existingMeta: existingMeta}
+		for i, o := range outcomes {
+			if o.seen {
+				seenRelPaths[cands[i].cleanRel] = true
+			}
+			if o.backupSeen {
+				seenBackupPaths[cands[i].relExact] = true
+			}
+			if o.indexed {
+				res.IndexedCount++
+			}
+			res.SkippedFiles += o.skipped
+			res.BackupsCaptured += o.backupsCaptured
+			res.BackupFailures += o.backupFailures
+			res.Warnings = append(res.Warnings, o.warnings...)
+			if o.statUp != nil {
+				plan.statUpdates = append(plan.statUpdates, *o.statUp)
+			}
+			if o.crawled != nil {
+				scannedBytes[makeTargetKey(root.RootID, o.crawled.relSlash)] = o.scannedData
+				plan.batch = append(plan.batch, *o.crawled)
+			}
+			if o.backupUp != nil {
+				plan.backupUpserts = append(plan.backupUpserts, *o.backupUp)
+			}
 		}
 
 		underErrSubtree := func(rel string) bool {
@@ -1010,86 +1266,122 @@ func (idx *Index) Discover(ctx context.Context, opts DiscoverOptions) (DiscoverR
 				deleteRels = append(deleteRels, toDeleteMissing...)
 			}
 		}
+		sort.Strings(deleteRels)
+		plan.deleteRels = deleteRels
 
-		if len(batch) == 0 && len(deleteRels) == 0 && len(statUpdates) == 0 && wasFullScanned {
-			continue
+		for rel := range existingBackup {
+			if !seenBackupPaths[rel] && !underErrSubtree(cleanRelPath(rel)) {
+				plan.deleteBackupRels = append(plan.deleteBackupRels, rel)
+			}
 		}
+		sort.Strings(plan.deleteBackupRels)
+		plans = append(plans, plan)
+	}
 
-		tx, err := idx.rw.BeginTx(ctx, nil)
-		if err != nil {
-			return res, fmt.Errorf("begin root tx %q: %w", root.RootID, err)
+	// Phase 3: Apply ALL root changes in ONE short local SQLite transaction under <db>.lock.
+	dbUnlock, err := idx.acquireDBLock(ctx)
+	if err != nil {
+		return res, err
+	}
+	tx, err := idx.rw.BeginTx(ctx, nil)
+	if err != nil {
+		_ = dbUnlock()
+		return res, fmt.Errorf("begin discover apply tx: %w", err)
+	}
+	txErr := func() error {
+		defer func() { _ = tx.Rollback() }()
+		upsertMeta := func(k, v string) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO sidera_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, k, v)
+			return err
 		}
-		for _, su := range statUpdates {
-			if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET file_mtime_ns=?, file_ctime_ns=?, file_inode=?, file_size=?, stat_checked_ns=? WHERE root_id=? AND rel_path=?`,
-				su.stat.MtimeNs, su.stat.CtimeNs, int64(su.stat.Inode), su.stat.Size, su.statCheckedNs, root.RootID, su.relSlash,
-			); err != nil {
-				_ = tx.Rollback()
-				return res, err
-			}
-		}
-		for _, f := range batch {
-			targetKey := makeTargetKey(root.RootID, f.relSlash)
-			role := f.meta.Role
-			if !validRoles[role] {
-				role = root.DefaultRole
-			}
-			scope := f.meta.Scope
-			if scope == "" {
-				scope = deriveScope(root.RootID, f.relSlash)
-			}
-			rawCanon := f.meta.CanonicalStatus
-			canonStatus := rawCanon
-			if canonStatus == "" {
-				canonStatus = "active"
-			}
-			vol := f.meta.Volatility
-			if !validVolatilities[vol] || role == "rule" {
-				vol = "evergreen"
-			}
-			contentChangedAt := scanNow
-			if prev, ok := existingMeta[f.relSlash]; ok {
-				if prev.hash == f.hashHex && prev.changedAt != "" {
-					contentChangedAt = prev.changedAt
+		anyGraphMutation := false
+		for _, plan := range plans {
+			root := plan.root
+			for _, su := range plan.statUpdates {
+				if _, err := tx.ExecContext(ctx, `UPDATE knowledge_targets SET file_mtime_ns=?, file_ctime_ns=?, file_inode=?, file_size=?, stat_checked_ns=?, backup_sha16=? WHERE root_id=? AND rel_path=?`,
+					su.stat.MtimeNs, su.stat.CtimeNs, int64(su.stat.Inode), su.stat.Size, su.statCheckedNs, su.backupSHA16, root.RootID, su.rel,
+				); err != nil {
+					return err
 				}
-			} else if f.meta.ModTime != "" {
-				contentChangedAt = f.meta.ModTime
 			}
-			if _, err := tx.ExecContext(ctx, upsertTargetSQL,
-				deterministicTargetID(targetKey), targetKey, root.RootID, f.relSlash, f.famKey,
-				role, scope, f.meta.Title, f.meta.Summary, f.meta.HeadingsText, f.meta.BodyExcerpt,
-				marshalJSONString(f.meta.Tags, "[]"), marshalJSONString(f.meta.Aliases, "[]"),
-				f.meta.KnowledgeKind, vol, canonStatus, f.meta.SupersededBy,
-				rawCanon, f.meta.SupersededBy,
-				clampAuthorityWeight(f.meta.AuthorityWeight), f.meta.VerifiedAt, f.hashHex, contentChangedAt,
-				f.stat.MtimeNs, f.stat.CtimeNs, int64(f.stat.Inode), f.stat.Size, f.statCheckedNs,
-				scanNow, scanNow,
-			); err != nil {
-				_ = tx.Rollback()
-				return res, fmt.Errorf("upsert target %s: %w", targetKey, err)
+			for _, f := range plan.batch {
+				targetKey, role, scope := makeTargetKey(root.RootID, f.relSlash), f.meta.Role, f.meta.Scope
+				if !validRoles[role] {
+					role = root.DefaultRole
+				}
+				if scope == "" {
+					scope = deriveScope(root.RootID, f.relSlash)
+				}
+				rawCanon, canonStatus, vol := f.meta.CanonicalStatus, f.meta.CanonicalStatus, f.meta.Volatility
+				if canonStatus == "" {
+					canonStatus = "active"
+				}
+				if !validVolatilities[vol] || role == "rule" {
+					vol = "evergreen"
+				}
+				contentChangedAt := scanNow
+				if prev, ok := plan.existingMeta[f.relSlash]; ok {
+					if prev.hash == f.hashHex && prev.changedAt != "" {
+						contentChangedAt = prev.changedAt
+					}
+				} else if f.meta.ModTime != "" {
+					contentChangedAt = f.meta.ModTime
+				}
+				if _, err := tx.ExecContext(ctx, upsertTargetSQL,
+					deterministicTargetID(targetKey), targetKey, root.RootID, f.relSlash, f.famKey,
+					role, scope, f.meta.Title, f.meta.Summary, f.meta.HeadingsText, f.meta.BodyExcerpt,
+					marshalJSONString(f.meta.Tags, "[]"), marshalJSONString(f.meta.Aliases, "[]"),
+					f.meta.KnowledgeKind, vol, canonStatus, f.meta.SupersededBy, rawCanon, f.meta.SupersededBy,
+					clampAuthorityWeight(f.meta.AuthorityWeight), f.meta.VerifiedAt, f.hashHex, contentChangedAt,
+					f.stat.MtimeNs, f.stat.CtimeNs, int64(f.stat.Inode), f.stat.Size, f.statCheckedNs, f.backupSHA16,
+					scanNow, scanNow,
+				); err != nil {
+					return fmt.Errorf("upsert target %s: %w", targetKey, err)
+				}
+				res.IndexedCount++
 			}
-			res.IndexedCount++
+			for _, rel := range plan.deleteRels {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_targets WHERE root_id = ? AND rel_path = ?`, root.RootID, rel); err != nil {
+					return err
+				}
+				res.RemovedCount++
+			}
+			for _, bu := range plan.backupUpserts {
+				if _, err := tx.ExecContext(ctx, upsertBackupStateSQL, root.RootID, bu.rel, bu.stat.MtimeNs, bu.stat.CtimeNs, int64(bu.stat.Inode), bu.stat.Size, bu.statCheckedNs, bu.backupSHA16); err != nil {
+					return err
+				}
+			}
+			for _, rel := range plan.deleteBackupRels {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM backup_state WHERE root_id = ? AND rel_path = ?`, root.RootID, rel); err != nil {
+					return err
+				}
+			}
+			if len(plan.batch) > 0 || len(plan.deleteRels) > 0 {
+				anyGraphMutation = true
+			}
+			if err := upsertMeta(rootFullScannedMetaPrefix+root.RootID, scanNow); err != nil {
+				return err
+			}
 		}
-		for _, rel := range deleteRels {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_targets WHERE root_id = ? AND rel_path = ?`, root.RootID, rel); err != nil {
-				_ = tx.Rollback()
-				return res, err
-			}
-			res.RemovedCount++
-		}
-		// Durably invalidate links_computed inside the SAME transaction as any target mutation.
-		if len(batch) > 0 || len(deleteRels) > 0 {
+		if anyGraphMutation {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM sidera_meta WHERE key = ?`, metaLinksKey); err != nil {
-				_ = tx.Rollback()
-				return res, err
+				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO sidera_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, rootFullScannedMetaPrefix+root.RootID, scanNow); err != nil {
-			_ = tx.Rollback()
-			return res, err
+		nowNano := idx.now().Format(time.RFC3339Nano)
+		if err := upsertMeta(metaLastScanKey, nowNano); err != nil {
+			return err
 		}
-		if err := tx.Commit(); err != nil {
-			return res, fmt.Errorf("commit root tx %q: %w", root.RootID, err)
+		if fullVerifyDue && backupEnabled && res.BackupFailures == 0 && len(res.SkippedRoots) == 0 && totalWalkErrors == 0 {
+			if err := upsertMeta(metaLastVerifyKey, nowNano); err != nil {
+				return err
+			}
 		}
+		return tx.Commit()
+	}()
+	_ = dbUnlock()
+	if txErr != nil {
+		return res, txErr
 	}
 
 	if idx.beforeGraphHook != nil {
@@ -1196,19 +1488,30 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		}
 	}
 
-	// 2. Extract internal links (markdown links, wiki links, unique filename mentions).
-	edges := make(map[linkEdge]struct{})
-	inlinks := make(map[string]map[string]struct{})
-	for _, r := range all {
-		content := r.BodyExcerpt
+	// 2. Extract internal links (parallel file reads for targets not already in scannedBytes).
+	contents := make([]string, len(all))
+	parallelFor(ctx, len(all), idx.scanWorkers(), func(i int) {
+		r := all[i]
 		if raw, ok := scannedBytes[r.TargetKey]; ok {
-			content = string(raw)
-		} else if confined, cerr := fsutil.ConfinedPath(r.RootAbs, r.RelPath, false); cerr == nil {
+			contents[i] = string(raw)
+			return
+		}
+		if confined, cerr := fsutil.ConfinedPath(r.RootAbs, r.RelPath, false); cerr == nil {
 			if full, _, rerr := fsutil.ReadRegularFile(confined, maxIndexedFileBytes); rerr == nil {
-				content = string(full)
+				contents[i] = string(full)
+				return
 			}
 		}
-		for _, edge := range extractTargetLinks(r.RootID, r.RelPath, r.TargetKey, content, byKey, byRootRel, byBasename) {
+		contents[i] = r.BodyExcerpt
+	})
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+
+	edges := make(map[linkEdge]struct{})
+	inlinks := make(map[string]map[string]struct{})
+	for i, r := range all {
+		for _, edge := range extractTargetLinks(r.RootID, r.RelPath, r.TargetKey, contents[i], byKey, byRootRel, byBasename) {
 			if edge.dstKey == "" || edge.dstKey == edge.srcKey || !byKey[edge.dstKey] {
 				continue
 			}
@@ -1282,6 +1585,12 @@ func (idx *Index) recomputeLinksAndFamilies(ctx context.Context, scannedBytes ma
 		}
 	}
 
+	dbUnlock, err := idx.acquireDBLock(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = dbUnlock() }()
+
 	tx, err := idx.rw.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -1348,12 +1657,7 @@ func (idx *Index) ensureRootsIndexed(ctx context.Context) error {
 	if idx.ro.QueryRowContext(ctx, `SELECT value FROM sidera_meta WHERE key = ?`, metaLinksKey).Scan(&linksMarker) != nil || linksMarker == "" {
 		var cnt int
 		if idx.ro.QueryRowContext(ctx, `SELECT count(*) FROM knowledge_targets WHERE status='active'`).Scan(&cnt) == nil && cnt > 0 {
-			unlock, err := idx.acquireDBLock(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = unlock() }()
-			_, err = idx.recomputeLinksAndFamilies(ctx, nil)
+			_, err := idx.recomputeLinksAndFamilies(ctx, nil)
 			return err
 		}
 	}
