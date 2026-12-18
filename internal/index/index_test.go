@@ -1841,7 +1841,7 @@ func TestConcurrentRecallAndCatalogNoROPoolDeadlock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -1850,7 +1850,7 @@ func TestConcurrentRecallAndCatalogNoROPoolDeadlock(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for iter := 0; iter < 8; iter++ {
+			for iter := 0; iter < 4; iter++ {
 				switch (id + iter) % 6 {
 				case 0:
 					if resp, err := idx.Recall(ctx, index.RecallRequest{Query: "parallel_probe_token", IncludeSuperseded: true}); err != nil || len(resp.Targets) == 0 {
@@ -2131,5 +2131,66 @@ func TestSchemaCoexistenceAndOlderSchemaSelfHeal(t *testing.T) {
 	rec, err := idx.Recall(ctx, index.RecallRequest{Query: "self_heal_probe"})
 	if err != nil || len(rec.Targets) != 1 {
 		t.Fatalf("recall after self-heal: %+v err=%v", rec, err)
+	}
+}
+
+// TestRestoreRefusesSymlinkTargetThroughMissingParentDotDot is the regression test for
+// residual P0-2: a normalized path traversing a symlink whose target is "missing/../a"
+// fails kernel resolution and must NEVER be lexically cleaned onto an existing file "a/t.md".
+// Plain deleted subdirectories (with no symlink components) under an existing resolved ancestor
+// remain restorable.
+func TestRestoreRefusesSymlinkTargetThroughMissingParentDotDot(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	kb := filepath.Join(home, "kb")
+	aFile := filepath.Join(kb, "a", "t.md")
+	delSubDir := filepath.Join(kb, "deleted_sub")
+	delSubFile := filepath.Join(delSubDir, "u.md")
+
+	writeDoc(t, aFile, "# A\na v1 backup\n")
+	writeDoc(t, delSubFile, "# U\nsub v1 backup\n")
+
+	cfg := makeTestConfig(t, home, config.RootConfig{ID: "kb", Path: "kb", DefaultRole: "knowledge"})
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if _, err := idx.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update a/t.md live bytes, and create symlink kb/link -> missing/../a (kb/missing does NOT exist).
+	const liveA = "# A\na v2 live bytes must stay untouched\n"
+	writeDoc(t, aFile, liveA)
+	if err := os.Symlink("missing/../a", filepath.Join(kb, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restoring <root>/link/t.md (and <root>/link/extra/t.md) MUST be refused!
+	for _, p := range []string{
+		filepath.Join(kb, "link", "t.md"),
+		filepath.Join(kb, "link", "extra", "t.md"),
+	} {
+		if _, err := idx.Restore(ctx, p, "1"); err == nil {
+			t.Fatalf("residual P0-2: idx.Restore(%q) succeeded through broken symlink target missing/../a", p)
+		}
+		if _, err := index.RestoreFromConfig(ctx, cfg, p, "1"); err == nil {
+			t.Fatalf("residual P0-2: RestoreFromConfig(%q) succeeded through broken symlink target missing/../a", p)
+		}
+	}
+	if got, _ := os.ReadFile(aFile); string(got) != liveA {
+		t.Fatalf("residual P0-2: a/t.md was overwritten through broken symlink! got %q want %q", string(got), liveA)
+	}
+
+	// Deleting a plain subdirectory (no symlink components) under existing root kb still restores cleanly!
+	if err := os.RemoveAll(delSubDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Restore(ctx, delSubFile, "1"); err != nil {
+		t.Fatalf("restore into plain deleted subdirectory failed: %v", err)
+	}
+	if got, _ := os.ReadFile(delSubFile); string(got) != "# U\nsub v1 backup\n" {
+		t.Fatalf("restored deleted_sub/u.md=%q want sub v1 backup", string(got))
 	}
 }

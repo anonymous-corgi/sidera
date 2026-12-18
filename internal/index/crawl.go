@@ -1778,13 +1778,51 @@ func validateAbsoluteInputPath(rawPath string, cfgRoots []config.RootConfig) (st
 	}
 }
 
-func resolveDirStrict(dir string) (string, error) {
-	if real, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Clean(real), nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+func evalExistingDir(p string) (string, error) {
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
 		return "", err
 	}
-	return fsutil.ResolvePathExact(dir)
+	fi, serr := os.Stat(real)
+	if serr != nil {
+		return "", serr
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", p)
+	}
+	return filepath.Clean(real), nil
+}
+
+// resolveDirStrict resolves dir strictly via the kernel (EvalSymlinks) with no lexical-clean
+// fallback through unresolved symlinks. Only non-existent plain tail components (Lstat == ENOENT)
+// under a fully kernel-resolved existing ancestor directory are permitted.
+func resolveDirStrict(dir string) (string, error) {
+	if real, err := evalExistingDir(dir); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return real, err
+	}
+	var missing []string
+	cur := dir
+	for cur != "/" && cur != "." {
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			break
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
+		}
+		missing = append(missing, filepath.Base(cur))
+		if next := filepath.Dir(cur); next == cur {
+			break
+		} else {
+			cur = next
+		}
+	}
+	out, err := evalExistingDir(cur)
+	if err != nil {
+		return "", err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		out = filepath.Join(out, missing[i])
+	}
+	return out, nil
 }
 
 // ResolveConfigTargetPath maps a normalized absolute file path to (root, rel, dstAbs) using
@@ -1904,30 +1942,41 @@ func HistoryFromConfig(ctx context.Context, cfg config.Config, targetPath, show 
 	}, store, targetPath, show)
 }
 
-// RestoreFromConfig restores a backup copy directly from cfg without requiring a SQLite cache,
-// authorizing writes strictly against current resolved configured roots.
-func RestoreFromConfig(_ context.Context, cfg config.Config, targetPath, selector string) (backup.RestoreResult, error) {
+func restoreReloaded(cfg config.Config, hooks *backup.Store, targetPath, selector string) (backup.RestoreResult, error) {
+	if strings.TrimSpace(cfg.LoadedFrom) != "" {
+		fresh, err := config.Load(config.LoadOptions{ConfigPath: cfg.LoadedFrom, HomeDir: cfg.HomeOverride})
+		if err != nil {
+			return backup.RestoreResult{}, fmt.Errorf("reload config %q for restore: %w", cfg.LoadedFrom, err)
+		}
+		cfg = fresh
+	}
 	p, err := prepareConfigPaths(cfg, false)
 	if err != nil {
 		return backup.RestoreResult{}, err
 	}
-	return restoreWithStore(p.cfg.Roots, &backup.Store{Dir: p.bkpDir, Keep: p.cfg.Backup.Keep, MaxFileBytes: p.cfg.Backup.MaxFileBytes}, targetPath, selector)
-}
-
-func restoreWithStore(cfgRoots []config.RootConfig, store *backup.Store, targetPath, selector string) (backup.RestoreResult, error) {
-	root, rel, dstAbs, err := ResolveConfigTargetPath(cfgRoots, targetPath)
+	root, rel, dstAbs, err := ResolveConfigTargetPath(p.cfg.Roots, targetPath)
 	if err != nil {
 		return backup.RestoreResult{}, err
 	}
+	store := &backup.Store{Dir: p.bkpDir, Keep: p.cfg.Backup.Keep, MaxFileBytes: p.cfg.Backup.MaxFileBytes}
+	if hooks != nil {
+		store.Now, store.TouchFunc, store.ListHook, store.ReadCopyHook = hooks.Now, hooks.TouchFunc, hooks.ListHook, hooks.ReadCopyHook
+	}
 	res, err := store.Restore(root.RootID, rel, dstAbs, selector)
 	return res, mapBackupErr(err)
+}
+
+// RestoreFromConfig reloads and validates cfg from disk (when file-backed) and restores a backup
+// copy without requiring a SQLite cache, authorizing writes strictly against current resolved roots.
+func RestoreFromConfig(_ context.Context, cfg config.Config, targetPath, selector string) (backup.RestoreResult, error) {
+	return restoreReloaded(cfg, nil, targetPath, selector)
 }
 
 func (idx *Index) History(ctx context.Context, targetPath, show string) (HistoryResponse, error) {
 	return runHistory(idx.cfg.Roots, func() map[string]string { return idx.activeRootAbsMap(ctx) }, idx.backups, targetPath, show)
 }
 func (idx *Index) Restore(_ context.Context, targetPath, selector string) (backup.RestoreResult, error) {
-	return restoreWithStore(idx.cfg.Roots, idx.backups, targetPath, selector)
+	return restoreReloaded(idx.cfg, idx.backups, targetPath, selector)
 }
 func mapBackupErr(err error) error {
 	switch {

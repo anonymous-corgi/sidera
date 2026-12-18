@@ -696,3 +696,119 @@ func TestMCPOutputsHaveNoNonAbsoluteIdentifiersOrTargetID(t *testing.T) {
 	_ = session.Close()
 	<-srvDone
 }
+
+// TestMCPRestoreReloadsConfigFromDiskAndRefusesMovedRoot is the regression test for R-1:
+// a long-lived MCP session must reload and validate sidera.yaml from disk on every restore
+// call; if a root moved old -> new after session start, restoring an old/ path is refused
+// and old/ bytes remain untouched.
+func TestMCPRestoreReloadsConfigFromDiskAndRefusesMovedRoot(t *testing.T) {
+	t.Setenv("SIDERA_HOME", "")
+	t.Setenv("SIDERA_CONFIG", "")
+	t.Setenv("SIDERA_DB", "")
+
+	home := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "mcp-r1.db")
+	oldFile := filepath.Join(home, "old", "t.md")
+	newFile := filepath.Join(home, "new", "t.md")
+	_ = os.MkdirAll(filepath.Dir(oldFile), 0o755)
+	_ = os.MkdirAll(filepath.Dir(newFile), 0o755)
+	_ = os.WriteFile(oldFile, []byte("# Old\nold v1 backup\n"), 0o644)
+	_ = os.WriteFile(newFile, []byte("# New\nnew v1 backup\n"), 0o644)
+
+	cfgPath := filepath.Join(home, "sidera.yaml")
+	cfgOldYAML := "database: " + dbPath + "\nroots:\n  - {id: kb, path: old, default_role: knowledge}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgOldYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx, err := index.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	srvTransport, cliTransport := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- mcpadapter.Run(ctx, idx, srvTransport, mcpadapter.Options{Version: "0.6.2", AutoScan: 0})
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "r1-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cliTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// Initial discover in the running MCP session captures old/t.md under kb/t.md.
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_discover", Arguments: map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Move kb -> new in sidera.yaml on disk while MCP session stays alive; another process runs discover.
+	cfgNewYAML := "database: " + dbPath + "\nroots:\n  - {id: kb, path: new, default_role: knowledge}\nbackup: {dir: .sidera/backup, keep: 10, max_file_bytes: 1048576, auto_scan: 0}\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgNewYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgNew, err := config.Load(config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxOther, err := index.Open(ctx, cfgNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idxOther.Discover(ctx, index.DiscoverOptions{}); err != nil {
+		idxOther.Close()
+		t.Fatal(err)
+	}
+	idxOther.Close()
+
+	// Edit old/t.md and attempt sidera_restore on old/t.md from the STILL-RUNNING MCP session!
+	const oldLive = "# Old\nold v2 live bytes must stay untouched\n"
+	_ = os.WriteFile(oldFile, []byte(oldLive), 0o644)
+
+	for _, sel := range []string{"", "1"} {
+		args := map[string]any{"path": oldFile}
+		if sel != "" {
+			args["version"] = sel
+		}
+		res, callErr := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_restore", Arguments: args})
+		if callErr == nil && (res == nil || !res.IsError) {
+			t.Fatalf("R-1: running MCP session allowed restore of moved-out old/t.md (selector=%q): %+v", sel, res)
+		}
+	}
+	if got, _ := os.ReadFile(oldFile); string(got) != oldLive {
+		t.Fatalf("R-1: old/t.md bytes changed after refused MCP restore: got %q want %q", string(got), oldLive)
+	}
+
+	// Restoring new/t.md through the same running MCP session works using the reloaded config.
+	_ = os.WriteFile(newFile, []byte("# New\nnew v2 edited\n"), 0o644)
+	if res, callErr := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_restore", Arguments: map[string]any{"path": newFile}}); callErr != nil || res.IsError {
+		t.Fatalf("expected MCP restore of new/t.md to succeed after config reload: res=%+v err=%v", res, callErr)
+	}
+	if got, _ := os.ReadFile(newFile); string(got) != "# New\nnew v1 backup\n" {
+		t.Fatalf("restored new/t.md=%q want new v1 backup", string(got))
+	}
+
+	// If sidera.yaml becomes invalid on disk, MCP restore must fail closed without touching files.
+	_ = os.WriteFile(cfgPath, []byte("roots: [invalid\n"), 0o644)
+	_ = os.WriteFile(newFile, []byte("# New\nnew v3 untouchable\n"), 0o644)
+	if res, callErr := session.CallTool(ctx, &mcp.CallToolParams{Name: "sidera_restore", Arguments: map[string]any{"path": newFile}}); callErr == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected MCP restore to fail closed on invalid sidera.yaml, got %+v", res)
+	}
+	if got, _ := os.ReadFile(newFile); string(got) != "# New\nnew v3 untouchable\n" {
+		t.Fatalf("new/t.md modified despite invalid sidera.yaml: %q", string(got))
+	}
+
+	cancel()
+	_ = session.Close()
+	<-srvDone
+}

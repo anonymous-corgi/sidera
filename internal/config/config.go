@@ -90,6 +90,7 @@ type Config struct {
 	Roots          []RootConfig `yaml:"roots"`
 	Backup         BackupConfig `yaml:"backup"`
 	LoadedFrom     string       `yaml:"-"`
+	HomeOverride   string       `yaml:"-"`
 	scanWorkersSet bool
 }
 
@@ -276,7 +277,7 @@ func Load(opts LoadOptions) (Config, error) {
 
 	// Uniform home precedence: --home > SIDERA_HOME > file home: > dir(cfgPath).
 	if flagHome := strings.TrimSpace(opts.HomeDir); flagHome != "" {
-		cfg.Home = homeFallback
+		cfg.Home, cfg.HomeOverride = homeFallback, flagHome
 	} else if envHome := strings.TrimSpace(os.Getenv("SIDERA_HOME")); envHome != "" {
 		cfg.Home = homeFallback
 	} else if strings.TrimSpace(cfg.Home) == "" {
